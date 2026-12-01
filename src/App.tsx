@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getVersion } from "@tauri-apps/api/app";
 
 export type UserStatus = "online" | "idle" | "dnd" | "invisible";
 
@@ -22,6 +23,8 @@ interface FriendAcceptPacket {
   recipient_pubkey: string;
 }
 
+export type MessageStatus = "sent" | "queued" | "delivered" | "received";
+
 type Packet =
   | {
       kind: "dm";
@@ -31,6 +34,9 @@ type Packet =
       recipient_pubkey: string;
       text: string;
       timestamp: string;
+      status?: MessageStatus;
+      reply_to_id?: string | null;
+      embed_json?: string | null;
     }
   | {
       kind: "server";
@@ -41,7 +47,97 @@ type Packet =
       sender_pubkey: string;
       text: string;
       timestamp: string;
+      reply_to_id?: string | null;
+      embed_json?: string | null;
     };
+
+export type ContactStatus = "pending_outgoing" | "incoming_request" | "accepted";
+
+interface VaultContact {
+  pubkey: string;
+  onion_address: string;
+  alias: string;
+  added_at: number;
+  last_seen_at?: number | null;
+  status?: ContactStatus;
+}
+
+interface AppSettings {
+  close_to_tray: boolean;
+  autostart_enabled: boolean;
+}
+
+interface VaultMessage {
+  id: string;
+  peer_pubkey: string;
+  sender_pubkey: string;
+  content: string;
+  timestamp: number;
+  status: MessageStatus;
+  reply_to_id?: string | null;
+  embed_json?: string | null;
+}
+
+interface MessageStatusEvent {
+  id: string;
+  peer_pubkey: string;
+  status: MessageStatus;
+}
+
+interface LinkPreview {
+  url: string;
+  title?: string | null;
+  description?: string | null;
+  site_name?: string | null;
+}
+
+interface VaultDeckMember {
+  deck_id: string;
+  pubkey: string;
+  alias: string;
+  role: "owner" | "admin" | "mod" | "member";
+  muted_until?: number | null;
+  banned: boolean;
+  joined_at: number;
+}
+
+interface VaultDeckReaction {
+  message_id: string;
+  deck_id: string;
+  channel: string;
+  emoji: string;
+  pubkey: string;
+}
+
+interface DeckMembersEvent {
+  deck_id: string;
+  members: VaultDeckMember[];
+}
+
+interface DeckReactionEvent {
+  deck_id: string;
+  channel: string;
+  message_id: string;
+  reactions: VaultDeckReaction[];
+}
+
+interface DeckMessageDeletedEvent {
+  deck_id: string;
+  channel: string;
+  message_id: string;
+}
+
+interface DeckModerationEventPayload {
+  deck_id: string;
+  action: string;
+  target_pubkey: string;
+  actor_pubkey: string;
+  reason: string;
+}
+
+interface DeckDeletedEventPayload {
+  deck_id: string;
+}
 
 interface NodeIdentity {
   label: string;
@@ -53,6 +149,7 @@ interface NodeIdentity {
   target_alias: string;
   onion_address?: string | null;
   wan_endpoint?: string;
+  app_version?: string;
 }
 
 interface StoredAccount {
@@ -75,17 +172,109 @@ interface CreatedVaultResult {
   recovery_kit_uri: string;
 }
 
+interface VaultDeck {
+  deck_id: string;
+  name: string;
+  description?: string;
+  host_endpoint_id: string;
+  invite_secret: string;
+  is_host: boolean;
+  channels: string[];
+  created_at: number;
+  transport_mode: "ghost" | "live";
+  host_addr_ticket?: string | null;
+}
+
+interface PrivacySettings {
+  strict_no_dns_iroh: boolean;
+}
+
+function parseDeckInvitePreview(uri: string): {
+  mode: "ghost" | "live";
+  deckId: string;
+  hostEndpointId: string;
+} | null {
+  const trimmed = uri.trim();
+  if (!trimmed.startsWith("nullpoint-deck://")) return null;
+  let rest = trimmed.slice("nullpoint-deck://".length);
+  let mode: "ghost" | "live" = "live";
+  if (rest.startsWith("ghost/")) {
+    mode = "ghost";
+    rest = rest.slice("ghost/".length);
+  } else if (rest.startsWith("live/")) {
+    mode = "live";
+    rest = rest.slice("live/".length);
+  }
+  const hashIdx = rest.indexOf("#");
+  if (hashIdx <= 0) return null;
+  const left = rest.slice(0, hashIdx);
+  const atIdx = left.indexOf("@");
+  if (atIdx <= 0 || atIdx >= left.length - 1) return null;
+  const epPart = left.slice(atIdx + 1).split("?")[0].trim();
+  return {
+    mode,
+    deckId: left.slice(0, atIdx).trim(),
+    hostEndpointId: epPart,
+  };
+}
+
+interface CreateDeckResult {
+  deck: VaultDeck;
+  invite_uri: string;
+}
+
+interface VaultDeckMessage {
+  id: string;
+  deck_id: string;
+  channel: string;
+  sender_pubkey: string;
+  sender_alias: string;
+  content: string;
+  timestamp: number;
+  reply_to_id?: string | null;
+  embed_json?: string | null;
+}
+
+const QUICK_EMOJIS = ["👍", "🔥", "⚡", "👀", "✅", "💀"];
+
+function extractFirstHttpUrl(text: string): string | null {
+  const match = text.match(/https?:\/\/[^\s<>()]+/i);
+  return match ? match[0] : null;
+}
+
+function parseEmbed(embedJson?: string | null): LinkPreview | null {
+  if (!embedJson) return null;
+  try {
+    const parsed = JSON.parse(embedJson) as LinkPreview;
+    if (parsed && parsed.url && (parsed.title || parsed.description || parsed.site_name)) {
+      return parsed;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function roleRank(role?: string): number {
+  switch (role) {
+    case "owner":
+      return 4;
+    case "admin":
+      return 3;
+    case "mod":
+      return 2;
+    case "member":
+      return 1;
+    default:
+      return 0;
+  }
+}
+
 interface Contact {
   alias: string;
   pubkey: string;
   addr: string;
-}
-
-interface Server {
-  id: string;
-  name: string;
-  channels: string[];
-  peers: string[];
+  status?: ContactStatus;
 }
 
 interface InAppToast {
@@ -101,6 +290,20 @@ const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window
 
 function generateId() {
   return `pkt_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+}
+
+function formatMessageTimestamp(ts: string | number): string {
+  const num = typeof ts === "number" ? ts : /^\d+$/.test(ts.trim()) ? Number(ts.trim()) : NaN;
+  if (!Number.isNaN(num) && num > 0) {
+    const ms = num < 1_000_000_000_000 ? num * 1000 : num;
+    return new Date(ms).toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    });
+  }
+  return String(ts);
 }
 
 export default function App() {
@@ -136,6 +339,7 @@ export default function App() {
   const [identity, setIdentity] = useState<NodeIdentity | null>(null);
 
   const [toasts, setToasts] = useState<InAppToast[]>([]);
+  const [vaultChecked, setVaultChecked] = useState<boolean>(false);
   const [showAuthModal, setShowAuthModal] = useState<boolean>(false);
   const [authTab, setAuthTab] = useState<"unlock" | "new" | "import">("new");
   const [existingProfile, setExistingProfile] = useState<VaultProfile | null>(null);
@@ -154,37 +358,73 @@ export default function App() {
   const [showPhraseWords, setShowPhraseWords] = useState(false);
   const [showExportModal, setShowExportModal] = useState(false);
 
-  // Navigation: "deck" (home telemetry dashboard), "dm" (direct peer stream), "server" (swarm channel)
+  // Navigation: "deck" (home telemetry dashboard), "dm" (direct peer stream), "server" (iroh Deck channel)
   const [navMode, setNavMode] = useState<"deck" | "dm" | "server">("deck");
-  const [activeServerId, setActiveServerId] = useState<string>("swarm_alpha");
-  const [activeChannel, setActiveChannel] = useState<string>("mesh-lobby");
+  const [activeDeckId, setActiveDeckId] = useState<string>("");
+  const [activeChannel, setActiveChannel] = useState<string>("general");
   const [activeContact, setActiveContact] = useState<Contact | null>(null);
 
   const [unreads, setUnreads] = useState<Record<string, number>>({});
   const [contacts, setContacts] = useState<Contact[]>([]);
-  const [servers, setServers] = useState<Server[]>([]);
+  const [decks, setDecks] = useState<VaultDeck[]>([]);
+  const [deckMembers, setDeckMembers] = useState<Record<string, VaultDeckMember[]>>({});
+  const [deckReactions, setDeckReactions] = useState<Record<string, VaultDeckReaction[]>>({});
+  const [irohEndpointId, setIrohEndpointId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Packet[]>([]);
+  const [deckMessages, setDeckMessages] = useState<VaultDeckMessage[]>([]);
   const [inputText, setInputText] = useState("");
+  const [replyingTo, setReplyingTo] = useState<{
+    id: string;
+    sender_alias: string;
+    text: string;
+  } | null>(null);
+  const [reactionPickerForId, setReactionPickerForId] = useState<string | null>(null);
+  const [showMembersPopover, setShowMembersPopover] = useState(false);
 
   const [showAddContactModal, setShowAddContactModal] = useState(false);
-  const [showAddServerModal, setShowAddServerModal] = useState(false);
-  const [newServerName, setNewServerName] = useState("");
+  const [showCreateDeckModal, setShowCreateDeckModal] = useState(false);
+  const [newDeckName, setNewDeckName] = useState("");
+  const [newDeckChannels, setNewDeckChannels] = useState("general, lobby");
+  const [newDeckMode, setNewDeckMode] = useState<"ghost" | "live">("ghost");
+  const [strictNoDnsIroh, setStrictNoDnsIroh] = useState(true);
+  const [privacySaving, setPrivacySaving] = useState(false);
+  const [closeToTray, setCloseToTray] = useState(true);
+  const [autostartEnabled, setAutostartEnabled] = useState(false);
+  const [traySettingsSaving, setTraySettingsSaving] = useState(false);
+  const [showJoinDeckModal, setShowJoinDeckModal] = useState(false);
+  const [joinDeckUri, setJoinDeckUri] = useState("");
+  const [joinDeckBusy, setJoinDeckBusy] = useState(false);
+  const [joinDeckError, setJoinDeckError] = useState("");
+  const [copiedDeckId, setCopiedDeckId] = useState<string | null>(null);
   const [showAddChannelModal, setShowAddChannelModal] = useState(false);
   const [newChannelName, setNewChannelName] = useState("");
   const [copiedKey, setCopiedKey] = useState(false);
+  const [appVersion, setAppVersion] = useState<string>("...");
+  const [revokedDecks, setRevokedDecks] = useState<
+    Record<string, { action: string; reason: string }>
+  >({});
+  const [bannedPubkeysByDeck, setBannedPubkeysByDeck] = useState<Record<string, string[]>>({});
+  const [showEditDeckModal, setShowEditDeckModal] = useState(false);
+  const [editDeckId, setEditDeckId] = useState<string | null>(null);
+  const [editDeckName, setEditDeckName] = useState("");
+  const [editDeckDescription, setEditDeckDescription] = useState("");
+  const [editDeckChannels, setEditDeckChannels] = useState<string[]>([]);
+  const [editNewChannelName, setEditNewChannelName] = useState("");
+  const [confirmDeleteDeck, setConfirmDeleteDeck] = useState(false);
+  const [deckMgmtBusy, setDeckMgmtBusy] = useState(false);
 
   const navModeRef = useRef(navMode);
   const activeContactRef = useRef(activeContact);
-  const activeServerIdRef = useRef(activeServerId);
+  const activeDeckIdRef = useRef(activeDeckId);
   const activeChannelRef = useRef(activeChannel);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     navModeRef.current = navMode;
     activeContactRef.current = activeContact;
-    activeServerIdRef.current = activeServerId;
+    activeDeckIdRef.current = activeDeckId;
     activeChannelRef.current = activeChannel;
-  }, [navMode, activeContact, activeServerId, activeChannel]);
+  }, [navMode, activeContact, activeDeckId, activeChannel]);
 
   useEffect(() => {
     statusRef.current = userStatus;
@@ -192,56 +432,71 @@ export default function App() {
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, navMode, activeContact, activeChannel]);
+  }, [messages, deckMessages, navMode, activeContact, activeDeckId, activeChannel]);
 
   // Check encrypted Rust SQLite vault on boot
   useEffect(() => {
+    if (isTauri) {
+      getVersion()
+        .then((v) => {
+          if (v) setAppVersion(v);
+        })
+        .catch(() => {});
+    }
     const bootVault = async () => {
-      if (isTauri) {
-        try {
-          const autoUnlocked = await invoke<VaultProfile | null>("try_keyring_auto_unlock");
-          if (autoUnlocked) {
-            setAccount({
-              username: autoUnlocked.username,
-              secret_key: "[LOCKED_IN_RUST_VAULT]",
-              pubkey: autoUnlocked.public_key.startsWith("ed25519_")
-                ? autoUnlocked.public_key
-                : `ed25519_${autoUnlocked.public_key}`,
-              account_tag: autoUnlocked.account_tag,
-            });
-            setShowAuthModal(false);
-            return;
+      try {
+        if (isTauri) {
+          try {
+            const autoUnlocked = await invoke<VaultProfile | null>("try_keyring_auto_unlock");
+            if (autoUnlocked) {
+              setAccount({
+                username: autoUnlocked.username,
+                secret_key: "[LOCKED_IN_RUST_VAULT]",
+                pubkey: autoUnlocked.public_key.startsWith("ed25519_")
+                  ? autoUnlocked.public_key
+                  : `ed25519_${autoUnlocked.public_key}`,
+                account_tag: autoUnlocked.account_tag,
+              });
+              setShowAuthModal(false);
+              return;
+            }
+            const found = await invoke<VaultProfile | null>("check_local_account");
+            if (found) {
+              setExistingProfile(found);
+              setUsernameInput(found.username);
+              setAuthTab("unlock");
+              setShowAuthModal(true);
+              return;
+            }
+          } catch (err) {
+            console.error("Vault check failed:", err);
           }
-          const found = await invoke<VaultProfile | null>("check_local_account");
-          if (found) {
-            setExistingProfile(found);
-            setUsernameInput(found.username);
-            setAuthTab("unlock");
-            setShowAuthModal(true);
-            return;
-          }
-        } catch (err) {
-          console.error("Vault check failed:", err);
         }
+        setAuthTab("new");
+        setShowAuthModal(true);
+      } finally {
+        setVaultChecked(true);
       }
-      setAuthTab("new");
-      setShowAuthModal(true);
     };
     bootVault();
 
-    const savedContacts = localStorage.getItem("nullpoint_contacts");
-    if (savedContacts) {
-      try {
-        setContacts(JSON.parse(savedContacts));
-      } catch {
-        // ignore corrupted cache
+    if (!isTauri) {
+      const savedContacts = localStorage.getItem("nullpoint_contacts");
+      if (savedContacts) {
+        try {
+          setContacts(JSON.parse(savedContacts));
+        } catch {
+          // ignore corrupted cache
+        }
       }
     }
   }, []);
 
-  // Persist contacts whenever updated
+  // Persist contacts in browser-only preview mode (Tauri uses encrypted vault.db)
   useEffect(() => {
-    localStorage.setItem("nullpoint_contacts", JSON.stringify(contacts));
+    if (!isTauri) {
+      localStorage.setItem("nullpoint_contacts", JSON.stringify(contacts));
+    }
   }, [contacts]);
 
   const pushToast = (toast: Omit<InAppToast, "id">) => {
@@ -252,7 +507,7 @@ export default function App() {
     }, 4500);
   };
 
-  // Clear unreads when viewing active circuit or swarm
+  // Clear unreads when viewing active circuit or Deck channel
   useEffect(() => {
     if (navMode === "dm" && activeContact) {
       setUnreads((prev) => {
@@ -261,29 +516,156 @@ export default function App() {
         delete next[`dm:${activeContact.addr}`];
         return next;
       });
-    } else if (navMode === "server") {
+    } else if (navMode === "server" && activeDeckId) {
       setUnreads((prev) => {
         const next = { ...prev };
-        delete next[`server:${activeServerId}:${activeChannel}`];
+        delete next[`deck:${activeDeckId}:${activeChannel}`];
         return next;
       });
     }
-  }, [navMode, activeContact, activeServerId, activeChannel]);
+  }, [navMode, activeContact, activeDeckId, activeChannel]);
 
   useEffect(() => {
     if (!isTauri || !account) return;
-    let cleanup: (() => void) | undefined;
+    let cancelled = false;
+    let cleanupFns: Array<() => void> = [];
+
+    const mapVaultMessagesToPackets = (
+      vaultMsgs: VaultMessage[],
+      peerAlias: string,
+      peerPubkey: string
+    ): Packet[] => {
+      return vaultMsgs.map((vm) => {
+        const isFromMe = vm.sender_pubkey === account.pubkey;
+        return {
+          kind: "dm" as const,
+          id: vm.id,
+          sender_pubkey: vm.sender_pubkey,
+          sender_alias: isFromMe ? account.username : peerAlias,
+          recipient_pubkey: isFromMe ? peerPubkey : account.pubkey,
+          text: vm.content,
+          timestamp: String(vm.timestamp),
+          status: vm.status,
+          reply_to_id: vm.reply_to_id ?? null,
+          embed_json: vm.embed_json ?? null,
+        };
+      });
+    };
 
     const init = async () => {
       try {
         const id = await invoke<NodeIdentity>("init_node");
+        if (cancelled) return;
         id.alias = account.username;
         id.pubkey = account.pubkey;
 
         const hostEndpoint =
           id.onion_address || id.wan_endpoint || `127.0.0.1:${id.local_port || 9876}`;
         id.shareable_invite = `nullpoint://${account.pubkey}@${hostEndpoint}`;
+        if (id.app_version) {
+          setAppVersion(id.app_version);
+        }
         setIdentity(id);
+
+        // Load persistent contacts, DM history, Decks, and App/Privacy Settings from vault.db upon unlock
+        try {
+          const [vaultContacts, vaultDecks, epId, privacy, appSettings] = await Promise.all([
+            invoke<VaultContact[]>("load_contacts"),
+            invoke<VaultDeck[]>("load_decks"),
+            invoke<string | null>("get_iroh_status"),
+            invoke<PrivacySettings>("get_privacy_settings").catch(() => ({
+              strict_no_dns_iroh: true,
+            })),
+            invoke<AppSettings>("get_app_settings").catch(() => ({
+              close_to_tray: true,
+              autostart_enabled: false,
+            })),
+          ]);
+          if (cancelled) return;
+
+          setStrictNoDnsIroh(privacy.strict_no_dns_iroh);
+          setCloseToTray(appSettings.close_to_tray);
+          setAutostartEnabled(appSettings.autostart_enabled);
+          if (epId) {
+            setIrohEndpointId(epId);
+          }
+
+          setDecks(vaultDecks);
+          if (vaultDecks.length > 0) {
+            setActiveDeckId((prev) => prev || vaultDecks[0].deck_id);
+            setActiveChannel((prev) => prev || vaultDecks[0].channels[0] || "general");
+            const memberEntries = await Promise.all(
+              vaultDecks.map(async (vd) => {
+                const mems = await invoke<VaultDeckMember[]>("load_deck_members", {
+                  deckId: vd.deck_id,
+                }).catch(() => []);
+                return [vd.deck_id, mems] as const;
+              })
+            );
+            if (!cancelled) {
+              setDeckMembers((prev) => {
+                const next = { ...prev };
+                for (const [did, mems] of memberEntries) {
+                  next[did] = mems;
+                }
+                return next;
+              });
+            }
+          }
+
+          const incomingFromVault: FriendRequestPacket[] = vaultContacts
+            .filter((vc) => vc.status === "incoming_request")
+            .map((vc) => ({
+              kind: "friend_request",
+              id: `vault_${vc.pubkey}`,
+              sender_pubkey: vc.pubkey,
+              sender_alias: vc.alias,
+              sender_addr: vc.onion_address,
+              recipient_pubkey: account.pubkey,
+            }));
+          if (incomingFromVault.length > 0) {
+            setIncomingRequests((prev) => {
+              const byPub = new Map(prev.map((r) => [r.sender_pubkey, r]));
+              for (const req of incomingFromVault) {
+                if (!byPub.has(req.sender_pubkey)) {
+                  byPub.set(req.sender_pubkey, req);
+                }
+              }
+              return Array.from(byPub.values());
+            });
+          }
+
+          const mappedContacts: Contact[] = vaultContacts
+            .filter((vc) => vc.status !== "incoming_request")
+            .map((vc) => ({
+              alias: vc.alias,
+              pubkey: vc.pubkey,
+              addr: vc.onion_address,
+              status: vc.status || "accepted",
+            }));
+          setContacts(mappedContacts);
+
+          const historyBatches = await Promise.all(
+            vaultContacts.map(async (vc) => {
+              const rows = await invoke<VaultMessage[]>("load_messages", {
+                peerPubkey: vc.pubkey,
+                limit: 200,
+              });
+              return mapVaultMessagesToPackets(rows, vc.alias, vc.pubkey);
+            })
+          );
+          if (cancelled) return;
+          const loadedDms = historyBatches.flat();
+          if (loadedDms.length > 0) {
+            setMessages((prev) => {
+              const seen = new Set(prev.map((m) => m.id));
+              const merged = [...prev, ...loadedDms.filter((m) => !seen.has(m.id))];
+              return merged;
+            });
+          }
+        } catch (vaultErr) {
+          console.error("Failed to load vault contacts/messages/decks:", vaultErr);
+        }
 
         const updateOnionState = (onion: string) => {
           setIdentity((prev) => {
@@ -304,6 +686,218 @@ export default function App() {
             kind: "dm",
           });
         });
+        cleanupFns.push(unlistenTor);
+
+        const unlistenIroh = await listen<string>("iroh_ready", (event) => {
+          setIrohEndpointId(event.payload);
+        });
+        cleanupFns.push(unlistenIroh);
+
+        const unlistenDeckUpdated = await listen<VaultDeck>("deck_updated", (event) => {
+          const updated = event.payload;
+          setDecks((prev) => {
+            const exists = prev.some((d) => d.deck_id === updated.deck_id);
+            if (exists) {
+              return prev.map((d) => (d.deck_id === updated.deck_id ? updated : d));
+            }
+            return [...prev, updated];
+          });
+        });
+        cleanupFns.push(unlistenDeckUpdated);
+
+        const unlistenDeckMsg = await listen<VaultDeckMessage>("deck_message", (event) => {
+          const msg = event.payload;
+          setDeckMessages((prev) => {
+            if (prev.some((m) => m.id === msg.id)) return prev;
+            return [...prev, msg];
+          });
+
+          const isViewing =
+            navModeRef.current === "server" &&
+            activeDeckIdRef.current === msg.deck_id &&
+            activeChannelRef.current === msg.channel;
+
+          if (!isViewing && statusRef.current !== "dnd" && msg.sender_pubkey !== account.pubkey) {
+            setUnreads((prev) => ({
+              ...prev,
+              [`deck:${msg.deck_id}:${msg.channel}`]:
+                (prev[`deck:${msg.deck_id}:${msg.channel}`] || 0) + 1,
+            }));
+            pushToast({
+              title: `DECK #${msg.channel} // ${msg.sender_alias}`,
+              body: msg.content,
+              kind: "server",
+              roomId: msg.deck_id,
+              targetId: msg.channel,
+            });
+          }
+        });
+        cleanupFns.push(unlistenDeckMsg);
+
+        const unlistenDeckMembers = await listen<DeckMembersEvent>(
+          "deck_members_updated",
+          (event) => {
+            setDeckMembers((prev) => ({
+              ...prev,
+              [event.payload.deck_id]: event.payload.members,
+            }));
+          }
+        );
+        cleanupFns.push(unlistenDeckMembers);
+
+        const unlistenDeckReaction = await listen<DeckReactionEvent>(
+          "deck_reaction_updated",
+          (event) => {
+            setDeckReactions((prev) => ({
+              ...prev,
+              [event.payload.message_id]: event.payload.reactions,
+            }));
+          }
+        );
+        cleanupFns.push(unlistenDeckReaction);
+
+        const unlistenDeckDeleted = await listen<DeckMessageDeletedEvent>(
+          "deck_message_deleted",
+          (event) => {
+            setDeckMessages((prev) =>
+              prev.filter((m) => m.id !== event.payload.message_id)
+            );
+            setDeckReactions((prev) => {
+              const next = { ...prev };
+              delete next[event.payload.message_id];
+              return next;
+            });
+          }
+        );
+        cleanupFns.push(unlistenDeckDeleted);
+
+        const unlistenDeckModeration = await listen<DeckModerationEventPayload>(
+          "deck_moderation_event",
+          (event) => {
+            const { deck_id, action, target_pubkey, reason } = event.payload;
+            const normTarget = target_pubkey.trim().replace(/^ed25519_/, "");
+            const normSelf = (account?.pubkey || "").trim().replace(/^ed25519_/, "");
+            if (action === "kick" || action === "ban") {
+              setDeckMembers((prev) => ({
+                ...prev,
+                [deck_id]: (prev[deck_id] || []).filter(
+                  (m) => m.pubkey.trim().replace(/^ed25519_/, "") !== normTarget
+                ),
+              }));
+              if (normSelf && normTarget === normSelf) {
+                setRevokedDecks((prev) => ({
+                  ...prev,
+                  [deck_id]: {
+                    action,
+                    reason:
+                      reason ||
+                      (action === "ban"
+                        ? "You were permanently banned from this Deck."
+                        : "You were kicked from this Deck."),
+                  },
+                }));
+                pushToast({
+                  title: action === "ban" ? "DECK BANNED" : "DECK KICKED",
+                  body:
+                    reason ||
+                    (action === "ban"
+                      ? "You were permanently banned from this Deck."
+                      : "You were kicked from this Deck."),
+                  kind: "server",
+                  roomId: deck_id,
+                });
+              }
+            }
+          }
+        );
+        cleanupFns.push(unlistenDeckModeration);
+
+        const unlistenDeckRemoved = await listen<DeckDeletedEventPayload>(
+          "deck_deleted",
+          (event) => {
+            const deletedId = event.payload.deck_id;
+            setDecks((prev) => {
+              const next = prev.filter((d) => d.deck_id !== deletedId);
+              if (activeDeckIdRef.current === deletedId) {
+                if (next.length > 0) {
+                  setActiveDeckId(next[0].deck_id);
+                  setActiveChannel(next[0].channels[0] || "general");
+                } else {
+                  setActiveDeckId("");
+                  setNavMode("dm");
+                }
+              }
+              return next;
+            });
+            setDeckMessages((prev) => prev.filter((m) => m.deck_id !== deletedId));
+            setDeckMembers((prev) => {
+              const next = { ...prev };
+              delete next[deletedId];
+              return next;
+            });
+            setRevokedDecks((prev) => {
+              const next = { ...prev };
+              delete next[deletedId];
+              return next;
+            });
+            pushToast({
+              title: "DECK REMOVED",
+              body: "Deck deleted or removed from this node.",
+              kind: "server",
+            });
+          }
+        );
+        cleanupFns.push(unlistenDeckRemoved);
+
+        const unlistenContacts = await listen("contacts_updated", async () => {
+          try {
+            const refreshed = await invoke<VaultContact[]>("load_contacts");
+            setContacts(
+              refreshed
+                .filter((vc) => vc.status !== "incoming_request")
+                .map((vc) => ({
+                  alias: vc.alias,
+                  pubkey: vc.pubkey,
+                  addr: vc.onion_address,
+                  status: vc.status || "accepted",
+                }))
+            );
+            setIncomingRequests((prev) => {
+              const incomingList = refreshed
+                .filter((vc) => vc.status === "incoming_request")
+                .map((vc) => ({
+                  kind: "friend_request" as const,
+                  id: `vault_${vc.pubkey}`,
+                  sender_pubkey: vc.pubkey,
+                  sender_alias: vc.alias,
+                  sender_addr: vc.onion_address,
+                  recipient_pubkey: account.pubkey,
+                }));
+              const byPub = new Map(prev.map((r) => [r.sender_pubkey, r]));
+              for (const r of incomingList) {
+                if (!byPub.has(r.sender_pubkey)) {
+                  byPub.set(r.sender_pubkey, r);
+                }
+              }
+              return Array.from(byPub.values());
+            });
+          } catch (_) {}
+        });
+        cleanupFns.push(unlistenContacts);
+
+        const unlistenStatus = await listen<MessageStatusEvent>(
+          "message_status_updated",
+          (event) => {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === event.payload.id && m.kind === "dm"
+                  ? { ...m, status: event.payload.status }
+                  : m
+              )
+            );
+          }
+        );
+        cleanupFns.push(unlistenStatus);
 
         const onionPoll = setInterval(async () => {
           try {
@@ -311,29 +905,31 @@ export default function App() {
             if (check.onion_address) {
               updateOnionState(check.onion_address);
             }
+            const ep = await invoke<string | null>("get_iroh_status");
+            if (ep) {
+              setIrohEndpointId(ep);
+            }
           } catch (_) {}
         }, 1500);
-
-        setServers([
-          {
-            id: "swarm_alpha",
-            name: "NullPoint Core Mesh",
-            channels: ["mesh-lobby", "dev-telemetry", "cypherpunks"],
-            peers: [],
-          },
-        ]);
+        cleanupFns.push(() => clearInterval(onionPoll));
 
         const unlisten = await listen<any>("p2p_message", (event) => {
           const packet = event.payload;
 
           if (packet.kind === "friend_request") {
             setIncomingRequests((prev) => {
-              if (prev.some((r) => r.id === packet.id)) return prev;
+              if (
+                prev.some(
+                  (r) => r.id === packet.id || r.sender_pubkey === packet.sender_pubkey
+                )
+              ) {
+                return prev;
+              }
               return [...prev, packet as FriendRequestPacket];
             });
             pushToast({
-              title: `INBOUND HANDSHAKE // ${packet.sender_alias}`,
-              body: `Peer requesting circuit handshake (${packet.sender_addr.slice(0, 18)}...)`,
+              title: `INCOMING FRIEND REQUEST // ${packet.sender_alias}`,
+              body: `Signed request from ${packet.sender_addr.slice(0, 18)}...`,
               kind: "dm",
             });
             return;
@@ -344,23 +940,32 @@ export default function App() {
               alias: packet.sender_alias || "Verified Peer",
               pubkey: packet.sender_pubkey,
               addr: packet.sender_addr,
+              status: "accepted",
             };
             setContacts((prev) => [
-              ...prev.filter((c) => c.addr !== newPeer.addr),
+              ...prev.filter((c) => c.pubkey !== newPeer.pubkey && c.addr !== newPeer.addr),
               newPeer,
             ]);
+            setActiveContact((prev) =>
+              prev && prev.pubkey === newPeer.pubkey ? newPeer : prev
+            );
             pushToast({
-              title: `CIRCUIT ESTABLISHED // ${newPeer.alias}`,
-              body: `Handshake accepted by ${newPeer.addr}`,
+              title: `FRIEND REQUEST ACCEPTED // ${newPeer.alias}`,
+              body: `Mutual circuit unlocked with ${newPeer.addr}`,
               kind: "dm",
               targetId: newPeer.pubkey,
             });
             return;
           }
 
+          const normalizedPacket: Packet =
+            packet.kind === "dm"
+              ? { ...(packet as Extract<Packet, { kind: "dm" }>), status: "received" }
+              : (packet as Packet);
+
           setMessages((prev) => {
-            if (prev.some((m) => m.id === packet.id)) return prev;
-            return [...prev, packet as Packet];
+            if (prev.some((m) => m.id === normalizedPacket.id)) return prev;
+            return [...prev, normalizedPacket];
           });
 
           if (packet.kind === "dm") {
@@ -381,14 +986,17 @@ export default function App() {
                     : c
                 );
               }
-              return [
-                ...prev,
-                {
-                  alias: packet.sender_alias || "Inbound Peer",
-                  pubkey: packet.sender_pubkey,
-                  addr: senderAddr || "127.0.0.1:9877",
-                },
-              ];
+              const inboundContact: Contact = {
+                alias: packet.sender_alias || "Inbound Peer",
+                pubkey: packet.sender_pubkey,
+                addr: senderAddr || "127.0.0.1:9877",
+              };
+              invoke("save_contact", {
+                pubkey: inboundContact.pubkey,
+                onionAddress: inboundContact.addr,
+                alias: inboundContact.alias,
+              }).catch(console.error);
+              return [...prev, inboundContact];
             });
 
             const isViewing =
@@ -411,18 +1019,18 @@ export default function App() {
           } else if (packet.kind === "server") {
             const isViewing =
               navModeRef.current === "server" &&
-              activeServerIdRef.current === packet.room_id &&
+              activeDeckIdRef.current === packet.room_id &&
               activeChannelRef.current === packet.channel;
 
             if (!isViewing && statusRef.current !== "dnd") {
               setUnreads((prev) => ({
                 ...prev,
-                [`server:${packet.room_id}:${packet.channel}`]:
-                  (prev[`server:${packet.room_id}:${packet.channel}`] || 0) + 1,
+                [`deck:${packet.room_id}:${packet.channel}`]:
+                  (prev[`deck:${packet.room_id}:${packet.channel}`] || 0) + 1,
               }));
 
               pushToast({
-                title: `SWARM #${packet.channel} // ${packet.sender_alias}`,
+                title: `DECK #${packet.channel} // ${packet.sender_alias}`,
                 body: packet.text,
                 kind: "server",
                 roomId: packet.room_id,
@@ -431,8 +1039,12 @@ export default function App() {
             }
           }
         });
+        cleanupFns.push(unlisten);
 
-        cleanup = unlisten;
+        if (cancelled) {
+          cleanupFns.forEach((fn) => fn());
+          cleanupFns = [];
+        }
       } catch (err) {
         console.error("Init error:", err);
       }
@@ -440,7 +1052,8 @@ export default function App() {
 
     init();
     return () => {
-      if (cleanup) cleanup();
+      cancelled = true;
+      cleanupFns.forEach((fn) => fn());
     };
   }, [account]);
 
@@ -556,12 +1169,12 @@ export default function App() {
     }
   };
 
-  const parseAndAddInvite = (e: React.FormEvent) => {
+  const parseAndAddInvite = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!inviteInput.trim()) return;
     let targetPubkey = "";
     let targetAddr = "";
-    let alias = manualAlias.trim() || "Peer Node";
+    const alias = manualAlias.trim() || "Peer Node";
 
     const clean = inviteInput.trim().replace(/^nullpoint:\/\//, "");
     if (clean.includes("@")) {
@@ -576,120 +1189,646 @@ export default function App() {
       targetAddr = "127.0.0.1:9877";
     }
 
-    const newContact: Contact = { alias, pubkey: targetPubkey, addr: targetAddr };
+    let newContact: Contact = {
+      alias,
+      pubkey: targetPubkey,
+      addr: targetAddr,
+      status: "pending_outgoing",
+    };
+
+    if (isTauri) {
+      try {
+        const saved = await invoke<VaultContact>("send_friend_request", {
+          peerPubkey: targetPubkey,
+          peerOnion: targetAddr,
+          alias,
+        });
+        newContact = {
+          alias: saved.alias,
+          pubkey: saved.pubkey,
+          addr: saved.onion_address,
+          status: saved.status || "pending_outgoing",
+        };
+        pushToast({
+          title:
+            newContact.status === "accepted"
+              ? `CIRCUIT ACTIVE // ${newContact.alias}`
+              : `FRIEND REQUEST SENT // ${newContact.alias}`,
+          body:
+            newContact.status === "accepted"
+              ? "Mutual peer circuit active."
+              : "Signed request dispatched (with Deck blind mailbox fallback if offline).",
+          kind: "dm",
+          targetId: newContact.pubkey,
+        });
+      } catch (err) {
+        pushToast({
+          title: "FRIEND REQUEST ERROR",
+          body: String(err),
+          kind: "dm",
+        });
+      }
+    }
+
     setContacts((prev) => {
-      if (prev.some((c) => c.pubkey === newContact.pubkey)) return prev;
-      return [...prev, newContact];
+      const filtered = prev.filter((c) => c.pubkey !== newContact.pubkey);
+      return [...filtered, newContact];
     });
-    setActiveContact(newContact);
-    setNavMode("dm");
+    await handleSelectContact(newContact);
     setInviteInput("");
     setManualAlias("");
     setShowAddContactModal(false);
   };
 
-  const handleAcceptRequest = async (req: FriendRequestPacket) => {
-    const myPub = identity?.pubkey || account?.pubkey || "";
-    const myAlias = account?.username || identity?.alias || "mvoorhies";
-    const myAddr = identity?.onion_address || `127.0.0.1:${identity?.local_port || 9876}`;
-
-    const acceptPacket: FriendAcceptPacket = {
-      kind: "friend_accept",
-      id: generateId(),
-      sender_pubkey: myPub,
-      sender_alias: myAlias,
-      sender_addr: myAddr,
-      recipient_pubkey: req.sender_pubkey,
-    };
-
-    try {
-      await invoke("send_packet", {
-        targetAddr: req.sender_addr,
-        packet: acceptPacket,
-      });
-    } catch (err) {
-      console.error("Failed to send friend_accept packet:", err);
+  const handleSelectContact = async (c: Contact) => {
+    setActiveContact(c);
+    setNavMode("dm");
+    if (isTauri && account && c.pubkey) {
+      try {
+        const rows = await invoke<VaultMessage[]>("load_messages", {
+          peerPubkey: c.pubkey,
+          limit: 200,
+        });
+        const mapped: Packet[] = rows.map((vm) => {
+          const isFromMe = vm.sender_pubkey === account.pubkey;
+          return {
+            kind: "dm",
+            id: vm.id,
+            sender_pubkey: vm.sender_pubkey,
+            sender_alias: isFromMe ? account.username : c.alias,
+            recipient_pubkey: isFromMe ? c.pubkey : account.pubkey,
+            text: vm.content,
+            timestamp: String(vm.timestamp),
+            status: vm.status,
+          };
+        });
+        setMessages((prev) => {
+          const byId = new Map(prev.map((m) => [m.id, m]));
+          for (const m of mapped) {
+            byId.set(m.id, m);
+          }
+          return Array.from(byId.values());
+        });
+      } catch (err) {
+        console.error("Failed to load contact messages:", err);
+      }
     }
+  };
 
-    const newPeer: Contact = {
+  const handleDeleteContact = async (pubkey: string) => {
+    if (isTauri) {
+      try {
+        await invoke("delete_contact", { pubkey });
+      } catch (err) {
+        console.error("Failed to delete contact:", err);
+        return;
+      }
+    }
+    setContacts((prev) => prev.filter((c) => c.pubkey !== pubkey));
+    if (activeContact?.pubkey === pubkey) {
+      setActiveContact(null);
+      setNavMode("deck");
+    }
+  };
+
+  const handleAcceptRequest = async (req: FriendRequestPacket) => {
+    let newPeer: Contact = {
       alias: req.sender_alias || "Verified Peer",
       pubkey: req.sender_pubkey,
       addr: req.sender_addr,
+      status: "accepted",
     };
-    setContacts((prev) => [...prev.filter((c) => c.addr !== newPeer.addr), newPeer]);
-    setIncomingRequests((prev) => prev.filter((r) => r.id !== req.id));
-    setActiveContact(newPeer);
-    setNavMode("dm");
+
+    if (isTauri) {
+      try {
+        const accepted = await invoke<VaultContact>("accept_friend_request", {
+          senderPubkey: req.sender_pubkey,
+        });
+        newPeer = {
+          alias: accepted.alias,
+          pubkey: accepted.pubkey,
+          addr: accepted.onion_address,
+          status: "accepted",
+        };
+      } catch (err) {
+        console.error("Failed to accept friend request:", err);
+      }
+    }
+
+    setContacts((prev) => [
+      ...prev.filter((c) => c.pubkey !== newPeer.pubkey && c.addr !== newPeer.addr),
+      newPeer,
+    ]);
+    setIncomingRequests((prev) =>
+      prev.filter((r) => r.id !== req.id && r.sender_pubkey !== req.sender_pubkey)
+    );
+    await handleSelectContact(newPeer);
+  };
+
+  const handleDenyRequest = async (req: FriendRequestPacket) => {
+    if (isTauri) {
+      try {
+        await invoke("deny_friend_request", { senderPubkey: req.sender_pubkey });
+      } catch (err) {
+        console.error("Failed to deny friend request:", err);
+      }
+    }
+    setIncomingRequests((prev) =>
+      prev.filter((r) => r.id !== req.id && r.sender_pubkey !== req.sender_pubkey)
+    );
+  };
+
+  const handleToggleCloseToTray = async () => {
+    if (traySettingsSaving) return;
+    const nextVal = !closeToTray;
+    setTraySettingsSaving(true);
+    try {
+      const updated = await invoke<boolean>("set_close_to_tray", {
+        closeToTray: nextVal,
+      });
+      setCloseToTray(updated);
+      pushToast({
+        title: updated ? "TRAY PERSISTENCE // ON" : "TRAY PERSISTENCE // OFF",
+        body: updated
+          ? "Closing the main window hides NullPoint to the system tray."
+          : "Closing the main window will exit NullPoint completely.",
+        kind: "server",
+      });
+    } catch (err) {
+      pushToast({
+        title: "TRAY SETTING ERROR",
+        body: String(err),
+        kind: "server",
+      });
+    } finally {
+      setTraySettingsSaving(false);
+    }
+  };
+
+  const handleToggleAutostart = async () => {
+    if (traySettingsSaving) return;
+    const nextVal = !autostartEnabled;
+    setTraySettingsSaving(true);
+    try {
+      const updated = await invoke<boolean>("set_autostart_enabled", {
+        enabled: nextVal,
+      });
+      setAutostartEnabled(updated);
+      pushToast({
+        title: updated ? "LOGIN AUTOSTART // ENABLED" : "LOGIN AUTOSTART // DISABLED",
+        body: updated
+          ? "NullPoint will launch silently into the system tray on login."
+          : "NullPoint will no longer launch automatically on login.",
+        kind: "server",
+      });
+    } catch (err) {
+      pushToast({
+        title: "AUTOSTART ERROR",
+        body: String(err),
+        kind: "server",
+      });
+    } finally {
+      setTraySettingsSaving(false);
+    }
   };
 
   const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!inputText.trim() || !identity) return;
 
-    const time = new Date().toLocaleTimeString([], {
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-      hour12: false,
-    });
+    const nowMs = Date.now();
     const messageId = generateId();
+    const textToSend = inputText;
+    const replyId = replyingTo?.id ?? null;
+
+    setInputText("");
+    setReplyingTo(null);
+
+    let embedJson: string | null = null;
+    if (isTauri) {
+      const detectedUrl = extractFirstHttpUrl(textToSend);
+      if (detectedUrl) {
+        const preview = await invoke<LinkPreview>("fetch_link_preview", {
+          url: detectedUrl,
+        }).catch(() => null);
+        if (preview && (preview.title || preview.description || preview.site_name)) {
+          embedJson = JSON.stringify(preview);
+        }
+      }
+    }
 
     if (navMode === "dm" && activeContact) {
-      const packet: Packet = {
+      const targetAddr = (!activeContact.addr || activeContact.addr === "inbound_circuit")
+        ? "127.0.0.1:9877"
+        : activeContact.addr;
+
+      const optimisticPacket: Packet = {
         kind: "dm",
         id: messageId,
         sender_pubkey: identity.pubkey,
         sender_alias: identity.alias,
         recipient_pubkey: activeContact.pubkey || "pending",
-        text: inputText,
-        timestamp: time,
+        text: textToSend,
+        timestamp: String(nowMs),
+        status: "queued",
+        reply_to_id: replyId,
+        embed_json: embedJson,
       };
 
-      setMessages((prev) => [...prev, packet]);
-      setInputText("");
+      setMessages((prev) => [...prev, optimisticPacket]);
 
-      const targetAddr = (!activeContact.addr || activeContact.addr === "inbound_circuit")
-        ? "127.0.0.1:9877"
-        : activeContact.addr;
-
-      if (isTauri && targetAddr) {
-        await invoke("send_packet", {
+      if (isTauri) {
+        await invoke("send_message", {
+          id: messageId,
+          peerPubkey: activeContact.pubkey || "pending",
           targetAddr,
-          packet,
+          senderPubkey: identity.pubkey,
+          senderAlias: identity.alias,
+          content: textToSend,
+          timestamp: nowMs,
+          replyToId: replyId,
+          embedJson,
         }).catch((err) => {
           pushToast({
-            title: "CIRCUIT TX ERROR",
+            title: "VAULT OUTBOX ERROR",
             body: String(err),
             kind: "dm",
           });
         });
       }
     } else if (navMode === "server") {
-      const srv = servers.find((s) => s.id === activeServerId);
-      if (!srv) return;
-
-      const packet: Packet = {
-        kind: "server",
-        id: messageId,
-        room_id: srv.id,
-        channel: activeChannel,
-        sender_alias: identity.alias,
-        sender_pubkey: identity.pubkey || account?.pubkey || "",
-        text: inputText,
-        timestamp: time,
-      };
-
-      setMessages((prev) => [...prev, packet]);
-      setInputText("");
+      const deck = decks.find((d) => d.deck_id === activeDeckId);
+      if (!deck) return;
+      if (revokedDecks[deck.deck_id]) {
+        pushToast({
+          title: "DECK ACCESS REVOKED",
+          body: revokedDecks[deck.deck_id].reason,
+          kind: "server",
+          roomId: deck.deck_id,
+        });
+        return;
+      }
 
       if (isTauri) {
-        const targets = Array.from(
-          new Set([...srv.peers, ...contacts.map((c) => c.addr)].filter((a) => a && a !== "inbound_circuit"))
-        );
-        for (const peer of targets) {
-          await invoke("send_packet", { targetAddr: peer, packet }).catch(console.error);
+        try {
+          const saved = await invoke<VaultDeckMessage>("send_deck_message", {
+            deckId: deck.deck_id,
+            channel: activeChannel,
+            content: textToSend,
+            replyToId: replyId,
+            embedJson,
+          });
+          setDeckMessages((prev) => {
+            if (prev.some((m) => m.id === saved.id)) return prev;
+            return [...prev, saved];
+          });
+        } catch (err) {
+          const errStr = String(err);
+          const upper = errStr.toUpperCase();
+          if (upper.includes("DECK_BANNED") || upper.includes("DECK_KICKED")) {
+            setRevokedDecks((prev) => ({
+              ...prev,
+              [deck.deck_id]: {
+                action: upper.includes("DECK_BANNED") ? "ban" : "kick",
+                reason: errStr,
+              },
+            }));
+          }
+          pushToast({
+            title: "DECK QUIC TX ERROR",
+            body: errStr,
+            kind: "server",
+            roomId: deck.deck_id,
+            targetId: activeChannel,
+          });
         }
       }
+    }
+  };
+
+  const handleSelectDeckChannel = async (deckId: string, channel: string) => {
+    setActiveDeckId(deckId);
+    setActiveChannel(channel);
+    setNavMode("server");
+    setReplyingTo(null);
+    setReactionPickerForId(null);
+    setShowMembersPopover(false);
+    if (isTauri) {
+      try {
+        const [rows, members, reactions] = await Promise.all([
+          invoke<VaultDeckMessage[]>("load_deck_messages", {
+            deckId,
+            channel,
+            limit: 200,
+          }),
+          invoke<VaultDeckMember[]>("load_deck_members", { deckId }).catch(() => []),
+          invoke<VaultDeckReaction[]>("load_deck_reactions", {
+            deckId,
+            channel,
+          }).catch(() => []),
+        ]);
+        setDeckMessages((prev) => {
+          const byId = new Map(prev.map((m) => [m.id, m]));
+          for (const r of rows) {
+            byId.set(r.id, r);
+          }
+          return Array.from(byId.values());
+        });
+        setDeckMembers((prev) => ({ ...prev, [deckId]: members }));
+        const grouped: Record<string, VaultDeckReaction[]> = {};
+        for (const rx of reactions) {
+          if (!grouped[rx.message_id]) grouped[rx.message_id] = [];
+          grouped[rx.message_id].push(rx);
+        }
+        setDeckReactions((prev) => ({ ...prev, ...grouped }));
+      } catch (err) {
+        console.error("Failed to load deck messages:", err);
+      }
+    }
+  };
+
+  const handleSetMemberRole = async (
+    deckId: string,
+    targetPubkey: string,
+    role: "admin" | "mod" | "member"
+  ) => {
+    try {
+      const updated = await invoke<VaultDeckMember[]>("set_member_role", {
+        deckId,
+        targetPubkey,
+        role,
+      });
+      setDeckMembers((prev) => ({ ...prev, [deckId]: updated }));
+    } catch (err) {
+      pushToast({ title: "ROLE UPDATE ERROR", body: String(err), kind: "server" });
+    }
+  };
+
+  const refreshBannedPubkeys = async (deckId: string) => {
+    if (!isTauri) return;
+    try {
+      const banned = await invoke<string[]>("load_deck_banned_pubkeys", { deckId });
+      setBannedPubkeysByDeck((prev) => ({ ...prev, [deckId]: banned }));
+    } catch (_) {}
+  };
+
+  const handleModerateMember = async (
+    deckId: string,
+    targetPubkey: string,
+    action: "kick" | "ban" | "unban" | "timeout",
+    durationSecs?: number
+  ) => {
+    try {
+      const updated = await invoke<VaultDeckMember[]>("moderate_member", {
+        deckId,
+        targetPubkey,
+        action,
+        durationSecs: durationSecs ?? null,
+      });
+      const normTarget = targetPubkey.trim().replace(/^ed25519_/, "");
+      const filtered =
+        action === "kick" || action === "ban"
+          ? updated.filter((m) => m.pubkey.trim().replace(/^ed25519_/, "") !== normTarget)
+          : updated;
+      setDeckMembers((prev) => ({ ...prev, [deckId]: filtered }));
+      if (action === "ban" || action === "unban") {
+        await refreshBannedPubkeys(deckId);
+      }
+      pushToast({
+        title: `MODERATION // ${action.toUpperCase()}`,
+        body: `Action applied to ${targetPubkey.slice(0, 14)}...`,
+        kind: "server",
+      });
+    } catch (err) {
+      pushToast({ title: "MODERATION ERROR", body: String(err), kind: "server" });
+    }
+  };
+
+  const openEditDeckModal = (deck: VaultDeck) => {
+    setEditDeckId(deck.deck_id);
+    setEditDeckName(deck.name);
+    setEditDeckDescription(deck.description || "");
+    setEditDeckChannels(deck.channels.length > 0 ? [...deck.channels] : ["general"]);
+    setEditNewChannelName("");
+    setConfirmDeleteDeck(false);
+    setShowEditDeckModal(true);
+  };
+
+  const handleSaveEditDeck = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editDeckId || !editDeckName.trim() || editDeckChannels.length === 0) return;
+    setDeckMgmtBusy(true);
+    try {
+      const cleanedChannels = editDeckChannels
+        .map((c) => c.trim().toLowerCase().replace(/\s+/g, "-"))
+        .filter(Boolean);
+      const updated = await invoke<VaultDeck>("update_deck_metadata", {
+        deckId: editDeckId,
+        name: editDeckName.trim(),
+        description: editDeckDescription.trim(),
+        channels: cleanedChannels.length > 0 ? cleanedChannels : ["general"],
+      });
+      setDecks((prev) => prev.map((d) => (d.deck_id === updated.deck_id ? updated : d)));
+      if (activeDeckId === updated.deck_id && !updated.channels.includes(activeChannel)) {
+        setActiveChannel(updated.channels[0] || "general");
+      }
+      setShowEditDeckModal(false);
+      pushToast({
+        title: "DECK UPDATED",
+        body: `${updated.name} saved and broadcast to connected peers.`,
+        kind: "server",
+      });
+    } catch (err) {
+      pushToast({ title: "DECK UPDATE ERROR", body: String(err), kind: "server" });
+    } finally {
+      setDeckMgmtBusy(false);
+    }
+  };
+
+  const handleDeleteDeck = async (deckId: string) => {
+    setDeckMgmtBusy(true);
+    try {
+      await invoke("delete_deck", { deckId });
+      setShowEditDeckModal(false);
+      setConfirmDeleteDeck(false);
+    } catch (err) {
+      pushToast({ title: "DELETE DECK ERROR", body: String(err), kind: "server" });
+    } finally {
+      setDeckMgmtBusy(false);
+    }
+  };
+
+  const handleLeaveDeck = async (deckId: string) => {
+    setDeckMgmtBusy(true);
+    try {
+      await invoke("leave_deck", { deckId });
+    } catch (err) {
+      pushToast({ title: "LEAVE DECK ERROR", body: String(err), kind: "server" });
+    } finally {
+      setDeckMgmtBusy(false);
+    }
+  };
+
+  const handleDeleteDeckMessage = async (
+    deckId: string,
+    channel: string,
+    messageId: string
+  ) => {
+    try {
+      await invoke("delete_deck_message", { deckId, channel, messageId });
+      setDeckMessages((prev) => prev.filter((m) => m.id !== messageId));
+    } catch (err) {
+      pushToast({ title: "DELETE ERROR", body: String(err), kind: "server" });
+    }
+  };
+
+  const handleToggleReaction = async (
+    deckId: string,
+    channel: string,
+    messageId: string,
+    emoji: string
+  ) => {
+    setReactionPickerForId(null);
+    try {
+      const updated = await invoke<VaultDeckReaction[]>("toggle_deck_reaction", {
+        deckId,
+        channel,
+        messageId,
+        emoji,
+      });
+      setDeckReactions((prev) => ({ ...prev, [messageId]: updated }));
+    } catch (err) {
+      const errStr = String(err);
+      const upper = errStr.toUpperCase();
+      if (upper.includes("DECK_BANNED") || upper.includes("DECK_KICKED")) {
+        setRevokedDecks((prev) => ({
+          ...prev,
+          [deckId]: {
+            action: upper.includes("DECK_BANNED") ? "ban" : "kick",
+            reason: errStr,
+          },
+        }));
+      }
+      pushToast({ title: "REACTION ERROR", body: errStr, kind: "server" });
+    }
+  };
+
+  const copyDeckInviteUri = async (deck: VaultDeck) => {
+    const modePrefix = deck.transport_mode === "ghost" ? "ghost" : "live";
+    const addrSuffix =
+      modePrefix === "live" && deck.host_addr_ticket
+        ? `?addr=${deck.host_addr_ticket}`
+        : "";
+    let uri = `nullpoint-deck://${modePrefix}/${deck.deck_id}@${deck.host_endpoint_id}${addrSuffix}#${deck.invite_secret}`;
+    if (isTauri) {
+      try {
+        uri = await invoke<string>("get_deck_invite_uri", { deckId: deck.deck_id });
+      } catch (_) {}
+    }
+    navigator.clipboard.writeText(uri);
+    setCopiedDeckId(deck.deck_id);
+    setTimeout(() => setCopiedDeckId(null), 2000);
+  };
+
+  const handleToggleStrictNoDns = async () => {
+    if (privacySaving) return;
+    const nextVal = !strictNoDnsIroh;
+    setPrivacySaving(true);
+    try {
+      const updated = await invoke<PrivacySettings>("set_privacy_settings", {
+        strictNoDnsIroh: nextVal,
+      });
+      setStrictNoDnsIroh(updated.strict_no_dns_iroh);
+      pushToast({
+        title: updated.strict_no_dns_iroh
+          ? "ZERO-DNS IROH // ENABLED"
+          : "LIVE DISCOVERY // ENABLED",
+        body: updated.strict_no_dns_iroh
+          ? "Live Decks use presets::Minimal (zero iroh.link DNS/Pkarr lookups)."
+          : "Live Decks can publish/resolve via Pkarr on next endpoint start.",
+        kind: "server",
+      });
+    } catch (err) {
+      pushToast({
+        title: "PRIVACY SETTING ERROR",
+        body: String(err),
+        kind: "server",
+      });
+    } finally {
+      setPrivacySaving(false);
+    }
+  };
+
+  const handleCreateDeck = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newDeckName.trim()) return;
+    const channels = newDeckChannels
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    try {
+      const created = await invoke<CreateDeckResult>("create_deck", {
+        name: newDeckName.trim(),
+        channels: channels.length > 0 ? channels : ["general"],
+        transportMode: newDeckMode,
+      });
+      setDecks((prev) => [...prev, created.deck]);
+      navigator.clipboard.writeText(created.invite_uri);
+      setCopiedDeckId(created.deck.deck_id);
+      setTimeout(() => setCopiedDeckId(null), 2500);
+      pushToast({
+        title: `${created.deck.transport_mode === "ghost" ? "GHOST" : "LIVE"} DECK CREATED // ${created.deck.name}`,
+        body: "Invite URI copied to clipboard",
+        kind: "server",
+        roomId: created.deck.deck_id,
+        targetId: created.deck.channels[0] || "general",
+      });
+      setNewDeckName("");
+      setNewDeckChannels("general, lobby");
+      setNewDeckMode("ghost");
+      setShowCreateDeckModal(false);
+      await handleSelectDeckChannel(
+        created.deck.deck_id,
+        created.deck.channels[0] || "general"
+      );
+    } catch (err) {
+      pushToast({
+        title: "CREATE DECK ERROR",
+        body: String(err),
+        kind: "server",
+      });
+    }
+  };
+
+  const handleJoinDeck = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!joinDeckUri.trim()) return;
+    setJoinDeckError("");
+    setJoinDeckBusy(true);
+    try {
+      const joined = await invoke<VaultDeck>("join_deck", {
+        inviteUri: joinDeckUri.trim(),
+      });
+      setDecks((prev) => [
+        ...prev.filter((d) => d.deck_id !== joined.deck_id),
+        joined,
+      ]);
+      setJoinDeckUri("");
+      setShowJoinDeckModal(false);
+      const firstCh = joined.channels[0] || "general";
+      await handleSelectDeckChannel(joined.deck_id, firstCh);
+      pushToast({
+        title: `DECK SYNCED // ${joined.name}`,
+        body: `Connected to host ${joined.host_endpoint_id.slice(0, 12)}...`,
+        kind: "server",
+        roomId: joined.deck_id,
+        targetId: firstCh,
+      });
+    } catch (err: any) {
+      setJoinDeckError(String(err));
+    } finally {
+      setJoinDeckBusy(false);
     }
   };
 
@@ -700,24 +1839,48 @@ export default function App() {
     setTimeout(() => setCopiedKey(false), 2000);
   };
 
-  const currentMessages = messages.filter((m) => {
-    if (navMode === "dm" && activeContact) {
-      if (m.kind !== "dm") return false;
-      const myPub = identity?.pubkey || account?.pubkey;
-      return (
-        (m.sender_pubkey === myPub && m.recipient_pubkey === (activeContact.pubkey || "pending")) ||
-        (activeContact.pubkey && m.sender_pubkey === activeContact.pubkey) ||
-        (!activeContact.pubkey && m.sender_pubkey !== myPub)
-      );
-    }
-    if (navMode === "server") {
-      return m.kind === "server" && m.room_id === activeServerId && m.channel === activeChannel;
-    }
-    return false;
-  });
+  const currentMessages: Packet[] =
+    navMode === "dm" && activeContact
+      ? messages.filter((m) => {
+          if (m.kind !== "dm") return false;
+          const myPub = identity?.pubkey || account?.pubkey;
+          return (
+            (m.sender_pubkey === myPub &&
+              m.recipient_pubkey === (activeContact.pubkey || "pending")) ||
+            (activeContact.pubkey && m.sender_pubkey === activeContact.pubkey) ||
+            (!activeContact.pubkey && m.sender_pubkey !== myPub)
+          );
+        })
+      : navMode === "server" && activeDeckId
+      ? deckMessages
+          .filter((dm) => dm.deck_id === activeDeckId && dm.channel === activeChannel)
+          .map((dm) => ({
+            kind: "server" as const,
+            id: dm.id,
+            room_id: dm.deck_id,
+            channel: dm.channel,
+            sender_alias: dm.sender_alias,
+            sender_pubkey: dm.sender_pubkey,
+            text: dm.content,
+            timestamp: String(dm.timestamp),
+            reply_to_id: dm.reply_to_id ?? null,
+            embed_json: dm.embed_json ?? null,
+          }))
+      : [];
 
   const isTorOnline = Boolean(identity?.onion_address);
-  const activeServer = servers.find((s) => s.id === activeServerId);
+  const activeDeck = decks.find((d) => d.deck_id === activeDeckId);
+  const currentDeckMembers = activeDeckId ? deckMembers[activeDeckId] || [] : [];
+  const myPubkeyNormalized = identity?.pubkey || account?.pubkey || "";
+  const myDeckMember = currentDeckMembers.find((m) => m.pubkey === myPubkeyNormalized);
+  const myDeckRole = myDeckMember?.role || (activeDeck?.is_host ? "owner" : "member");
+  const canModerateDeck =
+    navMode === "server" && ["owner", "admin", "mod"].includes(myDeckRole);
+  const activeDeckRevocation =
+    navMode === "server" && activeDeck ? revokedDecks[activeDeck.deck_id] : undefined;
+  const activeDeckBannedPubkeys = activeDeck
+    ? bannedPubkeysByDeck[activeDeck.deck_id] || []
+    : [];
 
   return (
     <div
@@ -738,13 +1901,10 @@ export default function App() {
               if (toast.kind === "dm" && toast.targetId) {
                 const c = contacts.find((item) => item.pubkey === toast.targetId);
                 if (c) {
-                  setActiveContact(c);
-                  setNavMode("dm");
+                  handleSelectContact(c);
                 }
               } else if (toast.kind === "server" && toast.roomId && toast.targetId) {
-                setActiveServerId(toast.roomId);
-                setActiveChannel(toast.targetId);
-                setNavMode("server");
+                handleSelectDeckChannel(toast.roomId, toast.targetId);
               }
               setToasts((prev) => prev.filter((t) => t.id !== toast.id));
             }}
@@ -769,16 +1929,18 @@ export default function App() {
             onClick={() => setNavMode("deck")}
             className="flex items-center gap-2.5 group cursor-pointer"
           >
-            <div className="w-7 h-7 rounded bg-gradient-to-br from-cyan-500/20 to-violet-500/20 border border-cyan-400/40 flex items-center justify-center shadow-[0_0_15px_rgba(6,182,212,0.2)] group-hover:border-cyan-300 transition-all">
-              <span className="font-mono font-black text-xs text-cyan-300 tracking-tighter">NP</span>
-            </div>
+            <img
+              src="/nullpoint-icon.png"
+              alt="NullPoint"
+              className="w-8 h-8 rounded-full object-contain drop-shadow-[0_0_10px_rgba(6,182,212,0.45)] group-hover:scale-105 transition-transform"
+            />
             <div className="flex flex-col text-left">
               <div className="flex items-center gap-1.5">
                 <span className="text-xs font-mono font-bold tracking-widest text-white uppercase">
                   NULLPOINT
                 </span>
                 <span className="text-[10px] font-mono text-cyan-400/80 bg-cyan-950/60 px-1.5 py-0.2 rounded border border-cyan-500/20">
-                  v0.1.0
+                  v{appVersion}
                 </span>
               </div>
             </div>
@@ -870,11 +2032,11 @@ export default function App() {
             {incomingRequests.length > 0 && (
               <div className="p-2.5 rounded-md bg-amber-500/10 border border-amber-500/30 space-y-2">
                 <div className="text-[10px] font-mono font-bold uppercase tracking-wider text-amber-300">
-                  INBOUND CIRCUIT REQUESTS ({incomingRequests.length})
+                  INCOMING REQUESTS ({incomingRequests.length})
                 </div>
                 {incomingRequests.map((req) => (
                   <div
-                    key={req.id}
+                    key={req.sender_pubkey || req.id}
                     className="p-2 rounded bg-black/40 border border-white/[0.06] flex flex-col gap-1.5"
                   >
                     <div className="text-xs font-mono font-semibold text-white truncate">
@@ -891,12 +2053,10 @@ export default function App() {
                         ACCEPT
                       </button>
                       <button
-                        onClick={() =>
-                          setIncomingRequests((prev) => prev.filter((r) => r.id !== req.id))
-                        }
+                        onClick={() => handleDenyRequest(req)}
                         className="px-2 py-1 bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 rounded text-[10px] font-mono cursor-pointer"
                       >
-                        DROP
+                        DENY
                       </button>
                     </div>
                   </div>
@@ -931,16 +2091,17 @@ export default function App() {
                   {contacts.map((c) => {
                     const unreadCount =
                       (c.pubkey ? unreads[`dm:${c.pubkey}`] : 0) || unreads[`dm:${c.addr}`] || 0;
-                    const isSelected = navMode === "dm" && activeContact?.addr === c.addr;
+                    const isSelected =
+                      navMode === "dm" &&
+                      (activeContact?.pubkey
+                        ? activeContact.pubkey === c.pubkey
+                        : activeContact?.addr === c.addr);
                     const isOnion = c.addr.endsWith(".onion");
 
                     return (
                       <div
-                        key={c.addr + c.alias}
-                        onClick={() => {
-                          setActiveContact(c);
-                          setNavMode("dm");
-                        }}
+                        key={c.pubkey || c.addr + c.alias}
+                        onClick={() => handleSelectContact(c)}
                         className={`group px-2.5 py-2 rounded-md flex items-center justify-between cursor-pointer border transition-all ${
                           isSelected
                             ? "bg-cyan-500/15 border-cyan-500/40 text-white shadow-[inset_0_0_12px_rgba(6,182,212,0.12)]"
@@ -951,10 +2112,22 @@ export default function App() {
                           <div className="flex items-center gap-1.5">
                             <span
                               className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${
-                                isOnion ? "bg-cyan-400" : "bg-emerald-400"
+                                c.status === "pending_outgoing"
+                                  ? "bg-amber-400 animate-pulse"
+                                  : isOnion
+                                    ? "bg-cyan-400"
+                                    : "bg-emerald-400"
                               }`}
                             />
                             <span className="text-xs font-medium truncate">{c.alias}</span>
+                            {c.status === "pending_outgoing" && (
+                              <span
+                                title="Friend request sent — waiting for peer acceptance"
+                                className="px-1 py-0.2 text-[8px] font-mono font-bold uppercase rounded bg-amber-500/15 border border-amber-400/40 text-amber-300 flex-shrink-0"
+                              >
+                                PENDING
+                              </span>
+                            )}
                             {renderDevBadge(c.pubkey)}
                           </div>
                           <div className="text-[10px] font-mono text-slate-500 truncate pl-3">
@@ -962,11 +2135,24 @@ export default function App() {
                           </div>
                         </div>
 
-                        {unreadCount > 0 && (
-                          <span className="ml-2 px-1.5 py-0.5 text-[10px] font-mono font-bold bg-cyan-500 text-slate-950 rounded">
-                            {unreadCount}
-                          </span>
-                        )}
+                        <div className="flex items-center gap-1.5 ml-2">
+                          {unreadCount > 0 && (
+                            <span className="px-1.5 py-0.5 text-[10px] font-mono font-bold bg-cyan-500 text-slate-950 rounded">
+                              {unreadCount}
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            title="Remove contact"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleDeleteContact(c.pubkey);
+                            }}
+                            className="opacity-0 group-hover:opacity-100 px-1 py-0.5 text-[10px] font-mono text-slate-500 hover:text-rose-400 transition-opacity cursor-pointer"
+                          >
+                            ×
+                          </button>
+                        </div>
                       </div>
                     );
                   })}
@@ -974,78 +2160,143 @@ export default function App() {
               )}
             </div>
 
-            {/* MESH SWARMS (GROUP CHANNELS) */}
+            {/* MULTI-CHANNEL DECKS (IROH QUIC P2P) */}
             <div>
               <div className="flex items-center justify-between mb-2 px-1">
                 <span className="text-[10px] font-mono font-bold tracking-widest text-slate-400 uppercase">
-                  MESH SWARMS
+                  DECKS ({decks.length})
                 </span>
-                <button
-                  onClick={() => setShowAddServerModal(true)}
-                  className="text-[10px] font-mono text-violet-300 hover:text-violet-200 px-1.5 py-0.5 rounded bg-violet-500/10 border border-violet-500/30 cursor-pointer"
-                >
-                  + NEW SWARM
-                </button>
-              </div>
-
-              <div className="space-y-3">
-                {servers.map((srv) => (
-                  <div
-                    key={srv.id}
-                    className="p-2 rounded-md bg-white/[0.015] border border-white/[0.06] space-y-1"
+                <div className="flex items-center gap-1">
+                  <button
+                    onClick={() => {
+                      setJoinDeckError("");
+                      setShowJoinDeckModal(true);
+                    }}
+                    className="text-[10px] font-mono text-cyan-300 hover:text-cyan-200 px-1.5 py-0.5 rounded bg-cyan-500/10 border border-cyan-500/30 cursor-pointer"
                   >
-                    <div className="flex items-center justify-between px-1 pb-1 border-b border-white/[0.05]">
-                      <span className="text-[11px] font-mono font-bold text-violet-300 truncate">
-                        {srv.name}
-                      </span>
-                      <button
-                        onClick={() => {
-                          setActiveServerId(srv.id);
-                          setShowAddChannelModal(true);
-                        }}
-                        className="text-[10px] font-mono text-slate-400 hover:text-white cursor-pointer"
-                        title="Add Swarm Channel"
-                      >
-                        + CH
-                      </button>
-                    </div>
-
-                    {srv.channels.map((ch) => {
-                      const chUnread = unreads[`server:${srv.id}:${ch}`] || 0;
-                      const isSelected =
-                        navMode === "server" &&
-                        activeServerId === srv.id &&
-                        activeChannel === ch;
-
-                      return (
-                        <button
-                          key={ch}
-                          onClick={() => {
-                            setActiveServerId(srv.id);
-                            setActiveChannel(ch);
-                            setNavMode("server");
-                          }}
-                          className={`w-full px-2 py-1.5 rounded text-left font-mono text-xs flex items-center justify-between transition-all cursor-pointer ${
-                            isSelected
-                              ? "bg-violet-500/20 text-violet-200 border border-violet-500/40"
-                              : "text-slate-400 hover:bg-white/[0.04] hover:text-slate-200 border border-transparent"
-                          }`}
-                        >
-                          <span className="truncate">
-                            <span className="text-violet-400/70 mr-1">#</span>
-                            {ch}
-                          </span>
-                          {chUnread > 0 && (
-                            <span className="px-1.5 py-0.2 text-[10px] font-bold bg-violet-500 text-white rounded">
-                              {chUnread}
-                            </span>
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
-                ))}
+                    + JOIN
+                  </button>
+                  <button
+                    onClick={() => setShowCreateDeckModal(true)}
+                    className="text-[10px] font-mono text-violet-300 hover:text-violet-200 px-1.5 py-0.5 rounded bg-violet-500/10 border border-violet-500/30 cursor-pointer"
+                  >
+                    + CREATE
+                  </button>
+                </div>
               </div>
+
+              {decks.length === 0 ? (
+                <div className="px-3 py-4 rounded border border-dashed border-white/[0.07] bg-white/[0.01] text-center space-y-1.5">
+                  <div className="text-[11px] font-mono text-slate-400">NO DECKS JOINED</div>
+                  <p className="text-[10px] text-slate-500 leading-relaxed">
+                    Host a <span className="font-mono text-emerald-400">Ghost Deck (Tor v3)</span> or{" "}
+                    <span className="font-mono text-amber-300">Live Deck (iroh QUIC)</span>, or join via{" "}
+                    <span className="font-mono text-cyan-400/80">nullpoint-deck://</span>.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {decks.map((d) => {
+                    const isGhost = d.transport_mode === "ghost";
+                    return (
+                    <div
+                      key={d.deck_id}
+                      className="p-2 rounded-md bg-white/[0.015] border border-white/[0.06] space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-1 px-1 pb-1 border-b border-white/[0.05]">
+                        <div className="flex items-center gap-1 min-w-0">
+                          <span
+                            className={`text-[11px] font-mono font-bold truncate ${
+                              isGhost ? "text-emerald-300" : "text-violet-300"
+                            }`}
+                          >
+                            {d.name}
+                          </span>
+                          <span
+                            title={
+                              isGhost
+                                ? "GHOST // IP-HIDDEN (TOR V3): Host and member IPs are hidden inside Tor v3 circuits."
+                                : "LIVE // DIRECT QUIC (IP VISIBLE TO ROOM): Direct iroh QUIC P2P can expose your IP address to the host and room peers."
+                            }
+                            className={`text-[8px] font-mono px-1 py-0.5 rounded border uppercase flex-shrink-0 ${
+                              isGhost
+                                ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-300"
+                                : "bg-amber-500/15 border-amber-500/35 text-amber-300"
+                            }`}
+                          >
+                            {isGhost ? "GHOST" : "LIVE"}
+                          </span>
+                          <span className="text-[9px] font-mono px-1 rounded bg-white/[0.05] text-slate-400 uppercase flex-shrink-0">
+                            {d.is_host ? "HOST" : "PEER"}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5 flex-shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => copyDeckInviteUri(d)}
+                            className="text-[9px] font-mono text-cyan-300 hover:text-cyan-200 cursor-pointer"
+                            title="Copy nullpoint-deck:// invite URI"
+                          >
+                            {copiedDeckId === d.deck_id ? "✓" : "URI"}
+                          </button>
+                          {d.is_host && (
+                            <button
+                              type="button"
+                              onClick={() => openEditDeckModal(d)}
+                              className="text-[10px] font-mono text-amber-300 hover:text-amber-200 cursor-pointer"
+                              title="Edit or Delete Deck"
+                            >
+                              ✎
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveDeckId(d.deck_id);
+                              setShowAddChannelModal(true);
+                            }}
+                            className="text-[10px] font-mono text-slate-400 hover:text-white cursor-pointer"
+                            title="Add Deck Channel"
+                          >
+                            + CH
+                          </button>
+                        </div>
+                      </div>
+
+                      {d.channels.map((ch) => {
+                        const chUnread = unreads[`deck:${d.deck_id}:${ch}`] || 0;
+                        const isSelected =
+                          navMode === "server" &&
+                          activeDeckId === d.deck_id &&
+                          activeChannel === ch;
+
+                        return (
+                          <button
+                            key={ch}
+                            onClick={() => handleSelectDeckChannel(d.deck_id, ch)}
+                            className={`w-full px-2 py-1.5 rounded text-left font-mono text-xs flex items-center justify-between transition-all cursor-pointer ${
+                              isSelected
+                                ? "bg-violet-500/20 text-violet-200 border border-violet-500/40"
+                                : "text-slate-400 hover:bg-white/[0.04] hover:text-slate-200 border border-transparent"
+                            }`}
+                          >
+                            <span className="truncate">
+                              <span className="text-violet-400/70 mr-1">#</span>
+                              {ch}
+                            </span>
+                            {chUnread > 0 && (
+                              <span className="px-1.5 py-0.2 text-[10px] font-bold bg-violet-500 text-white rounded">
+                                {chUnread}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  );
+                  })}
+                </div>
+              )}
             </div>
           </div>
 
@@ -1085,14 +2336,21 @@ export default function App() {
                 {/* Hero Header */}
                 <div className="p-6 rounded-xl bg-[#0b0f17]/80 backdrop-blur-xl border border-white/[0.08] shadow-2xl space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-4">
-                    <div>
-                      <div className="text-[11px] font-mono text-cyan-400 uppercase tracking-widest mb-1">
-                        // SELF-SOVEREIGN P2P TELEMETRY DECK
+                    <div className="flex items-center gap-4">
+                      <img
+                        src="/nullpoint-icon.png"
+                        alt="NullPoint"
+                        className="w-12 h-12 rounded-full object-contain drop-shadow-[0_0_14px_rgba(6,182,212,0.45)] flex-shrink-0"
+                      />
+                      <div>
+                        <div className="text-[11px] font-mono text-cyan-400 uppercase tracking-widest mb-1">
+                          // SELF-SOVEREIGN P2P TELEMETRY DECK
+                        </div>
+                        <h1 className="text-2xl font-mono font-bold text-white tracking-tight flex items-center">
+                          NODE: {account?.username || identity?.alias || "mvoorhies"}
+                          {renderDevBadge(identity?.pubkey || account?.pubkey)}
+                        </h1>
                       </div>
-                      <h1 className="text-2xl font-mono font-bold text-white tracking-tight flex items-center">
-                        NODE: {account?.username || identity?.alias || "mvoorhies"}
-                        {renderDevBadge(identity?.pubkey || account?.pubkey)}
-                      </h1>
                     </div>
                     <div className="flex items-center gap-2">
                       <button
@@ -1165,20 +2423,74 @@ export default function App() {
                     </div>
                     <div className="space-y-2 text-xs">
                       <div className="flex justify-between py-1 border-b border-white/[0.05]">
-                        <span className="text-slate-400">TRANSPORT LAYER</span>
+                        <span className="text-slate-400">1:1 DM TRANSPORT</span>
                         <span className="text-emerald-300">ARTI // TOR V3 HS</span>
+                      </div>
+                      <div className="flex justify-between py-1 border-b border-white/[0.05] gap-2">
+                        <span className="text-slate-400">IROH QUIC DECK ID</span>
+                        <span className="text-violet-300 truncate max-w-[190px]">
+                          {irohEndpointId ? `${irohEndpointId.slice(0, 14)}...` : "IDLE (GHOST-ONLY)"}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between py-1 border-b border-white/[0.05] gap-2">
+                        <span
+                          className="text-slate-400"
+                          title="When ON, Live Decks use iroh presets::Minimal (zero clearnet DNS or Pkarr lookups). Link previews always route strictly via Arti Tor."
+                        >
+                          ZERO-DNS IROH MODE
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleToggleStrictNoDns}
+                          disabled={privacySaving}
+                          className={`px-2 py-0.5 rounded border text-[10px] font-bold uppercase cursor-pointer transition-all ${
+                            strictNoDnsIroh
+                              ? "bg-emerald-500/15 border-emerald-400/40 text-emerald-300"
+                              : "bg-amber-500/15 border-amber-400/40 text-amber-300"
+                          }`}
+                        >
+                          {strictNoDnsIroh ? "STRICT // ON" : "PKARR // OFF"}
+                        </button>
+                      </div>
+                      <div className="flex items-center justify-between py-1 border-b border-white/[0.05] gap-2">
+                        <span className="text-slate-400">CLOSE TO SYSTEM TRAY</span>
+                        <button
+                          type="button"
+                          onClick={handleToggleCloseToTray}
+                          disabled={traySettingsSaving}
+                          className={`px-2 py-0.5 rounded border text-[10px] font-bold uppercase cursor-pointer transition-all ${
+                            closeToTray
+                              ? "bg-cyan-500/15 border-cyan-400/40 text-cyan-300"
+                              : "bg-white/[0.04] border-white/[0.12] text-slate-400"
+                          }`}
+                        >
+                          {closeToTray ? "ON" : "OFF"}
+                        </button>
+                      </div>
+                      <div className="flex items-center justify-between py-1 border-b border-white/[0.05] gap-2">
+                        <span className="text-slate-400">LAUNCH MINIMIZED ON LOGIN</span>
+                        <button
+                          type="button"
+                          onClick={handleToggleAutostart}
+                          disabled={traySettingsSaving}
+                          className={`px-2 py-0.5 rounded border text-[10px] font-bold uppercase cursor-pointer transition-all ${
+                            autostartEnabled
+                              ? "bg-cyan-500/15 border-cyan-400/40 text-cyan-300"
+                              : "bg-white/[0.04] border-white/[0.12] text-slate-400"
+                          }`}
+                        >
+                          {autostartEnabled ? "ON" : "OFF"}
+                        </button>
                       </div>
                       <div className="flex justify-between py-1 border-b border-white/[0.05]">
                         <span className="text-slate-400">SIGNATURE SCHEME</span>
                         <span className="text-cyan-300">Ed25519 (RFC 8032)</span>
                       </div>
-                      <div className="flex justify-between py-1 border-b border-white/[0.05]">
-                        <span className="text-slate-400">LOCAL FALLBACK SOCKET</span>
-                        <span className="text-slate-200">127.0.0.1:{identity?.local_port || 9876}</span>
-                      </div>
                       <div className="flex justify-between py-1">
-                        <span className="text-slate-400">KNOWN PEER CIRCUITS</span>
-                        <span className="text-white font-bold">{contacts.length} ACTIVE</span>
+                        <span className="text-slate-400">CIRCUITS / DECKS</span>
+                        <span className="text-white font-bold">
+                          {contacts.length} PEERS // {decks.length} DECKS
+                        </span>
                       </div>
                     </div>
                   </div>
@@ -1200,7 +2512,7 @@ export default function App() {
             /* ACTIVE STREAM VIEW (DIRECT PEER OR MESH SWARM) */
             <>
               {/* Stream Header */}
-              <div className="h-12 px-5 flex items-center justify-between border-b border-white/[0.07] bg-[#090c12]/60 backdrop-blur-md">
+              <div className="relative h-12 px-5 flex items-center justify-between border-b border-white/[0.07] bg-[#090c12]/60 backdrop-blur-md z-10">
                 {navMode === "dm" && activeContact ? (
                   <div className="flex items-center gap-3 min-w-0">
                     <span className="px-2 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/30 font-mono text-[10px] font-bold text-cyan-300 uppercase">
@@ -1210,21 +2522,85 @@ export default function App() {
                       {activeContact.alias}
                       {renderDevBadge(activeContact.pubkey)}
                     </span>
+                    {activeContact.status === "pending_outgoing" && (
+                      <span className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-400/40 font-mono text-[10px] font-bold text-amber-300 uppercase flex-shrink-0">
+                        PENDING ACCEPTANCE
+                      </span>
+                    )}
                     <span className="text-xs font-mono text-slate-500 truncate hidden sm:inline">
                       [{activeContact.addr}]
                     </span>
                   </div>
                 ) : (
-                  <div className="flex items-center gap-3">
-                    <span className="px-2 py-0.5 rounded bg-violet-500/15 border border-violet-500/30 font-mono text-[10px] font-bold text-violet-300 uppercase">
-                      SWARM
-                    </span>
-                    <span className="font-mono font-bold text-sm text-white">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    {activeDeck?.transport_mode === "ghost" ? (
+                      <span
+                        title="IP-hidden Tor v3 Onion Deck. Host and all members stay behind Arti onion circuits with zero DNS leaks. Text, roles, replies & reactions only."
+                        className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-400/40 font-mono text-[10px] font-bold text-emerald-300 uppercase flex-shrink-0"
+                      >
+                        GHOST // IP-HIDDEN (TOR V3)
+                      </span>
+                    ) : (
+                      <span
+                        title="Direct iroh QUIC P2P Deck. Low latency for fast chat and future voice/screen-share, but direct QUIC connections can reveal your IP address to room peers."
+                        className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-400/40 font-mono text-[10px] font-bold text-amber-300 uppercase flex-shrink-0"
+                      >
+                        LIVE // DIRECT QUIC (IP VISIBLE TO ROOM)
+                      </span>
+                    )}
+                    <span className="font-mono font-bold text-sm text-white flex-shrink-0">
                       #{activeChannel}
                     </span>
-                    <span className="text-xs font-mono text-slate-500">
-                      // {activeServer?.name}
+                    <span className="text-xs font-mono text-slate-500 truncate">
+                      // {activeDeck?.name}
+                      {activeDeck?.description ? ` — ${activeDeck.description}` : ""}
                     </span>
+                    {activeDeck && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => copyDeckInviteUri(activeDeck)}
+                          className="px-2 py-0.5 rounded bg-cyan-500/10 hover:bg-cyan-500/20 border border-cyan-500/30 text-[10px] font-mono text-cyan-300 cursor-pointer flex-shrink-0"
+                        >
+                          {copiedDeckId === activeDeck.deck_id ? "✓ INVITE COPIED" : "COPY DECK URI"}
+                        </button>
+                        {activeDeck.is_host ? (
+                          <button
+                            type="button"
+                            onClick={() => openEditDeckModal(activeDeck)}
+                            className="px-2 py-0.5 rounded bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-[10px] font-mono text-amber-300 cursor-pointer flex-shrink-0"
+                          >
+                            EDIT DECK
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={deckMgmtBusy}
+                            onClick={() => handleLeaveDeck(activeDeck.deck_id)}
+                            className="px-2 py-0.5 rounded bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-[10px] font-mono text-rose-300 cursor-pointer flex-shrink-0"
+                          >
+                            LEAVE DECK
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextOpen = !showMembersPopover;
+                            setShowMembersPopover(nextOpen);
+                            if (nextOpen && canModerateDeck) {
+                              refreshBannedPubkeys(activeDeck.deck_id);
+                            }
+                          }}
+                          className={`px-2 py-0.5 rounded border text-[10px] font-mono cursor-pointer transition-all flex-shrink-0 ${
+                            showMembersPopover
+                              ? "bg-violet-500/25 border-violet-400/50 text-violet-200"
+                              : "bg-white/[0.04] hover:bg-white/[0.08] border-white/[0.1] text-slate-300"
+                          }`}
+                        >
+                          MEMBERS ({currentDeckMembers.length})
+                        </button>
+                      </>
+                    )}
                   </div>
                 )}
 
@@ -1234,6 +2610,187 @@ export default function App() {
                 >
                   [ESC // DECK]
                 </button>
+
+                {/* Deck Members & Moderation Popover */}
+                {navMode === "server" && activeDeck && showMembersPopover && (
+                  <div className="absolute right-4 top-12 w-96 max-h-96 overflow-y-auto rounded-lg bg-[#0b0e15]/95 backdrop-blur-xl border border-violet-500/30 shadow-[0_16px_48px_rgba(0,0,0,0.85)] p-3 space-y-2 z-30 font-mono">
+                    <div className="flex items-center justify-between pb-2 border-b border-white/[0.08]">
+                      <span className="text-[10px] font-bold uppercase tracking-widest text-violet-300">
+                        DECK ROSTER // {activeDeck.name}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowMembersPopover(false)}
+                        className="text-[10px] text-slate-400 hover:text-white cursor-pointer"
+                      >
+                        [×]
+                      </button>
+                    </div>
+                    {currentDeckMembers.length === 0 ? (
+                      <div className="text-[11px] text-slate-500 py-2">
+                        No members synced yet.
+                      </div>
+                    ) : (
+                      currentDeckMembers.map((mem) => {
+                        const isSelf = mem.pubkey === myPubkeyNormalized;
+                        const canActOnTarget =
+                          canModerateDeck &&
+                          !isSelf &&
+                          roleRank(myDeckRole) > roleRank(mem.role);
+                        const canAssignRole =
+                          (myDeckRole === "owner" || myDeckRole === "admin") &&
+                          !isSelf &&
+                          roleRank(myDeckRole) > roleRank(mem.role);
+                        const isMuted =
+                          Boolean(mem.muted_until) &&
+                          (mem.muted_until ?? 0) > Math.floor(Date.now() / 1000);
+
+                        return (
+                          <div
+                            key={mem.pubkey}
+                            className="p-2 rounded bg-black/50 border border-white/[0.06] space-y-1.5"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="text-xs font-bold text-white truncate">
+                                  {mem.alias}
+                                </span>
+                                <span
+                                  className={`text-[9px] px-1.5 py-0.2 rounded border uppercase font-bold ${
+                                    mem.role === "owner"
+                                      ? "bg-amber-500/15 text-amber-300 border-amber-500/40"
+                                      : mem.role === "admin"
+                                      ? "bg-cyan-500/15 text-cyan-300 border-cyan-500/40"
+                                      : mem.role === "mod"
+                                      ? "bg-violet-500/15 text-violet-300 border-violet-500/40"
+                                      : "bg-white/[0.05] text-slate-400 border-white/[0.1]"
+                                  }`}
+                                >
+                                  {mem.role}
+                                </span>
+                                {mem.banned && (
+                                  <span className="text-[9px] px-1 rounded bg-rose-500/20 text-rose-300 border border-rose-500/40">
+                                    BANNED
+                                  </span>
+                                )}
+                                {isMuted && (
+                                  <span className="text-[9px] px-1 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                                    MUTED
+                                  </span>
+                                )}
+                              </div>
+                              <span className="text-[9px] text-slate-500">
+                                {mem.pubkey.slice(0, 10)}...
+                              </span>
+                            </div>
+
+                            {canActOnTarget && (
+                              <div className="flex flex-wrap items-center gap-1 pt-1 border-t border-white/[0.05]">
+                                {canAssignRole && (
+                                  <>
+                                    {myDeckRole === "owner" && mem.role !== "admin" && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleSetMemberRole(activeDeck.deck_id, mem.pubkey, "admin")
+                                        }
+                                        className="px-1.5 py-0.5 text-[9px] rounded bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-500/30 cursor-pointer"
+                                      >
+                                        +ADMIN
+                                      </button>
+                                    )}
+                                    {mem.role !== "mod" && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleSetMemberRole(activeDeck.deck_id, mem.pubkey, "mod")
+                                        }
+                                        className="px-1.5 py-0.5 text-[9px] rounded bg-violet-500/15 hover:bg-violet-500/25 text-violet-300 border border-violet-500/30 cursor-pointer"
+                                      >
+                                        +MOD
+                                      </button>
+                                    )}
+                                    {mem.role !== "member" && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleSetMemberRole(activeDeck.deck_id, mem.pubkey, "member")
+                                        }
+                                        className="px-1.5 py-0.5 text-[9px] rounded bg-white/[0.05] hover:bg-white/[0.1] text-slate-300 border border-white/[0.1] cursor-pointer"
+                                      >
+                                        DEMOTE
+                                      </button>
+                                    )}
+                                  </>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleModerateMember(
+                                      activeDeck.deck_id,
+                                      mem.pubkey,
+                                      "timeout",
+                                      300
+                                    )
+                                  }
+                                  className="px-1.5 py-0.5 text-[9px] rounded bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 cursor-pointer"
+                                >
+                                  TIMEOUT 5M
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleModerateMember(activeDeck.deck_id, mem.pubkey, "kick")
+                                  }
+                                  className="px-1.5 py-0.5 text-[9px] rounded bg-orange-500/15 hover:bg-orange-500/25 text-orange-300 border border-orange-500/30 cursor-pointer"
+                                >
+                                  KICK
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleModerateMember(
+                                      activeDeck.deck_id,
+                                      mem.pubkey,
+                                      mem.banned ? "unban" : "ban"
+                                    )
+                                  }
+                                  className="px-1.5 py-0.5 text-[9px] rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 cursor-pointer"
+                                >
+                                  {mem.banned ? "UNBAN" : "BAN"}
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })
+                    )}
+                    {canModerateDeck && activeDeckBannedPubkeys.length > 0 && (
+                      <div className="pt-2 border-t border-white/[0.08] space-y-1.5">
+                        <div className="text-[9px] font-mono text-rose-400 uppercase tracking-wider">
+                          BANNED PUBKEYS ({activeDeckBannedPubkeys.length})
+                        </div>
+                        {activeDeckBannedPubkeys.map((pk) => (
+                          <div
+                            key={pk}
+                            className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-rose-950/30 border border-rose-500/25 text-[10px] font-mono"
+                          >
+                            <span className="text-rose-200 truncate">{pk.slice(0, 20)}...</span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleModerateMember(activeDeck.deck_id, pk, "unban")
+                              }
+                              className="px-1.5 py-0.5 text-[9px] rounded bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 cursor-pointer flex-shrink-0"
+                            >
+                              UNBAN
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Signed Packet Stream */}
@@ -1247,25 +2804,134 @@ export default function App() {
                       STREAM INITIALIZED // NO PACKETS YET
                     </div>
                     <p className="text-xs text-slate-500">
-                      Packets transmitted in this stream are signed with your Ed25519 identity key
-                      and routed directly over Tor v3.
+                      Packets transmitted in this stream are signed with your Ed25519 identity key.
                     </p>
                   </div>
                 ) : (
                   currentMessages.map((m) => {
-                    const isMe =
-                      m.sender_pubkey === (identity?.pubkey || account?.pubkey);
+                    const isMe = m.sender_pubkey === myPubkeyNormalized;
+                    const senderRole =
+                      navMode === "server"
+                        ? currentDeckMembers.find((mem) => mem.pubkey === m.sender_pubkey)?.role
+                        : undefined;
+                    const quotedMsg = m.reply_to_id
+                      ? currentMessages.find((cand) => cand.id === m.reply_to_id)
+                      : undefined;
+                    const embed = parseEmbed(m.embed_json);
+                    const msgReactions =
+                      navMode === "server" ? deckReactions[m.id] || [] : [];
+                    const reactionGroups = msgReactions.reduce<
+                      Record<string, { count: number; byMe: boolean }>
+                    >((acc, rx) => {
+                      if (!acc[rx.emoji]) {
+                        acc[rx.emoji] = { count: 0, byMe: false };
+                      }
+                      acc[rx.emoji].count += 1;
+                      if (rx.pubkey === myPubkeyNormalized) {
+                        acc[rx.emoji].byMe = true;
+                      }
+                      return acc;
+                    }, {});
+                    const canDeleteMsg =
+                      navMode === "server" && (isMe || canModerateDeck);
+
                     return (
                       <div
                         key={m.id}
-                        className={`p-3.5 rounded-lg border backdrop-blur-md transition-all ${
+                        className={`group relative p-3.5 rounded-lg border backdrop-blur-md transition-all ${
                           isMe
                             ? "bg-cyan-950/15 border-cyan-500/25"
                             : "bg-[#0c1018]/80 border-white/[0.07]"
                         }`}
                       >
+                        {/* Hover Action Bar */}
+                        <div className="opacity-0 group-hover:opacity-100 transition-opacity absolute -top-2.5 right-3 flex items-center gap-1 bg-[#0b0e15] border border-white/[0.12] rounded px-1.5 py-0.5 shadow-lg z-10 font-mono text-[10px]">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setReplyingTo({
+                                id: m.id,
+                                sender_alias: m.sender_alias,
+                                text: m.text,
+                              })
+                            }
+                            className="px-1.5 py-0.5 text-slate-300 hover:text-cyan-300 cursor-pointer"
+                          >
+                            REPLY
+                          </button>
+                          {navMode === "server" && activeDeck && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setReactionPickerForId((prev) =>
+                                  prev === m.id ? null : m.id
+                                )
+                              }
+                              className="px-1.5 py-0.5 text-slate-300 hover:text-violet-300 cursor-pointer"
+                            >
+                              REACT
+                            </button>
+                          )}
+                          {canDeleteMsg && activeDeck && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleDeleteDeckMessage(
+                                  activeDeck.deck_id,
+                                  activeChannel,
+                                  m.id
+                                )
+                              }
+                              className="px-1.5 py-0.5 text-slate-400 hover:text-rose-400 cursor-pointer"
+                            >
+                              DELETE
+                            </button>
+                          )}
+                        </div>
+
+                        {/* Quick Emoji Picker */}
+                        {navMode === "server" &&
+                          activeDeck &&
+                          reactionPickerForId === m.id && (
+                            <div className="absolute right-3 top-6 flex items-center gap-1 bg-[#0b0e15] border border-violet-500/40 rounded-md px-2 py-1 shadow-xl z-20">
+                              {QUICK_EMOJIS.map((emo) => (
+                                <button
+                                  key={emo}
+                                  type="button"
+                                  onClick={() =>
+                                    handleToggleReaction(
+                                      activeDeck.deck_id,
+                                      activeChannel,
+                                      m.id,
+                                      emo
+                                    )
+                                  }
+                                  className="px-1 py-0.5 hover:bg-white/[0.1] rounded text-sm cursor-pointer"
+                                >
+                                  {emo}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+
+                        {/* Quoted Reply Header */}
+                        {m.reply_to_id && (
+                          <div className="mb-1.5 pl-2.5 border-l-2 border-cyan-400/50 text-[11px] font-mono text-slate-400 truncate">
+                            {quotedMsg ? (
+                              <>
+                                <span className="text-cyan-300 font-semibold">
+                                  @{quotedMsg.sender_alias}
+                                </span>
+                                : {quotedMsg.text}
+                              </>
+                            ) : (
+                              <span>Replying to [{m.reply_to_id.slice(0, 12)}...]</span>
+                            )}
+                          </div>
+                        )}
+
                         <div className="flex items-center justify-between gap-2 mb-1">
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex items-center gap-1.5 flex-wrap">
                             <span
                               className={`text-xs font-mono font-bold ${
                                 isMe ? "text-cyan-300" : "text-slate-200"
@@ -1273,6 +2939,19 @@ export default function App() {
                             >
                               {m.sender_alias}
                             </span>
+                            {senderRole && senderRole !== "member" && (
+                              <span
+                                className={`px-1.5 py-0.2 text-[9px] font-mono font-bold uppercase rounded border ${
+                                  senderRole === "owner"
+                                    ? "bg-amber-500/15 text-amber-300 border-amber-500/40"
+                                    : senderRole === "admin"
+                                    ? "bg-cyan-500/15 text-cyan-300 border-cyan-500/40"
+                                    : "bg-violet-500/15 text-violet-300 border-violet-500/40"
+                                }`}
+                              >
+                                {senderRole}
+                              </span>
+                            )}
                             {renderDevBadge(m.sender_pubkey)}
                             {m.sender_pubkey && (
                               <span className="text-[10px] font-mono text-slate-500 ml-1">
@@ -1280,13 +2959,88 @@ export default function App() {
                               </span>
                             )}
                           </div>
-                          <span className="text-[10px] font-mono text-slate-500">
-                            {m.timestamp}
-                          </span>
+                          <div className="flex items-center gap-2">
+                            {m.kind === "dm" && isMe && m.status && (
+                              <span
+                                className={`text-[9px] font-mono font-bold uppercase px-1.5 py-0.5 rounded border ${
+                                  m.status === "queued"
+                                    ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
+                                    : m.status === "delivered"
+                                    ? "bg-cyan-500/15 text-cyan-300 border-cyan-500/30"
+                                    : "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                                }`}
+                              >
+                                [{m.status.toUpperCase()}]
+                              </span>
+                            )}
+                            <span className="text-[10px] font-mono text-slate-500">
+                              {formatMessageTimestamp(m.timestamp)}
+                            </span>
+                          </div>
                         </div>
+
                         <p className="text-sm text-slate-200 whitespace-pre-wrap break-words leading-relaxed">
                           {m.text}
                         </p>
+
+                        {/* Smoked-Glass OpenGraph Link Preview Card */}
+                        {embed && (
+                          <a
+                            href={embed.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="mt-2 block max-w-md p-2.5 rounded-md bg-black/45 hover:bg-black/65 border border-white/[0.09] border-l-2 border-l-cyan-400/70 transition-all"
+                          >
+                            {embed.site_name && (
+                              <div className="text-[9px] font-mono uppercase tracking-wider text-cyan-400 mb-0.5">
+                                {embed.site_name}
+                              </div>
+                            )}
+                            {embed.title && (
+                              <div className="text-xs font-semibold text-white line-clamp-1">
+                                {embed.title}
+                              </div>
+                            )}
+                            {embed.description && (
+                              <div className="text-[11px] text-slate-400 line-clamp-2 mt-0.5">
+                                {embed.description}
+                              </div>
+                            )}
+                            <div className="text-[10px] font-mono text-slate-500 truncate mt-1">
+                              {embed.url}
+                            </div>
+                          </a>
+                        )}
+
+                        {/* Reaction Pills */}
+                        {navMode === "server" &&
+                          activeDeck &&
+                          Object.keys(reactionGroups).length > 0 && (
+                            <div className="mt-2 flex flex-wrap gap-1.5">
+                              {Object.entries(reactionGroups).map(([emoji, info]) => (
+                                <button
+                                  key={emoji}
+                                  type="button"
+                                  onClick={() =>
+                                    handleToggleReaction(
+                                      activeDeck.deck_id,
+                                      activeChannel,
+                                      m.id,
+                                      emoji
+                                    )
+                                  }
+                                  className={`px-2 py-0.5 rounded-full text-xs font-mono border transition-all cursor-pointer flex items-center gap-1 ${
+                                    info.byMe
+                                      ? "bg-violet-500/25 border-violet-400/50 text-violet-200"
+                                      : "bg-white/[0.04] border-white/[0.1] text-slate-300 hover:bg-white/[0.08]"
+                                  }`}
+                                >
+                                  <span>{emoji}</span>
+                                  <span className="text-[10px]">{info.count}</span>
+                                </button>
+                              ))}
+                            </div>
+                          )}
                       </div>
                     );
                   })
@@ -1294,7 +3048,58 @@ export default function App() {
                 <div ref={messagesEndRef} />
               </div>
 
+              {/* Reply Banner */}
+              {replyingTo && (
+                <div className="px-4 py-2 border-t border-white/[0.07] bg-[#0b0f18]/90 flex items-center justify-between gap-3 text-xs font-mono">
+                  <div className="truncate text-slate-300">
+                    <span className="text-cyan-400 mr-1.5">REPLYING TO @{replyingTo.sender_alias}:</span>
+                    <span className="text-slate-400">{replyingTo.text}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setReplyingTo(null)}
+                    className="text-slate-400 hover:text-white cursor-pointer"
+                  >
+                    [×]
+                  </button>
+                </div>
+              )}
+
+              {/* Revoked Membership Banner */}
+              {activeDeck && activeDeckRevocation && (
+                <div className="mx-5 mt-3 px-4 py-3 rounded-lg bg-rose-950/70 border border-rose-500/40 flex items-center justify-between gap-3">
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="text-xs font-mono font-bold text-rose-300 uppercase tracking-wider">
+                      {activeDeckRevocation.action === "ban"
+                        ? "⛔ YOU WERE BANNED FROM THIS DECK"
+                        : "⚠ YOU WERE KICKED FROM THIS DECK"}
+                    </div>
+                    <div className="text-[11px] font-mono text-rose-200/80 truncate">
+                      {activeDeckRevocation.reason}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={deckMgmtBusy}
+                    onClick={() => handleLeaveDeck(activeDeck.deck_id)}
+                    className="px-3 py-1.5 rounded bg-rose-500/25 hover:bg-rose-500/40 border border-rose-400/40 text-[10px] font-mono font-bold text-rose-100 uppercase cursor-pointer flex-shrink-0"
+                  >
+                    REMOVE DECK
+                  </button>
+                </div>
+              )}
+
               {/* Packet Composer Input */}
+              {activeDeck && activeDeckRevocation ? (
+                <div className="p-4 border-t border-rose-500/30 bg-rose-950/30 backdrop-blur-md flex items-center justify-between gap-3">
+                  <span className="text-xs font-mono text-rose-300">
+                    COMPOSER DISABLED //{" "}
+                    {activeDeckRevocation.action === "ban"
+                      ? "You were permanently banned from this Deck."
+                      : "You were kicked from this Deck."}
+                  </span>
+                </div>
+              ) : (
               <form
                 onSubmit={handleSendMessage}
                 className="p-4 border-t border-white/[0.07] bg-[#080a0f]/80 backdrop-blur-md flex items-center gap-3"
@@ -1320,6 +3125,7 @@ export default function App() {
                   SEND
                 </button>
               </form>
+              )}
             </>
           )}
         </main>
@@ -1390,82 +3196,236 @@ export default function App() {
         </div>
       )}
 
-      {/* MODAL: CREATE SWARM */}
-      {showAddServerModal && (
+      {/* MODAL: CREATE DECK */}
+      {showCreateDeckModal && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
           <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (!newServerName.trim()) return;
-              const newSrv: Server = {
-                id: `swarm_${Date.now()}`,
-                name: newServerName.trim(),
-                channels: ["general"],
-                peers: contacts.map((c) => c.addr),
-              };
-              setServers((prev) => [...prev, newSrv]);
-              setActiveServerId(newSrv.id);
-              setActiveChannel("general");
-              setNavMode("server");
-              setNewServerName("");
-              setShowAddServerModal(false);
-            }}
-            className="w-full max-w-sm p-6 rounded-xl bg-[#0b0e15] border border-white/[0.12] space-y-4"
+            onSubmit={handleCreateDeck}
+            className="w-full max-w-xl p-6 rounded-xl bg-[#0b0e15] border border-white/[0.12] space-y-4"
           >
             <h3 className="text-sm font-mono font-bold text-white uppercase tracking-wider">
-              + INITIALIZE MESH SWARM
+              + INITIALIZE NULLPOINT DECK
             </h3>
-            <input
-              type="text"
-              value={newServerName}
-              onChange={(e) => setNewServerName(e.target.value)}
-              placeholder="Swarm Name"
-              className="w-full px-3 py-2 rounded bg-black/60 border border-white/[0.1] text-xs font-mono text-white"
-              required
-            />
+
+            {/* Transport Mode Picker */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <button
+                type="button"
+                onClick={() => setNewDeckMode("ghost")}
+                className={`p-3 rounded-lg border text-left space-y-1.5 transition-all cursor-pointer ${
+                  newDeckMode === "ghost"
+                    ? "bg-emerald-500/15 border-emerald-400/60 shadow-[0_0_20px_rgba(16,185,129,0.18)]"
+                    : "bg-black/40 border-white/[0.08] hover:border-white/20"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-[11px] font-bold text-emerald-300">
+                    [GHOST DECK // TOR V3 ONION]
+                  </span>
+                  {newDeckMode === "ghost" && (
+                    <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-emerald-400/20 text-emerald-200">
+                      SELECTED
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-300 leading-relaxed">
+                  <span className="text-emerald-300 font-semibold">Maximum Anonymity:</span> 100% IP-hidden for host and all members. Zero DNS leaks. Text, roles, replies &amp; reactions only (no live voice/video).
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setNewDeckMode("live")}
+                className={`p-3 rounded-lg border text-left space-y-1.5 transition-all cursor-pointer ${
+                  newDeckMode === "live"
+                    ? "bg-amber-500/15 border-amber-400/60 shadow-[0_0_20px_rgba(245,158,11,0.18)]"
+                    : "bg-black/40 border-white/[0.08] hover:border-white/20"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-[11px] font-bold text-amber-300">
+                    [LIVE DECK // IROH QUIC P2P]
+                  </span>
+                  {newDeckMode === "live" && (
+                    <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-amber-400/20 text-amber-200">
+                      SELECTED
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-300 leading-relaxed">
+                  <span className="text-amber-300 font-semibold">Low-Latency &amp; Media Ready:</span> Built for fast group chat and upcoming E2EE voice/screen-share. Warning: Direct QUIC connections can expose your IP address to the Deck host and room peers.
+                </p>
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="text-[10px] font-mono text-slate-400 uppercase block mb-1">
+                  DECK NAME
+                </label>
+                <input
+                  type="text"
+                  value={newDeckName}
+                  onChange={(e) => setNewDeckName(e.target.value)}
+                  placeholder="e.g. Obsidian Ops"
+                  className="w-full px-3 py-2 rounded bg-black/60 border border-white/[0.1] text-xs font-mono text-white"
+                  required
+                />
+              </div>
+              <div>
+                <label className="text-[10px] font-mono text-slate-400 uppercase block mb-1">
+                  INITIAL CHANNELS (COMMA SEPARATED)
+                </label>
+                <input
+                  type="text"
+                  value={newDeckChannels}
+                  onChange={(e) => setNewDeckChannels(e.target.value)}
+                  placeholder="general, lobby"
+                  className="w-full px-3 py-2 rounded bg-black/60 border border-white/[0.1] text-xs font-mono text-violet-200"
+                />
+              </div>
+            </div>
             <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setShowAddServerModal(false)}
-                className="px-3 py-1.5 text-xs font-mono text-slate-400"
+                onClick={() => setShowCreateDeckModal(false)}
+                className="px-3 py-1.5 text-xs font-mono text-slate-400 cursor-pointer"
               >
                 CANCEL
               </button>
               <button
                 type="submit"
-                className="px-4 py-1.5 rounded bg-violet-500 text-white font-mono font-bold text-xs uppercase"
+                className={`px-4 py-1.5 rounded font-mono font-bold text-xs uppercase cursor-pointer ${
+                  newDeckMode === "ghost"
+                    ? "bg-emerald-500 text-slate-950 hover:bg-emerald-400"
+                    : "bg-amber-400 text-slate-950 hover:bg-amber-300"
+                }`}
               >
-                CREATE
+                {newDeckMode === "ghost"
+                  ? "LAUNCH GHOST DECK & COPY URI"
+                  : "CREATE LIVE DECK & COPY URI"}
               </button>
             </div>
           </form>
         </div>
       )}
 
-      {/* MODAL: ADD SWARM CHANNEL */}
+      {/* MODAL: JOIN DECK */}
+      {showJoinDeckModal && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={handleJoinDeck}
+            className="w-full max-w-lg p-6 rounded-xl bg-[#0b0e15] border border-white/[0.12] space-y-4"
+          >
+            <h3 className="text-sm font-mono font-bold text-white uppercase tracking-wider">
+              + JOIN NULLPOINT DECK
+            </h3>
+            {joinDeckError && (
+              <div className="p-2.5 rounded bg-rose-500/15 border border-rose-500/40 text-xs font-mono text-rose-300">
+                {joinDeckError}
+              </div>
+            )}
+            <div>
+              <label className="text-[10px] font-mono text-slate-400 uppercase block mb-1">
+                NULLPOINT DECK INVITE URI
+              </label>
+              <input
+                type="text"
+                value={joinDeckUri}
+                onChange={(e) => setJoinDeckUri(e.target.value)}
+                placeholder="nullpoint-deck://ghost/deck_...@...onion#..."
+                className="w-full px-3 py-2 rounded bg-black/60 border border-white/[0.1] text-xs font-mono text-cyan-300"
+                required
+              />
+            </div>
+
+            {(() => {
+              const preview = parseDeckInvitePreview(joinDeckUri);
+              if (!preview) return null;
+              if (preview.mode === "ghost") {
+                return (
+                  <div className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-400/40 space-y-1">
+                    <div className="font-mono text-[11px] font-bold text-emerald-300">
+                      TOR V3 GHOST DECK // 100% IP-HIDDEN
+                    </div>
+                    <p className="text-[11px] text-slate-300 leading-relaxed">
+                      Zero clearnet IP or DNS exposure. This Deck dials{" "}
+                      <span className="font-mono text-emerald-200 break-all">
+                        {preview.hostEndpointId}
+                      </span>{" "}
+                      exclusively over embedded Arti Tor circuits.
+                    </p>
+                  </div>
+                );
+              }
+              return (
+                <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-400/50 space-y-1">
+                  <div className="font-mono text-[11px] font-bold text-amber-300">
+                    PRIVACY WARNING // LIVE IROH QUIC DECK
+                  </div>
+                  <p className="text-[11px] text-amber-100/90 leading-relaxed">
+                    Direct <span className="font-mono text-amber-300">iroh</span> QUIC connections can
+                    expose your real IP address to the Deck host and room peers. Only dial trusted rooms.
+                  </p>
+                </div>
+              );
+            })()}
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowJoinDeckModal(false)}
+                className="px-3 py-1.5 text-xs font-mono text-slate-400 cursor-pointer"
+              >
+                CANCEL
+              </button>
+              <button
+                type="submit"
+                disabled={joinDeckBusy}
+                className="px-4 py-1.5 rounded bg-cyan-500 disabled:opacity-50 text-slate-950 font-mono font-bold text-xs uppercase cursor-pointer"
+              >
+                {joinDeckBusy
+                  ? "SYNCING..."
+                  : parseDeckInvitePreview(joinDeckUri)?.mode === "live"
+                    ? "ACKNOWLEDGE IP RISK & JOIN"
+                    : "DIAL OVER TOR & JOIN"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* MODAL: ADD DECK CHANNEL */}
       {showAddChannelModal && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
           <form
-            onSubmit={(e) => {
+            onSubmit={async (e) => {
               e.preventDefault();
               const clean = newChannelName.trim().toLowerCase().replace(/\s+/g, "-");
-              if (!clean) return;
-              setServers((prev) =>
-                prev.map((s) =>
-                  s.id === activeServerId && !s.channels.includes(clean)
-                    ? { ...s, channels: [...s.channels, clean] }
-                    : s
-                )
-              );
-              setActiveChannel(clean);
-              setNavMode("server");
-              setNewChannelName("");
-              setShowAddChannelModal(false);
+              if (!clean || !activeDeckId) return;
+              try {
+                const updated = await invoke<VaultDeck>("add_deck_channel", {
+                  deckId: activeDeckId,
+                  channel: clean,
+                });
+                setDecks((prev) =>
+                  prev.map((d) => (d.deck_id === updated.deck_id ? updated : d))
+                );
+                setNewChannelName("");
+                setShowAddChannelModal(false);
+                await handleSelectDeckChannel(updated.deck_id, clean);
+              } catch (err) {
+                pushToast({
+                  title: "CHANNEL ERROR",
+                  body: String(err),
+                  kind: "server",
+                });
+              }
             }}
             className="w-full max-w-sm p-6 rounded-xl bg-[#0b0e15] border border-white/[0.12] space-y-4"
           >
             <h3 className="text-sm font-mono font-bold text-white uppercase tracking-wider">
-              + ADD SWARM CHANNEL
+              + ADD DECK CHANNEL
             </h3>
             <input
               type="text"
@@ -1479,16 +3439,168 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setShowAddChannelModal(false)}
-                className="px-3 py-1.5 text-xs font-mono text-slate-400"
+                className="px-3 py-1.5 text-xs font-mono text-slate-400 cursor-pointer"
               >
                 CANCEL
               </button>
               <button
                 type="submit"
-                className="px-4 py-1.5 rounded bg-violet-500 text-white font-mono font-bold text-xs uppercase"
+                className="px-4 py-1.5 rounded bg-violet-500 text-white font-mono font-bold text-xs uppercase cursor-pointer"
               >
                 ADD
               </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* MODAL: EDIT & DELETE DECK */}
+      {showEditDeckModal && editDeckId && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSaveEditDeck}
+            className="w-full max-w-md p-6 rounded-xl bg-[#0b0e15] border border-white/[0.12] space-y-4 font-mono"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-white uppercase tracking-wider">
+                ⚙ MANAGE HOST DECK
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowEditDeckModal(false)}
+                className="text-xs text-slate-400 hover:text-white cursor-pointer"
+              >
+                [ESC]
+              </button>
+            </div>
+            <div className="space-y-3 text-xs">
+              <div>
+                <label className="text-[10px] text-slate-400 uppercase block mb-1">
+                  DECK NAME
+                </label>
+                <input
+                  type="text"
+                  value={editDeckName}
+                  onChange={(e) => setEditDeckName(e.target.value)}
+                  className="w-full px-3 py-2 rounded bg-black/60 border border-white/[0.1] text-white"
+                  required
+                />
+              </div>
+              <div>
+                <label className="text-[10px] text-slate-400 uppercase block mb-1">
+                  DESCRIPTION / MOTD
+                </label>
+                <textarea
+                  rows={2}
+                  value={editDeckDescription}
+                  onChange={(e) => setEditDeckDescription(e.target.value)}
+                  placeholder="Optional topic or room MOTD..."
+                  className="w-full px-3 py-2 rounded bg-black/60 border border-white/[0.1] text-white resize-none"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-[10px] text-slate-400 uppercase block">
+                  CHANNELS ({editDeckChannels.length})
+                </label>
+                <div className="max-h-36 overflow-y-auto space-y-1.5 pr-1">
+                  {editDeckChannels.map((ch, idx) => (
+                    <div key={idx} className="flex items-center gap-1.5">
+                      <span className="text-slate-500">#</span>
+                      <input
+                        type="text"
+                        value={ch}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setEditDeckChannels((prev) =>
+                            prev.map((item, i) => (i === idx ? val : item))
+                          );
+                        }}
+                        className="flex-1 px-2 py-1 rounded bg-black/60 border border-white/[0.1] text-white"
+                      />
+                      <button
+                        type="button"
+                        disabled={editDeckChannels.length <= 1}
+                        onClick={() =>
+                          setEditDeckChannels((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        className="px-2 py-1 rounded bg-rose-500/15 hover:bg-rose-500/25 disabled:opacity-30 text-rose-300 border border-rose-500/30 cursor-pointer text-[10px]"
+                        title="Remove channel"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  ))}
+                </div>
+                <div className="flex items-center gap-1.5 pt-1">
+                  <input
+                    type="text"
+                    value={editNewChannelName}
+                    onChange={(e) => setEditNewChannelName(e.target.value)}
+                    placeholder="add-channel..."
+                    className="flex-1 px-2.5 py-1.5 rounded bg-black/60 border border-white/[0.1] text-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const clean = editNewChannelName
+                        .trim()
+                        .toLowerCase()
+                        .replace(/\s+/g, "-");
+                      if (!clean || editDeckChannels.includes(clean)) return;
+                      setEditDeckChannels((prev) => [...prev, clean]);
+                      setEditNewChannelName("");
+                    }}
+                    className="px-2.5 py-1.5 rounded bg-violet-500/20 hover:bg-violet-500/30 border border-violet-500/40 text-violet-200 cursor-pointer text-[10px]"
+                  >
+                    + ADD
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div className="pt-2 border-t border-white/[0.08] flex items-center justify-between gap-2">
+              {!confirmDeleteDeck ? (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteDeck(true)}
+                  className="px-3 py-1.5 rounded bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-xs cursor-pointer"
+                >
+                  DELETE DECK
+                </button>
+              ) : (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={deckMgmtBusy}
+                    onClick={() => handleDeleteDeck(editDeckId)}
+                    className="px-2.5 py-1.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold text-[10px] cursor-pointer"
+                  >
+                    CONFIRM DELETE DECK
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteDeck(false)}
+                    className="px-2 py-1 text-[10px] text-slate-400 cursor-pointer"
+                  >
+                    NO
+                  </button>
+                </div>
+              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowEditDeckModal(false)}
+                  className="px-3 py-1.5 text-xs text-slate-400 cursor-pointer"
+                >
+                  CANCEL
+                </button>
+                <button
+                  type="submit"
+                  disabled={deckMgmtBusy}
+                  className="px-4 py-1.5 rounded bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs uppercase cursor-pointer"
+                >
+                  SAVE CHANGES
+                </button>
+              </div>
             </div>
           </form>
         </div>
@@ -1499,9 +3611,19 @@ export default function App() {
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="w-full max-w-lg p-6 rounded-xl bg-[#0b0e15] border border-white/[0.12] space-y-4 font-mono">
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-white uppercase tracking-wider">
-                🔐 CRYPTOGRAPHIC NODE VAULT
-              </h3>
+              <div className="flex items-center gap-2">
+                <img
+                  src="/nullpoint-icon.png"
+                  alt="NullPoint"
+                  className="w-6 h-6 rounded-full object-contain drop-shadow-[0_0_8px_rgba(6,182,212,0.4)]"
+                />
+                <h3 className="text-sm font-bold text-white uppercase tracking-wider">
+                  CRYPTOGRAPHIC NODE VAULT &amp; SETTINGS
+                </h3>
+                <span className="text-[10px] text-cyan-400/80 bg-cyan-950/60 px-1.5 py-0.5 rounded border border-cyan-500/20">
+                  v{appVersion}
+                </span>
+              </div>
               <button
                 onClick={() => setShowExportModal(false)}
                 className="text-xs text-slate-400 hover:text-white cursor-pointer"
@@ -1524,35 +3646,64 @@ export default function App() {
                   {account?.secret_key || "Managed by Hardware Vault"}
                 </div>
               </div>
-              <div className="pt-2 flex justify-between items-center border-t border-white/[0.08]">
+              <div className="p-3 rounded-lg bg-black/40 border border-white/[0.08] space-y-2.5">
+                <div className="text-[10px] text-cyan-400 uppercase tracking-wider">
+                  SYSTEM TRAY &amp; AUTOSTART SETTINGS
+                </div>
+                <label className="flex items-center justify-between gap-3 cursor-pointer">
+                  <span className="text-slate-200">Close window to system tray</span>
+                  <input
+                    type="checkbox"
+                    checked={closeToTray}
+                    disabled={traySettingsSaving}
+                    onChange={handleToggleCloseToTray}
+                    className="accent-cyan-400 w-4 h-4 cursor-pointer"
+                  />
+                </label>
+                <label className="flex items-center justify-between gap-3 cursor-pointer">
+                  <span className="text-slate-200">Launch minimized in system tray on login</span>
+                  <input
+                    type="checkbox"
+                    checked={autostartEnabled}
+                    disabled={traySettingsSaving}
+                    onChange={handleToggleAutostart}
+                    className="accent-cyan-400 w-4 h-4 cursor-pointer"
+                  />
+                </label>
+              </div>
+              <div className="pt-2 flex justify-end items-center border-t border-white/[0.08]">
                 <button
                   onClick={() => {
                     setShowExportModal(false);
                     setAuthTab("import");
-                    setUsernameInput(account?.username || "mvoorhies");
+                    setUsernameInput(account?.username || "");
                     setShowAuthModal(true);
                   }}
                   className="px-3 py-1.5 rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-300 text-xs cursor-pointer"
                 >
                   RESTORE / SWITCH KEY SEED
                 </button>
-                <button
-                  onClick={() => {
-                    const pinned = {
-                      username: "mvoorhies",
-                      secret_key: account?.secret_key || "pinned_dev_seed",
-                      pubkey: "ed25519_dsAtuLsqvCN2DcEKPrVNfSt5rGx0xAFUq6fDKNs0G3M=",
-                    };
-                    localStorage.setItem("nullpoint_account", JSON.stringify(pinned));
-                    setAccount(pinned);
-                    setShowExportModal(false);
-                  }}
-                  className="px-3 py-1.5 rounded bg-violet-500/20 hover:bg-violet-500/30 border border-violet-500/40 text-violet-300 text-xs cursor-pointer"
-                >
-                  FORCE PINNED DEV KEY
-                </button>
               </div>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* INITIAL BOOT / LOADING SPLASH */}
+      {!vaultChecked && (
+        <div className="fixed inset-0 z-50 bg-[#050608]/95 backdrop-blur-md flex flex-col items-center justify-center gap-4 font-mono">
+          <div className="relative">
+            <img
+              src="/nullpoint-icon.png"
+              alt="NullPoint"
+              className="w-20 h-20 rounded-full object-contain drop-shadow-[0_0_25px_rgba(6,182,212,0.55)] animate-pulse"
+            />
+          </div>
+          <div className="text-xs font-bold tracking-widest text-white uppercase">
+            NULLPOINT <span className="text-cyan-400">v{appVersion}</span>
+          </div>
+          <div className="text-[10px] text-cyan-400/80 uppercase tracking-widest">
+            INITIALIZING ARGON2ID VAULT &amp; TOR ENGINE...
           </div>
         </div>
       )}
@@ -1561,20 +3712,27 @@ export default function App() {
       {showAuthModal && (
         <div className="fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex items-center justify-center p-4">
           <div className="w-full max-w-md p-6 rounded-xl bg-[#0b0e15] border border-cyan-500/30 shadow-2xl space-y-5 font-mono">
-            <div>
-              <div className="text-[10px] text-cyan-400 uppercase tracking-widest">
-                // ARGON2ID + CHACHA20-POLY1305 VAULT
+            <div className="flex items-start gap-4">
+              <img
+                src="/nullpoint-icon.png"
+                alt="NullPoint"
+                className="w-14 h-14 rounded-full object-contain drop-shadow-[0_0_18px_rgba(6,182,212,0.5)] flex-shrink-0"
+              />
+              <div>
+                <div className="text-[10px] text-cyan-400 uppercase tracking-widest">
+                  // ARGON2ID + CHACHA20-POLY1305 VAULT
+                </div>
+                <h2 className="text-lg font-bold text-white mt-1">
+                  {authTab === "unlock"
+                    ? "UNLOCK NULLPOINT"
+                    : authTab === "new"
+                    ? "CREATE ACCOUNT"
+                    : "RECOVER ACCOUNT"}
+                </h2>
+                <p className="text-[11px] text-slate-400 mt-1">
+                  Zero central servers. Your password encrypts your private signing key locally and works with any password manager.
+                </p>
               </div>
-              <h2 className="text-lg font-bold text-white mt-1">
-                {authTab === "unlock"
-                  ? "UNLOCK NULLPOINT"
-                  : authTab === "new"
-                  ? "CREATE ACCOUNT"
-                  : "RECOVER ACCOUNT"}
-              </h2>
-              <p className="text-[11px] text-slate-400 mt-1">
-                Zero central servers. Your password encrypts your private signing key locally and works with any password manager.
-              </p>
             </div>
 
             <div className="flex gap-2 border-b border-white/[0.08] pb-2">

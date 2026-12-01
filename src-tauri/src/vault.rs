@@ -5,12 +5,15 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit},
     ChaCha20Poly1305, Nonce,
 };
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use rand::{rngs::OsRng, RngCore};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::Zeroize;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,6 +31,122 @@ pub struct CreatedAccountResult {
     pub recovery_kit_uri: String,
 }
 
+fn default_contact_status() -> String {
+    "accepted".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VaultContact {
+    pub pubkey: String,
+    pub onion_address: String,
+    pub alias: String,
+    pub added_at: i64,
+    pub last_seen_at: Option<i64>,
+    #[serde(default = "default_contact_status")]
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VaultMailboxEnvelope {
+    pub id: String,
+    pub deck_id: String,
+    pub recipient_pubkey: String,
+    pub ephemeral_pubkey: String,
+    pub nonce_b64: String,
+    pub ciphertext_b64: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VaultMessage {
+    pub id: String,
+    pub peer_pubkey: String,
+    pub sender_pubkey: String,
+    pub content: String,
+    pub timestamp: i64,
+    pub status: String,
+    #[serde(default)]
+    pub reply_to_id: Option<String>,
+    #[serde(default)]
+    pub embed_json: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct QueuedOutboxItem {
+    pub message: VaultMessage,
+    pub onion_address: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VaultDeck {
+    pub deck_id: String,
+    pub name: String,
+    pub host_endpoint_id: String,
+    pub invite_secret: String,
+    pub is_host: bool,
+    pub channels: Vec<String>,
+    pub created_at: i64,
+    pub transport_mode: String,
+    #[serde(default)]
+    pub host_addr_ticket: Option<String>,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrivacySettings {
+    pub strict_no_dns_iroh: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VaultDeckMessage {
+    pub id: String,
+    pub deck_id: String,
+    pub channel: String,
+    pub sender_pubkey: String,
+    pub sender_alias: String,
+    pub content: String,
+    pub timestamp: i64,
+    #[serde(default)]
+    pub reply_to_id: Option<String>,
+    #[serde(default)]
+    pub embed_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VaultDeckMember {
+    pub deck_id: String,
+    pub pubkey: String,
+    pub alias: String,
+    pub role: String,
+    pub muted_until: Option<i64>,
+    pub banned: bool,
+    pub joined_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VaultDeckReaction {
+    pub message_id: String,
+    pub deck_id: String,
+    pub channel: String,
+    pub emoji: String,
+    pub pubkey: String,
+}
+
+pub fn role_rank(role: &str) -> u8 {
+    match role {
+        "owner" => 4,
+        "admin" => 3,
+        "mod" => 2,
+        "member" => 1,
+        _ => 0,
+    }
+}
+
+pub fn is_valid_deck_role(role: &str) -> bool {
+    matches!(role, "owner" | "admin" | "mod" | "member")
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct EncryptedRecoveryKit {
     version: u8,
@@ -38,9 +157,174 @@ struct EncryptedRecoveryKit {
 }
 
 pub struct VaultState {
+    #[allow(dead_code)]
     pub db_path: PathBuf,
+    conn: Mutex<Connection>,
     pub unlocked_seed: Mutex<Option<[u8; 32]>>,
     pub active_profile: Mutex<Option<AccountProfile>>,
+}
+
+pub fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+pub fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+pub fn is_valid_message_status(status: &str) -> bool {
+    matches!(status, "sent" | "queued" | "delivered" | "received")
+}
+
+pub fn canonical_ed25519_pubkey(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with("ed25519_") {
+        trimmed.to_string()
+    } else {
+        format!("ed25519_{trimmed}")
+    }
+}
+
+pub fn decode_ed25519_pubkey_bytes(raw: &str) -> Result<[u8; 32], String> {
+    let clean = raw.trim().trim_start_matches("ed25519_");
+    let decoded = B64
+        .decode(clean)
+        .map_err(|e| format!("Invalid Ed25519 public key base64: {e}"))?;
+    if decoded.len() != 32 {
+        return Err(format!(
+            "Invalid Ed25519 public key length: expected 32 bytes, got {}",
+            decoded.len()
+        ));
+    }
+    let mut bytes = [0u8; 32];
+    bytes.copy_from_slice(&decoded);
+    Ok(bytes)
+}
+
+pub fn encrypt_mailbox_payload(
+    recipient_pubkey: &str,
+    plaintext: &[u8],
+) -> Result<(String, String, String), String> {
+    let pk_bytes = decode_ed25519_pubkey_bytes(recipient_pubkey)?;
+    let vk = VerifyingKey::from_bytes(&pk_bytes)
+        .map_err(|e| format!("Invalid Ed25519 verifying key: {e}"))?;
+    let recipient_x25519 = X25519PublicKey::from(vk.to_montgomery().to_bytes());
+
+    let mut eph_seed = [0u8; 32];
+    OsRng.fill_bytes(&mut eph_seed);
+    let eph_secret = X25519StaticSecret::from(eph_seed);
+    eph_seed.zeroize();
+    let eph_pub = X25519PublicKey::from(&eph_secret);
+
+    let shared = eph_secret.diffie_hellman(&recipient_x25519);
+    let mut key_bytes: [u8; 32] = Sha256::new()
+        .chain_update(b"nullpoint-mailbox-v1")
+        .chain_update(shared.as_bytes())
+        .chain_update(eph_pub.as_bytes())
+        .chain_update(recipient_x25519.as_bytes())
+        .finalize()
+        .into();
+
+    let mut nonce_bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce_bytes);
+
+    let cipher = ChaCha20Poly1305::new((&key_bytes).into());
+    key_bytes.zeroize();
+    let ciphertext = cipher
+        .encrypt(&Nonce::from(nonce_bytes), plaintext)
+        .map_err(|e| format!("Mailbox encryption error: {e}"))?;
+
+    Ok((
+        B64.encode(eph_pub.as_bytes()),
+        B64.encode(nonce_bytes),
+        B64.encode(ciphertext),
+    ))
+}
+
+pub fn decrypt_mailbox_payload(
+    my_seed: &[u8; 32],
+    ephemeral_pubkey_b64: &str,
+    nonce_b64: &str,
+    ciphertext_b64: &str,
+) -> Result<Vec<u8>, String> {
+    let eph_bytes = B64
+        .decode(ephemeral_pubkey_b64.trim())
+        .map_err(|e| format!("Invalid mailbox ephemeral key base64: {e}"))?;
+    if eph_bytes.len() != 32 {
+        return Err("Invalid mailbox ephemeral key length".to_string());
+    }
+    let mut eph_arr = [0u8; 32];
+    eph_arr.copy_from_slice(&eph_bytes);
+    let eph_pub = X25519PublicKey::from(eph_arr);
+
+    let nonce_bytes = B64
+        .decode(nonce_b64.trim())
+        .map_err(|e| format!("Invalid mailbox nonce base64: {e}"))?;
+    if nonce_bytes.len() != 12 {
+        return Err("Invalid mailbox nonce length".to_string());
+    }
+    let ciphertext = B64
+        .decode(ciphertext_b64.trim())
+        .map_err(|e| format!("Invalid mailbox ciphertext base64: {e}"))?;
+
+    let signing_key = SigningKey::from_bytes(my_seed);
+    let my_x25519_secret = X25519StaticSecret::from(signing_key.to_scalar_bytes());
+    let my_x25519_pub = X25519PublicKey::from(&my_x25519_secret);
+    let shared = my_x25519_secret.diffie_hellman(&eph_pub);
+
+    let mut key_bytes: [u8; 32] = Sha256::new()
+        .chain_update(b"nullpoint-mailbox-v1")
+        .chain_update(shared.as_bytes())
+        .chain_update(eph_pub.as_bytes())
+        .chain_update(my_x25519_pub.as_bytes())
+        .finalize()
+        .into();
+
+    let nonce_arr: [u8; 12] = nonce_bytes
+        .try_into()
+        .map_err(|_| "Invalid mailbox nonce length".to_string())?;
+    let cipher = ChaCha20Poly1305::new((&key_bytes).into());
+    key_bytes.zeroize();
+    cipher
+        .decrypt(&Nonce::from(nonce_arr), ciphertext.as_slice())
+        .map_err(|e| format!("Mailbox decryption failed: {e}"))
+}
+
+fn table_exists(conn: &Connection, table: &str) -> Result<bool, String> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![table],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("Schema inspect error: {e}"))?;
+    Ok(count > 0)
+}
+
+fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, String> {
+    let pragma = format!("PRAGMA table_info({table})");
+    let mut stmt = conn
+        .prepare(&pragma)
+        .map_err(|e| format!("Pragma prepare error: {e}"))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|e| format!("Pragma query error: {e}"))?;
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let name: String = row.get(1).map_err(|e| e.to_string())?;
+        if name == col {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl VaultState {
@@ -49,6 +333,9 @@ impl VaultState {
             std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create vault dir: {e}"))?;
         }
         let conn = Connection::open(&db_path).map_err(|e| format!("SQLite open error: {e}"))?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(|e| format!("SQLite busy_timeout error: {e}"))?;
+
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -64,33 +351,206 @@ impl VaultState {
                 encrypted_seed BLOB NOT NULL,
                 created_at INTEGER NOT NULL
             );
+            ",
+        )
+        .map_err(|e| format!("Account schema init error: {e}"))?;
 
+        // Upgrade legacy Burst 1 stub tables if present with old column layouts
+        if table_exists(&conn, "contacts")? && !table_has_column(&conn, "contacts", "pubkey")? {
+            conn.execute_batch(
+                "
+                ALTER TABLE contacts RENAME TO contacts_legacy_v1;
+                CREATE TABLE contacts (
+                    pubkey TEXT PRIMARY KEY,
+                    onion_address TEXT NOT NULL,
+                    alias TEXT NOT NULL,
+                    added_at INTEGER NOT NULL,
+                    last_seen_at INTEGER
+                );
+                INSERT OR IGNORE INTO contacts (pubkey, onion_address, alias, added_at, last_seen_at)
+                SELECT public_key, COALESCE(onion_addr, ''), username, added_at, NULL
+                FROM contacts_legacy_v1;
+                DROP TABLE contacts_legacy_v1;
+                ",
+            )
+            .map_err(|e| format!("Contacts migration error: {e}"))?;
+        }
+
+        if table_exists(&conn, "messages")? && !table_has_column(&conn, "messages", "peer_pubkey")? {
+            conn.execute_batch(
+                "
+                ALTER TABLE messages RENAME TO messages_legacy_v1;
+                CREATE TABLE messages (
+                    id TEXT PRIMARY KEY,
+                    peer_pubkey TEXT NOT NULL,
+                    sender_pubkey TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    timestamp INTEGER NOT NULL,
+                    status TEXT NOT NULL CHECK (status IN ('sent', 'queued', 'delivered', 'received'))
+                );
+                INSERT OR IGNORE INTO messages (id, peer_pubkey, sender_pubkey, content, timestamp, status)
+                SELECT id, channel_id, sender_pubkey, content, timestamp,
+                       CASE WHEN delivered != 0 THEN 'sent' ELSE 'queued' END
+                FROM messages_legacy_v1;
+                DROP TABLE messages_legacy_v1;
+                ",
+            )
+            .map_err(|e| format!("Messages migration error: {e}"))?;
+        }
+
+        conn.execute_batch(
+            "
             CREATE TABLE IF NOT EXISTS contacts (
-                public_key TEXT PRIMARY KEY,
-                username TEXT NOT NULL,
-                onion_addr TEXT,
-                iroh_node_id TEXT,
-                added_at INTEGER NOT NULL
+                pubkey TEXT PRIMARY KEY,
+                onion_address TEXT NOT NULL,
+                alias TEXT NOT NULL,
+                added_at INTEGER NOT NULL,
+                last_seen_at INTEGER,
+                status TEXT NOT NULL DEFAULT 'accepted' CHECK (status IN ('pending_outgoing', 'incoming_request', 'accepted'))
             );
 
             CREATE TABLE IF NOT EXISTS messages (
                 id TEXT PRIMARY KEY,
-                channel_id TEXT NOT NULL,
+                peer_pubkey TEXT NOT NULL,
                 sender_pubkey TEXT NOT NULL,
-                sender_name TEXT NOT NULL,
                 content TEXT NOT NULL,
                 timestamp INTEGER NOT NULL,
-                delivered INTEGER NOT NULL DEFAULT 1
+                status TEXT NOT NULL CHECK (status IN ('sent', 'queued', 'delivered', 'received'))
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_messages_peer_ts
+                ON messages (peer_pubkey, timestamp ASC);
+
+            CREATE INDEX IF NOT EXISTS idx_messages_status
+                ON messages (status);
+
+            CREATE TABLE IF NOT EXISTS decks (
+                deck_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                host_endpoint_id TEXT NOT NULL,
+                invite_secret TEXT NOT NULL,
+                is_host INTEGER NOT NULL,
+                channels_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                transport_mode TEXT NOT NULL DEFAULT 'live',
+                host_addr_ticket TEXT,
+                description TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS deck_messages (
+                id TEXT PRIMARY KEY,
+                deck_id TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                sender_pubkey TEXT NOT NULL,
+                sender_alias TEXT NOT NULL,
+                content TEXT NOT NULL,
+                timestamp INTEGER NOT NULL,
+                reply_to_id TEXT,
+                embed_json TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_deck_messages_lookup
+                ON deck_messages (deck_id, channel, timestamp ASC);
+
+            CREATE TABLE IF NOT EXISTS deck_members (
+                deck_id TEXT NOT NULL,
+                pubkey TEXT NOT NULL,
+                alias TEXT NOT NULL,
+                role TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'mod', 'member')),
+                muted_until INTEGER,
+                banned INTEGER NOT NULL DEFAULT 0,
+                joined_at INTEGER NOT NULL,
+                PRIMARY KEY (deck_id, pubkey)
+            );
+
+            CREATE TABLE IF NOT EXISTS deck_reactions (
+                message_id TEXT NOT NULL,
+                deck_id TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                emoji TEXT NOT NULL,
+                pubkey TEXT NOT NULL,
+                PRIMARY KEY (message_id, emoji, pubkey)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_deck_reactions_msg
+                ON deck_reactions (deck_id, channel, message_id);
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS deck_mailbox (
+                id TEXT PRIMARY KEY,
+                deck_id TEXT NOT NULL,
+                recipient_pubkey TEXT NOT NULL,
+                ephemeral_pubkey TEXT NOT NULL,
+                nonce_b64 TEXT NOT NULL,
+                ciphertext_b64 TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_deck_mailbox_lookup
+                ON deck_mailbox (deck_id, recipient_pubkey, created_at ASC);
+
+            CREATE TABLE IF NOT EXISTS banned_pubkeys (
+                deck_id TEXT NOT NULL,
+                pubkey TEXT NOT NULL,
+                banned_by TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                banned_at INTEGER NOT NULL,
+                PRIMARY KEY (deck_id, pubkey)
             );
             ",
         )
         .map_err(|e| format!("Schema init error: {e}"))?;
 
+        // Non-destructive column upgrades for existing Burst 2 / Burst 3 / Burst 4 tables
+        for (table, col, ddl_type) in [
+            ("contacts", "status", "TEXT NOT NULL DEFAULT 'accepted'"),
+            ("messages", "reply_to_id", "TEXT"),
+            ("messages", "embed_json", "TEXT"),
+            ("deck_messages", "reply_to_id", "TEXT"),
+            ("deck_messages", "embed_json", "TEXT"),
+            ("decks", "transport_mode", "TEXT NOT NULL DEFAULT 'live'"),
+            ("decks", "host_addr_ticket", "TEXT"),
+            ("decks", "description", "TEXT NOT NULL DEFAULT ''"),
+        ] {
+            if !table_has_column(&conn, table, col)? {
+                conn.execute(
+                    &format!("ALTER TABLE {table} ADD COLUMN {col} {ddl_type}"),
+                    [],
+                )
+                .map_err(|e| format!("Column migration error ({table}.{col}): {e}"))?;
+            }
+        }
+
         Ok(Self {
             db_path,
+            conn: Mutex::new(conn),
             unlocked_seed: Mutex::new(None),
             active_profile: Mutex::new(None),
         })
+    }
+
+    pub fn is_unlocked(&self) -> bool {
+        self.unlocked_seed.lock().unwrap().is_some()
+    }
+
+    pub fn require_unlocked(&self) -> Result<(), String> {
+        if self.is_unlocked() {
+            Ok(())
+        } else {
+            Err("Vault is locked. Unlock your account first.".to_string())
+        }
+    }
+
+    pub fn active_profile_snapshot(&self) -> Option<AccountProfile> {
+        self.active_profile.lock().unwrap().clone()
+    }
+
+    pub fn unlocked_seed_copy(&self) -> Option<[u8; 32]> {
+        *self.unlocked_seed.lock().unwrap()
     }
 
     fn derive_key(password: &str, salt_b64: &str) -> Result<[u8; 32], String> {
@@ -132,7 +592,7 @@ impl VaultState {
     }
 
     pub fn has_account(&self) -> Result<Option<AccountProfile>, String> {
-        let conn = Connection::open(&self.db_path).map_err(|e| e.to_string())?;
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
         let mut stmt = conn
             .prepare("SELECT username, public_key, account_tag, created_at FROM account WHERE id = 1")
             .map_err(|e| e.to_string())?;
@@ -181,18 +641,17 @@ impl VaultState {
         let (nonce_b64, encrypted_seed) = Self::encrypt_seed(&ed_seed, &derived_key)?;
         derived_key.zeroize();
 
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
+        let now = now_unix_secs();
 
-        let conn = Connection::open(&self.db_path).map_err(|e| e.to_string())?;
-        conn.execute(
-            "INSERT OR REPLACE INTO account (id, username, public_key, account_tag, salt, nonce, encrypted_seed, created_at)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![clean_user, pubkey_b64, account_tag, salt_str, nonce_b64, encrypted_seed, now],
-        )
-        .map_err(|e| format!("Failed to save account: {e}"))?;
+        {
+            let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO account (id, username, public_key, account_tag, salt, nonce, encrypted_seed, created_at)
+                 VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![clean_user, pubkey_b64, account_tag, salt_str, nonce_b64, encrypted_seed, now],
+            )
+            .map_err(|e| format!("Failed to save account: {e}"))?;
+        }
 
         let kit = EncryptedRecoveryKit {
             version: 1,
@@ -222,12 +681,12 @@ impl VaultState {
     }
 
     pub fn unlock_account(&self, password: String) -> Result<AccountProfile, String> {
-        let conn = Connection::open(&self.db_path).map_err(|e| e.to_string())?;
-        let mut stmt = conn
-            .prepare("SELECT username, public_key, account_tag, salt, nonce, encrypted_seed, created_at FROM account WHERE id = 1")
-            .map_err(|e| e.to_string())?;
-        let row = stmt
-            .query_row([], |r| {
+        let row = {
+            let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+            let mut stmt = conn
+                .prepare("SELECT username, public_key, account_tag, salt, nonce, encrypted_seed, created_at FROM account WHERE id = 1")
+                .map_err(|e| e.to_string())?;
+            stmt.query_row([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -238,7 +697,8 @@ impl VaultState {
                     r.get::<_, i64>(6)?,
                 ))
             })
-            .map_err(|_| "No local account found.".to_string())?;
+            .map_err(|_| "No local account found.".to_string())?
+        };
 
         let mut derived_key = Self::derive_key(&password, &row.3)?;
         let ed_seed = Self::decrypt_seed(&row.5, &row.4, &derived_key)?;
@@ -298,18 +758,17 @@ impl VaultState {
         let (nonce_b64, encrypted_seed) = Self::encrypt_seed(&ed_seed, &new_key)?;
         new_key.zeroize();
 
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
+        let now = now_unix_secs();
 
-        let conn = Connection::open(&self.db_path).map_err(|e| e.to_string())?;
-        conn.execute(
-            "INSERT OR REPLACE INTO account (id, username, public_key, account_tag, salt, nonce, encrypted_seed, created_at)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![recovered_username, pubkey_b64, account_tag, salt_str, nonce_b64, encrypted_seed, now],
-        )
-        .map_err(|e| e.to_string())?;
+        {
+            let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO account (id, username, public_key, account_tag, salt, nonce, encrypted_seed, created_at)
+                 VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![recovered_username, pubkey_b64, account_tag, salt_str, nonce_b64, encrypted_seed, now],
+            )
+            .map_err(|e| e.to_string())?;
+        }
 
         let profile = AccountProfile {
             username: recovered_username,
@@ -321,5 +780,2183 @@ impl VaultState {
         *self.unlocked_seed.lock().unwrap() = Some(ed_seed);
         *self.active_profile.lock().unwrap() = Some(profile.clone());
         Ok(profile)
+    }
+
+    pub fn normalize_contact_status(status: &str) -> Result<&'static str, String> {
+        match status.trim().to_ascii_lowercase().as_str() {
+            "pending_outgoing" => Ok("pending_outgoing"),
+            "incoming_request" => Ok("incoming_request"),
+            "accepted" => Ok("accepted"),
+            other => Err(format!(
+                "Invalid contact status '{other}'. Must be pending_outgoing, incoming_request, or accepted."
+            )),
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn save_contact(
+        &self,
+        pubkey: &str,
+        onion_address: &str,
+        alias: &str,
+    ) -> Result<VaultContact, String> {
+        self.save_contact_with_status(pubkey, onion_address, alias, "accepted")
+    }
+
+    pub fn save_contact_with_status(
+        &self,
+        pubkey: &str,
+        onion_address: &str,
+        alias: &str,
+        status: &str,
+    ) -> Result<VaultContact, String> {
+        let clean_pubkey = pubkey.trim();
+        if clean_pubkey.is_empty() {
+            return Err("Contact pubkey cannot be empty.".to_string());
+        }
+        let clean_status = Self::normalize_contact_status(status)?;
+        let clean_addr = onion_address.trim();
+        let clean_alias = {
+            let trimmed = alias.trim();
+            if trimmed.is_empty() {
+                "Peer Node"
+            } else {
+                trimmed
+            }
+        };
+        let now = now_unix_secs();
+
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        conn.execute(
+            "INSERT INTO contacts (pubkey, onion_address, alias, added_at, last_seen_at, status)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5)
+             ON CONFLICT(pubkey) DO UPDATE SET
+                 onion_address = CASE WHEN excluded.onion_address != '' THEN excluded.onion_address ELSE contacts.onion_address END,
+                 alias = CASE WHEN excluded.alias != '' THEN excluded.alias ELSE contacts.alias END,
+                 status = CASE
+                     WHEN contacts.status = 'accepted' THEN 'accepted'
+                     WHEN excluded.status = 'accepted' THEN 'accepted'
+                     ELSE excluded.status
+                 END",
+            params![clean_pubkey, clean_addr, clean_alias, now, clean_status],
+        )
+        .map_err(|e| format!("Failed to save contact: {e}"))?;
+
+        conn.query_row(
+            "SELECT pubkey, onion_address, alias, added_at, last_seen_at, status FROM contacts WHERE pubkey = ?1",
+            params![clean_pubkey],
+            |r| {
+                Ok(VaultContact {
+                    pubkey: r.get(0)?,
+                    onion_address: r.get(1)?,
+                    alias: r.get(2)?,
+                    added_at: r.get(3)?,
+                    last_seen_at: r.get(4)?,
+                    status: r.get(5)?,
+                })
+            },
+        )
+        .map_err(|e| format!("Failed to reload contact: {e}"))
+    }
+
+    pub fn load_contacts(&self) -> Result<Vec<VaultContact>, String> {
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        let mut stmt = conn
+            .prepare("SELECT pubkey, onion_address, alias, added_at, last_seen_at, status FROM contacts ORDER BY added_at ASC, rowid ASC")
+            .map_err(|e| format!("Failed to prepare load_contacts: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(VaultContact {
+                    pubkey: r.get(0)?,
+                    onion_address: r.get(1)?,
+                    alias: r.get(2)?,
+                    added_at: r.get(3)?,
+                    last_seen_at: r.get(4)?,
+                    status: r.get(5)?,
+                })
+            })
+            .map_err(|e| format!("Failed to query contacts: {e}"))?;
+
+        let mut contacts = Vec::new();
+        for row in rows {
+            contacts.push(row.map_err(|e| format!("Contact row error: {e}"))?);
+        }
+        Ok(contacts)
+    }
+
+    pub fn delete_contact(&self, pubkey: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        conn.execute("DELETE FROM contacts WHERE pubkey = ?1", params![pubkey.trim()])
+            .map_err(|e| format!("Failed to delete contact: {e}"))?;
+        Ok(())
+    }
+
+    pub fn touch_contact_last_seen(&self, pubkey: &str, seen_at: i64) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        conn.execute(
+            "UPDATE contacts SET last_seen_at = ?2 WHERE pubkey = ?1",
+            params![pubkey.trim(), seen_at],
+        )
+        .map_err(|e| format!("Failed to update contact last_seen_at: {e}"))?;
+        Ok(())
+    }
+
+    pub fn get_contact_onion(&self, pubkey: &str) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        conn.query_row(
+            "SELECT onion_address FROM contacts WHERE pubkey = ?1",
+            params![pubkey.trim()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("Failed to lookup contact onion address: {e}"))
+    }
+
+    #[allow(dead_code)]
+    pub fn save_message(
+        &self,
+        id: &str,
+        peer_pubkey: &str,
+        sender_pubkey: &str,
+        content: &str,
+        timestamp: i64,
+        status: &str,
+    ) -> Result<VaultMessage, String> {
+        self.save_message_rich(id, peer_pubkey, sender_pubkey, content, timestamp, status, None, None)
+    }
+
+    pub fn save_message_rich(
+        &self,
+        id: &str,
+        peer_pubkey: &str,
+        sender_pubkey: &str,
+        content: &str,
+        timestamp: i64,
+        status: &str,
+        reply_to_id: Option<&str>,
+        embed_json: Option<&str>,
+    ) -> Result<VaultMessage, String> {
+        if !is_valid_message_status(status) {
+            return Err(format!("Invalid message status: {status}"));
+        }
+        let clean_id = id.trim();
+        let clean_peer = peer_pubkey.trim();
+        if clean_id.is_empty() || clean_peer.is_empty() {
+            return Err("Message id and peer_pubkey cannot be empty.".to_string());
+        }
+
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        conn.execute(
+            "INSERT OR IGNORE INTO messages (id, peer_pubkey, sender_pubkey, content, timestamp, status, reply_to_id, embed_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                clean_id,
+                clean_peer,
+                sender_pubkey.trim(),
+                content,
+                timestamp,
+                status,
+                reply_to_id,
+                embed_json
+            ],
+        )
+        .map_err(|e| format!("Failed to save message: {e}"))?;
+
+        conn.query_row(
+            "SELECT id, peer_pubkey, sender_pubkey, content, timestamp, status, reply_to_id, embed_json
+             FROM messages WHERE id = ?1",
+            params![clean_id],
+            |r| {
+                Ok(VaultMessage {
+                    id: r.get(0)?,
+                    peer_pubkey: r.get(1)?,
+                    sender_pubkey: r.get(2)?,
+                    content: r.get(3)?,
+                    timestamp: r.get(4)?,
+                    status: r.get(5)?,
+                    reply_to_id: r.get(6)?,
+                    embed_json: r.get(7)?,
+                })
+            },
+        )
+        .map_err(|e| format!("Failed to reload saved message: {e}"))
+    }
+
+    pub fn load_messages(&self, peer_pubkey: &str, limit: u32) -> Result<Vec<VaultMessage>, String> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let capped = limit.min(5000) as i64;
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, peer_pubkey, sender_pubkey, content, timestamp, status, reply_to_id, embed_json
+                 FROM (
+                     SELECT id, peer_pubkey, sender_pubkey, content, timestamp, status, reply_to_id, embed_json, rowid
+                     FROM messages
+                     WHERE peer_pubkey = ?1
+                     ORDER BY timestamp DESC, rowid DESC
+                     LIMIT ?2
+                 )
+                 ORDER BY timestamp ASC, rowid ASC",
+            )
+            .map_err(|e| format!("Failed to prepare load_messages: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![peer_pubkey.trim(), capped], |r| {
+                Ok(VaultMessage {
+                    id: r.get(0)?,
+                    peer_pubkey: r.get(1)?,
+                    sender_pubkey: r.get(2)?,
+                    content: r.get(3)?,
+                    timestamp: r.get(4)?,
+                    status: r.get(5)?,
+                    reply_to_id: r.get(6)?,
+                    embed_json: r.get(7)?,
+                })
+            })
+            .map_err(|e| format!("Failed to query messages: {e}"))?;
+
+        let mut msgs = Vec::new();
+        for row in rows {
+            msgs.push(row.map_err(|e| format!("Message row error: {e}"))?);
+        }
+        Ok(msgs)
+    }
+
+    pub fn update_message_status(&self, id: &str, status: &str) -> Result<bool, String> {
+        if !is_valid_message_status(status) {
+            return Err(format!("Invalid message status: {status}"));
+        }
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        let changed = conn
+            .execute(
+                "UPDATE messages SET status = ?2 WHERE id = ?1",
+                params![id.trim(), status],
+            )
+            .map_err(|e| format!("Failed to update message status: {e}"))?;
+        Ok(changed > 0)
+    }
+
+    pub fn load_queued_outbox(&self) -> Result<Vec<QueuedOutboxItem>, String> {
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.id, m.peer_pubkey, m.sender_pubkey, m.content, m.timestamp, m.status, m.reply_to_id, m.embed_json, c.onion_address
+                 FROM messages m
+                 LEFT JOIN contacts c ON c.pubkey = m.peer_pubkey
+                 WHERE m.status = 'queued'
+                 ORDER BY m.timestamp ASC, m.rowid ASC",
+            )
+            .map_err(|e| format!("Failed to prepare load_queued_outbox: {e}"))?;
+
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(QueuedOutboxItem {
+                    message: VaultMessage {
+                        id: r.get(0)?,
+                        peer_pubkey: r.get(1)?,
+                        sender_pubkey: r.get(2)?,
+                        content: r.get(3)?,
+                        timestamp: r.get(4)?,
+                        status: r.get(5)?,
+                        reply_to_id: r.get(6)?,
+                        embed_json: r.get(7)?,
+                    },
+                    onion_address: r.get(8)?,
+                })
+            })
+            .map_err(|e| format!("Failed to query queued outbox: {e}"))?;
+
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row.map_err(|e| format!("Outbox row error: {e}"))?);
+        }
+        Ok(items)
+    }
+
+    fn normalize_channel_slug(ch: &str) -> String {
+        ch.trim()
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_string()
+    }
+
+    pub fn normalize_transport_mode(mode: &str) -> Result<&'static str, String> {
+        match mode.trim().to_ascii_lowercase().as_str() {
+            "ghost" => Ok("ghost"),
+            "live" => Ok("live"),
+            other => Err(format!("Unsupported Deck transport mode '{other}'. Must be 'ghost' or 'live'.")),
+        }
+    }
+
+    fn deck_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<VaultDeck> {
+        let ch_raw: String = r.get(5)?;
+        let parsed_channels: Vec<String> =
+            serde_json::from_str(&ch_raw).unwrap_or_else(|_| vec!["general".to_string()]);
+        let raw_mode: String = r.get(7)?;
+        let transport_mode = if raw_mode.eq_ignore_ascii_case("ghost") {
+            "ghost".to_string()
+        } else {
+            "live".to_string()
+        };
+        Ok(VaultDeck {
+            deck_id: r.get(0)?,
+            name: r.get(1)?,
+            host_endpoint_id: r.get(2)?,
+            invite_secret: r.get(3)?,
+            is_host: r.get::<_, i64>(4)? != 0,
+            channels: parsed_channels,
+            created_at: r.get(6)?,
+            transport_mode,
+            host_addr_ticket: r.get(8)?,
+            description: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
+        })
+    }
+
+    fn get_bool_setting(&self, key: &str, default: bool) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Failed to read setting '{key}': {e}"))?;
+        Ok(match raw.as_deref() {
+            Some("false") | Some("0") => false,
+            Some("true") | Some("1") => true,
+            _ => default,
+        })
+    }
+
+    fn set_bool_setting(&self, key: &str, val: bool) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, if val { "true" } else { "false" }],
+        )
+        .map_err(|e| format!("Failed to save setting '{key}': {e}"))?;
+        Ok(val)
+    }
+
+    pub fn get_privacy_settings(&self) -> Result<PrivacySettings, String> {
+        Ok(PrivacySettings {
+            strict_no_dns_iroh: self.get_bool_setting("strict_no_dns_iroh", true)?,
+        })
+    }
+
+    pub fn set_privacy_settings(&self, strict_no_dns_iroh: bool) -> Result<PrivacySettings, String> {
+        self.set_bool_setting("strict_no_dns_iroh", strict_no_dns_iroh)?;
+        Ok(PrivacySettings { strict_no_dns_iroh })
+    }
+
+    pub fn get_close_to_tray(&self) -> Result<bool, String> {
+        self.get_bool_setting("close_to_tray", true)
+    }
+
+    pub fn set_close_to_tray(&self, close_to_tray: bool) -> Result<bool, String> {
+        self.set_bool_setting("close_to_tray", close_to_tray)
+    }
+
+    pub fn save_mailbox_envelope(&self, env: &VaultMailboxEnvelope) -> Result<(), String> {
+        self.save_mailbox_envelope_at(env, now_unix_secs())
+    }
+
+    pub fn save_mailbox_envelope_at(
+        &self,
+        env: &VaultMailboxEnvelope,
+        now_secs: i64,
+    ) -> Result<(), String> {
+        let cutoff = now_secs - 7 * 24 * 60 * 60;
+        let recip = canonical_ed25519_pubkey(&env.recipient_pubkey);
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        conn.execute(
+            "DELETE FROM deck_mailbox WHERE created_at < ?1",
+            params![cutoff],
+        )
+        .map_err(|e| format!("Mailbox TTL purge error: {e}"))?;
+        conn.execute(
+            "INSERT INTO deck_mailbox (id, deck_id, recipient_pubkey, ephemeral_pubkey, nonce_b64, ciphertext_b64, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO NOTHING",
+            params![
+                env.id.trim(),
+                env.deck_id.trim(),
+                recip,
+                env.ephemeral_pubkey.trim(),
+                env.nonce_b64.trim(),
+                env.ciphertext_b64.trim(),
+                env.created_at
+            ],
+        )
+        .map_err(|e| format!("Failed saving mailbox envelope: {e}"))?;
+        Ok(())
+    }
+
+    pub fn pickup_mailbox_envelopes(
+        &self,
+        deck_id: &str,
+        recipient_pubkey: &str,
+    ) -> Result<Vec<VaultMailboxEnvelope>, String> {
+        self.pickup_mailbox_envelopes_at(deck_id, recipient_pubkey, now_unix_secs())
+    }
+
+    pub fn pickup_mailbox_envelopes_at(
+        &self,
+        deck_id: &str,
+        recipient_pubkey: &str,
+        now_secs: i64,
+    ) -> Result<Vec<VaultMailboxEnvelope>, String> {
+        let cutoff = now_secs - 7 * 24 * 60 * 60;
+        let clean_deck = deck_id.trim();
+        let recip = canonical_ed25519_pubkey(recipient_pubkey);
+        if clean_deck.is_empty() || recip == "ed25519_" {
+            return Ok(Vec::new());
+        }
+
+        let mut conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Mailbox tx start error: {e}"))?;
+        tx.execute(
+            "DELETE FROM deck_mailbox WHERE created_at < ?1",
+            params![cutoff],
+        )
+        .map_err(|e| format!("Mailbox TTL purge error: {e}"))?;
+
+        let mut items = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, deck_id, recipient_pubkey, ephemeral_pubkey, nonce_b64, ciphertext_b64, created_at
+                     FROM deck_mailbox
+                     WHERE deck_id = ?1 AND recipient_pubkey = ?2
+                     ORDER BY created_at ASC, rowid ASC",
+                )
+                .map_err(|e| format!("Mailbox query error: {e}"))?;
+            let rows = stmt
+                .query_map(params![clean_deck, &recip], |r| {
+                    Ok(VaultMailboxEnvelope {
+                        id: r.get(0)?,
+                        deck_id: r.get(1)?,
+                        recipient_pubkey: r.get(2)?,
+                        ephemeral_pubkey: r.get(3)?,
+                        nonce_b64: r.get(4)?,
+                        ciphertext_b64: r.get(5)?,
+                        created_at: r.get(6)?,
+                    })
+                })
+                .map_err(|e| format!("Mailbox query map error: {e}"))?;
+            for row in rows {
+                items.push(row.map_err(|e| format!("Mailbox row error: {e}"))?);
+            }
+        }
+
+        if !items.is_empty() {
+            tx.execute(
+                "DELETE FROM deck_mailbox WHERE deck_id = ?1 AND recipient_pubkey = ?2",
+                params![clean_deck, &recip],
+            )
+            .map_err(|e| format!("Mailbox delete-on-pickup error: {e}"))?;
+        }
+        tx.commit().map_err(|e| format!("Mailbox commit error: {e}"))?;
+        Ok(items)
+    }
+
+    pub fn save_deck(
+        &self,
+        deck_id: &str,
+        name: &str,
+        host_endpoint_id: &str,
+        invite_secret: &str,
+        is_host: bool,
+        channels: &[String],
+        transport_mode: &str,
+    ) -> Result<VaultDeck, String> {
+        let clean_id = deck_id.trim();
+        let clean_name = name.trim();
+        let clean_host = host_endpoint_id.trim();
+        let clean_secret = invite_secret.trim();
+        let clean_mode = Self::normalize_transport_mode(transport_mode)?;
+        if clean_id.is_empty() || clean_name.is_empty() || clean_host.is_empty() || clean_secret.is_empty() {
+            return Err("Deck id, name, host_endpoint_id, and invite_secret are required.".to_string());
+        }
+
+        let mut norm_channels = Vec::new();
+        for ch in channels {
+            let slug = Self::normalize_channel_slug(ch);
+            if !slug.is_empty() && !norm_channels.contains(&slug) {
+                norm_channels.push(slug);
+            }
+        }
+        if norm_channels.is_empty() {
+            norm_channels.push("general".to_string());
+        }
+
+        let channels_json = serde_json::to_string(&norm_channels)
+            .map_err(|e| format!("Channel JSON serialize error: {e}"))?;
+        let now = now_unix_secs();
+
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        conn.execute(
+            "INSERT INTO decks (deck_id, name, host_endpoint_id, invite_secret, is_host, channels_json, created_at, transport_mode)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(deck_id) DO UPDATE SET
+                 name = excluded.name,
+                 host_endpoint_id = excluded.host_endpoint_id,
+                 invite_secret = excluded.invite_secret,
+                 channels_json = excluded.channels_json,
+                 transport_mode = excluded.transport_mode",
+            params![
+                clean_id,
+                clean_name,
+                clean_host,
+                clean_secret,
+                if is_host { 1i64 } else { 0i64 },
+                channels_json,
+                now,
+                clean_mode
+            ],
+        )
+        .map_err(|e| format!("Failed to save deck: {e}"))?;
+
+        conn.query_row(
+            "SELECT deck_id, name, host_endpoint_id, invite_secret, is_host, channels_json, created_at, transport_mode, host_addr_ticket, description
+             FROM decks WHERE deck_id = ?1",
+            params![clean_id],
+            Self::deck_from_row,
+        )
+        .map_err(|e| format!("Failed to reload saved deck: {e}"))
+    }
+
+    pub fn update_deck_addr_ticket(
+        &self,
+        deck_id: &str,
+        ticket: Option<&str>,
+    ) -> Result<VaultDeck, String> {
+        let clean_ticket = ticket.map(|s| s.trim()).filter(|s| !s.is_empty());
+        {
+            let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+            conn.execute(
+                "UPDATE decks SET host_addr_ticket = ?2 WHERE deck_id = ?1",
+                params![deck_id.trim(), clean_ticket],
+            )
+            .map_err(|e| format!("Failed to update deck addr ticket: {e}"))?;
+        }
+        self.get_deck(deck_id)?
+            .ok_or_else(|| format!("Deck not found: {deck_id}"))
+    }
+
+    pub fn update_deck_host_endpoint(
+        &self,
+        deck_id: &str,
+        host_endpoint_id: &str,
+    ) -> Result<VaultDeck, String> {
+        let clean_host = host_endpoint_id.trim();
+        if clean_host.is_empty() {
+            return Err("host_endpoint_id cannot be empty.".to_string());
+        }
+        {
+            let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+            conn.execute(
+                "UPDATE decks SET host_endpoint_id = ?2 WHERE deck_id = ?1",
+                params![deck_id.trim(), clean_host],
+            )
+            .map_err(|e| format!("Failed to update deck host endpoint: {e}"))?;
+        }
+        self.get_deck(deck_id)?
+            .ok_or_else(|| format!("Deck not found: {deck_id}"))
+    }
+
+    pub fn load_decks(&self) -> Result<Vec<VaultDeck>, String> {
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT deck_id, name, host_endpoint_id, invite_secret, is_host, channels_json, created_at, transport_mode, host_addr_ticket, description
+                 FROM decks ORDER BY created_at ASC, rowid ASC",
+            )
+            .map_err(|e| format!("Failed to prepare load_decks: {e}"))?;
+
+        let rows = stmt
+            .query_map([], Self::deck_from_row)
+            .map_err(|e| format!("Failed to query decks: {e}"))?;
+
+        let mut decks = Vec::new();
+        for row in rows {
+            decks.push(row.map_err(|e| format!("Deck row error: {e}"))?);
+        }
+        Ok(decks)
+    }
+
+    pub fn get_deck(&self, deck_id: &str) -> Result<Option<VaultDeck>, String> {
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        conn.query_row(
+            "SELECT deck_id, name, host_endpoint_id, invite_secret, is_host, channels_json, created_at, transport_mode, host_addr_ticket, description
+             FROM decks WHERE deck_id = ?1",
+            params![deck_id.trim()],
+            Self::deck_from_row,
+        )
+        .optional()
+        .map_err(|e| format!("Failed to lookup deck: {e}"))
+    }
+
+    pub fn update_deck_metadata(
+        &self,
+        deck_id: &str,
+        name: &str,
+        description: &str,
+        channels: &[String],
+    ) -> Result<VaultDeck, String> {
+        let clean_name = name.trim();
+        if clean_name.is_empty() {
+            return Err("Deck name cannot be empty.".to_string());
+        }
+        let clean_desc = description.trim();
+        let mut norm_channels = Vec::new();
+        for ch in channels {
+            let slug = Self::normalize_channel_slug(ch);
+            if !slug.is_empty() && !norm_channels.contains(&slug) {
+                norm_channels.push(slug);
+            }
+        }
+        if norm_channels.is_empty() {
+            norm_channels.push("general".to_string());
+        }
+        let ch_json = serde_json::to_string(&norm_channels)
+            .map_err(|e| format!("Channel JSON serialize error: {e}"))?;
+
+        {
+            let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+            let changed = conn
+                .execute(
+                    "UPDATE decks SET name = ?2, description = ?3, channels_json = ?4 WHERE deck_id = ?1",
+                    params![deck_id.trim(), clean_name, clean_desc, ch_json],
+                )
+                .map_err(|e| format!("Failed to update deck metadata: {e}"))?;
+            if changed == 0 {
+                return Err(format!("Deck not found: {deck_id}"));
+            }
+        }
+        self.get_deck(deck_id)?
+            .ok_or_else(|| format!("Deck not found: {deck_id}"))
+    }
+
+    pub fn delete_deck_completely(&self, deck_id: &str) -> Result<(), String> {
+        let clean_id = deck_id.trim();
+        let mut conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Delete deck tx error: {e}"))?;
+        for sql in [
+            "DELETE FROM deck_reactions WHERE deck_id = ?1",
+            "DELETE FROM deck_messages WHERE deck_id = ?1",
+            "DELETE FROM deck_members WHERE deck_id = ?1",
+            "DELETE FROM banned_pubkeys WHERE deck_id = ?1",
+            "DELETE FROM deck_mailbox WHERE deck_id = ?1",
+            "DELETE FROM decks WHERE deck_id = ?1",
+        ] {
+            tx.execute(sql, params![clean_id])
+                .map_err(|e| format!("Failed deleting deck data: {e}"))?;
+        }
+        tx.commit().map_err(|e| format!("Delete deck commit error: {e}"))?;
+        Ok(())
+    }
+
+    pub fn add_deck_channel(&self, deck_id: &str, channel: &str) -> Result<VaultDeck, String> {
+        let clean_ch = Self::normalize_channel_slug(channel);
+        if clean_ch.is_empty() {
+            return Err("Channel name cannot be empty.".to_string());
+        }
+        let mut deck = self
+            .get_deck(deck_id)?
+            .ok_or_else(|| format!("Deck not found: {deck_id}"))?;
+        if !deck.channels.contains(&clean_ch) {
+            deck.channels.push(clean_ch);
+            let ch_json = serde_json::to_string(&deck.channels)
+                .map_err(|e| format!("Channel JSON serialize error: {e}"))?;
+            let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+            conn.execute(
+                "UPDATE decks SET channels_json = ?2 WHERE deck_id = ?1",
+                params![deck.deck_id, ch_json],
+            )
+            .map_err(|e| format!("Failed to update deck channels: {e}"))?;
+        }
+        Ok(deck)
+    }
+
+    pub fn save_deck_message(&self, msg: &VaultDeckMessage) -> Result<VaultDeckMessage, String> {
+        self.save_deck_message_at(msg, now_unix_ms())
+    }
+
+    pub fn save_deck_message_at(
+        &self,
+        msg: &VaultDeckMessage,
+        now_ms: i64,
+    ) -> Result<VaultDeckMessage, String> {
+        let clean_id = msg.id.trim();
+        let clean_deck = msg.deck_id.trim();
+        let clean_channel = Self::normalize_channel_slug(&msg.channel);
+        if clean_id.is_empty() || clean_deck.is_empty() || clean_channel.is_empty() {
+            return Err("Deck message id, deck_id, and channel are required.".to_string());
+        }
+
+        const SEVEN_DAYS_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+        let cutoff_ms = now_ms.saturating_sub(SEVEN_DAYS_MS);
+
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        conn.execute(
+            "INSERT OR IGNORE INTO deck_messages
+             (id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                clean_id,
+                clean_deck,
+                clean_channel,
+                msg.sender_pubkey.trim(),
+                msg.sender_alias.trim(),
+                msg.content,
+                msg.timestamp,
+                msg.reply_to_id.as_deref(),
+                msg.embed_json.as_deref(),
+            ],
+        )
+        .map_err(|e| format!("Failed to save deck message: {e}"))?;
+
+        // Prune messages older than 7 days
+        conn.execute(
+            "DELETE FROM deck_messages WHERE deck_id = ?1 AND timestamp < ?2",
+            params![clean_deck, cutoff_ms],
+        )
+        .map_err(|e| format!("Failed to prune expired deck messages: {e}"))?;
+
+        // Enforce strict 500-message ring buffer cap per (deck_id, channel)
+        conn.execute(
+            "DELETE FROM deck_messages
+             WHERE deck_id = ?1 AND channel = ?2
+               AND rowid NOT IN (
+                   SELECT rowid FROM deck_messages
+                   WHERE deck_id = ?1 AND channel = ?2
+                   ORDER BY timestamp DESC, rowid DESC
+                   LIMIT 500
+               )",
+            params![clean_deck, clean_channel],
+        )
+        .map_err(|e| format!("Failed to enforce deck ring buffer: {e}"))?;
+
+        // Clean up orphaned reactions for messages that rolled off the buffer
+        conn.execute(
+            "DELETE FROM deck_reactions
+             WHERE deck_id = ?1
+               AND message_id NOT IN (SELECT id FROM deck_messages WHERE deck_id = ?1)",
+            params![clean_deck],
+        )
+        .map_err(|e| format!("Failed to clean up orphaned deck reactions: {e}"))?;
+
+        Ok(VaultDeckMessage {
+            id: clean_id.to_string(),
+            deck_id: clean_deck.to_string(),
+            channel: clean_channel,
+            sender_pubkey: msg.sender_pubkey.trim().to_string(),
+            sender_alias: msg.sender_alias.trim().to_string(),
+            content: msg.content.clone(),
+            timestamp: msg.timestamp,
+            reply_to_id: msg.reply_to_id.clone(),
+            embed_json: msg.embed_json.clone(),
+        })
+    }
+
+    pub fn load_deck_messages(
+        &self,
+        deck_id: &str,
+        channel: &str,
+        limit: u32,
+    ) -> Result<Vec<VaultDeckMessage>, String> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let capped = limit.min(500) as i64;
+        let clean_channel = Self::normalize_channel_slug(channel);
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json
+                 FROM (
+                     SELECT id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json, rowid
+                     FROM deck_messages
+                     WHERE deck_id = ?1 AND channel = ?2
+                     ORDER BY timestamp DESC, rowid DESC
+                     LIMIT ?3
+                 )
+                 ORDER BY timestamp ASC, rowid ASC",
+            )
+            .map_err(|e| format!("Failed to prepare load_deck_messages: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![deck_id.trim(), clean_channel, capped], |r| {
+                Ok(VaultDeckMessage {
+                    id: r.get(0)?,
+                    deck_id: r.get(1)?,
+                    channel: r.get(2)?,
+                    sender_pubkey: r.get(3)?,
+                    sender_alias: r.get(4)?,
+                    content: r.get(5)?,
+                    timestamp: r.get(6)?,
+                    reply_to_id: r.get(7)?,
+                    embed_json: r.get(8)?,
+                })
+            })
+            .map_err(|e| format!("Failed to query deck messages: {e}"))?;
+
+        let mut msgs = Vec::new();
+        for row in rows {
+            msgs.push(row.map_err(|e| format!("Deck message row error: {e}"))?);
+        }
+        Ok(msgs)
+    }
+
+    pub fn load_deck_sync_messages(
+        &self,
+        deck_id: &str,
+        since_ts: i64,
+        limit: u32,
+    ) -> Result<Vec<VaultDeckMessage>, String> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let capped = limit.min(500) as i64;
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json
+                 FROM (
+                     SELECT id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json, rowid
+                     FROM deck_messages
+                     WHERE deck_id = ?1 AND timestamp > ?2
+                     ORDER BY timestamp DESC, rowid DESC
+                     LIMIT ?3
+                 )
+                 ORDER BY timestamp ASC, rowid ASC",
+            )
+            .map_err(|e| format!("Failed to prepare load_deck_sync_messages: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![deck_id.trim(), since_ts, capped], |r| {
+                Ok(VaultDeckMessage {
+                    id: r.get(0)?,
+                    deck_id: r.get(1)?,
+                    channel: r.get(2)?,
+                    sender_pubkey: r.get(3)?,
+                    sender_alias: r.get(4)?,
+                    content: r.get(5)?,
+                    timestamp: r.get(6)?,
+                    reply_to_id: r.get(7)?,
+                    embed_json: r.get(8)?,
+                })
+            })
+            .map_err(|e| format!("Failed to query sync deck messages: {e}"))?;
+
+        let mut msgs = Vec::new();
+        for row in rows {
+            msgs.push(row.map_err(|e| format!("Deck sync row error: {e}"))?);
+        }
+        Ok(msgs)
+    }
+
+    pub fn upsert_deck_member(
+        &self,
+        deck_id: &str,
+        pubkey: &str,
+        alias: &str,
+        default_role: &str,
+    ) -> Result<VaultDeckMember, String> {
+        if !is_valid_deck_role(default_role) {
+            return Err(format!("Invalid deck role: {default_role}"));
+        }
+        let clean_deck = deck_id.trim();
+        let clean_pub = pubkey.trim();
+        if clean_deck.is_empty() || clean_pub.is_empty() {
+            return Err("Deck id and member pubkey cannot be empty.".to_string());
+        }
+        let clean_alias = {
+            let trimmed = alias.trim();
+            if trimmed.is_empty() {
+                "operator"
+            } else {
+                trimmed
+            }
+        };
+        let now = now_unix_secs();
+
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        conn.execute(
+            "INSERT INTO deck_members (deck_id, pubkey, alias, role, muted_until, banned, joined_at)
+             VALUES (?1, ?2, ?3, ?4, NULL, 0, ?5)
+             ON CONFLICT(deck_id, pubkey) DO UPDATE SET
+                 alias = CASE WHEN excluded.alias != '' THEN excluded.alias ELSE deck_members.alias END,
+                 role = CASE WHEN excluded.role = 'owner' THEN 'owner' ELSE deck_members.role END",
+            params![clean_deck, clean_pub, clean_alias, default_role, now],
+        )
+        .map_err(|e| format!("Failed to upsert deck member: {e}"))?;
+
+        conn.query_row(
+            "SELECT deck_id, pubkey, alias, role, muted_until, banned, joined_at
+             FROM deck_members WHERE deck_id = ?1 AND pubkey = ?2",
+            params![clean_deck, clean_pub],
+            |r| {
+                Ok(VaultDeckMember {
+                    deck_id: r.get(0)?,
+                    pubkey: r.get(1)?,
+                    alias: r.get(2)?,
+                    role: r.get(3)?,
+                    muted_until: r.get(4)?,
+                    banned: r.get::<_, i64>(5)? != 0,
+                    joined_at: r.get(6)?,
+                })
+            },
+        )
+        .map_err(|e| format!("Failed to reload deck member: {e}"))
+    }
+
+    pub fn load_deck_members(&self, deck_id: &str) -> Result<Vec<VaultDeckMember>, String> {
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        Self::query_deck_members_with_conn(&conn, deck_id.trim())
+    }
+
+    fn query_deck_members_with_conn(
+        conn: &Connection,
+        deck_id: &str,
+    ) -> Result<Vec<VaultDeckMember>, String> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT deck_id, pubkey, alias, role, muted_until, banned, joined_at
+                 FROM deck_members
+                 WHERE deck_id = ?1
+                 ORDER BY
+                     CASE role
+                         WHEN 'owner' THEN 4
+                         WHEN 'admin' THEN 3
+                         WHEN 'mod' THEN 2
+                         ELSE 1
+                     END DESC,
+                     joined_at ASC",
+            )
+            .map_err(|e| format!("Failed to prepare load_deck_members: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![deck_id], |r| {
+                Ok(VaultDeckMember {
+                    deck_id: r.get(0)?,
+                    pubkey: r.get(1)?,
+                    alias: r.get(2)?,
+                    role: r.get(3)?,
+                    muted_until: r.get(4)?,
+                    banned: r.get::<_, i64>(5)? != 0,
+                    joined_at: r.get(6)?,
+                })
+            })
+            .map_err(|e| format!("Failed to query deck members: {e}"))?;
+
+        let mut members = Vec::new();
+        for row in rows {
+            members.push(row.map_err(|e| format!("Deck member row error: {e}"))?);
+        }
+        Ok(members)
+    }
+
+    pub fn replace_deck_members(
+        &self,
+        deck_id: &str,
+        members: &[VaultDeckMember],
+    ) -> Result<(), String> {
+        let clean_deck = deck_id.trim();
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        conn.execute(
+            "DELETE FROM deck_members WHERE deck_id = ?1",
+            params![clean_deck],
+        )
+        .map_err(|e| format!("Failed to clear deck members: {e}"))?;
+
+        for m in members {
+            let role = if is_valid_deck_role(&m.role) {
+                m.role.as_str()
+            } else {
+                "member"
+            };
+            conn.execute(
+                "INSERT OR REPLACE INTO deck_members
+                 (deck_id, pubkey, alias, role, muted_until, banned, joined_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    clean_deck,
+                    m.pubkey.trim(),
+                    m.alias.trim(),
+                    role,
+                    m.muted_until,
+                    if m.banned { 1i64 } else { 0i64 },
+                    m.joined_at,
+                ],
+            )
+            .map_err(|e| format!("Failed to insert synced deck member: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn get_deck_member(
+        &self,
+        deck_id: &str,
+        pubkey: &str,
+    ) -> Result<Option<VaultDeckMember>, String> {
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        Self::query_single_member_with_conn(&conn, deck_id.trim(), pubkey.trim())
+    }
+
+    fn query_single_member_with_conn(
+        conn: &Connection,
+        deck_id: &str,
+        pubkey: &str,
+    ) -> Result<Option<VaultDeckMember>, String> {
+        conn.query_row(
+            "SELECT deck_id, pubkey, alias, role, muted_until, banned, joined_at
+             FROM deck_members WHERE deck_id = ?1 AND pubkey = ?2",
+            params![deck_id, pubkey],
+            |r| {
+                Ok(VaultDeckMember {
+                    deck_id: r.get(0)?,
+                    pubkey: r.get(1)?,
+                    alias: r.get(2)?,
+                    role: r.get(3)?,
+                    muted_until: r.get(4)?,
+                    banned: r.get::<_, i64>(5)? != 0,
+                    joined_at: r.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| format!("Failed to lookup deck member: {e}"))
+    }
+
+    pub fn is_pubkey_banned(&self, deck_id: &str, pubkey: &str) -> Result<bool, String> {
+        let clean_deck = deck_id.trim();
+        let clean_pub = canonical_ed25519_pubkey(pubkey);
+        let raw_pub = pubkey.trim();
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        let in_ban_table: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM banned_pubkeys WHERE deck_id = ?1 AND (pubkey = ?2 OR pubkey = ?3)",
+                params![clean_deck, &clean_pub, raw_pub],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("Failed checking banned_pubkeys: {e}"))?;
+        if in_ban_table > 0 {
+            return Ok(true);
+        }
+        let in_members_banned: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM deck_members WHERE deck_id = ?1 AND (pubkey = ?2 OR pubkey = ?3) AND banned = 1",
+                params![clean_deck, &clean_pub, raw_pub],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("Failed checking deck_members ban: {e}"))?;
+        Ok(in_members_banned > 0)
+    }
+
+    pub fn load_banned_pubkeys(&self, deck_id: &str) -> Result<Vec<String>, String> {
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        let mut stmt = conn
+            .prepare("SELECT pubkey FROM banned_pubkeys WHERE deck_id = ?1 ORDER BY banned_at DESC")
+            .map_err(|e| format!("Failed preparing load_banned_pubkeys: {e}"))?;
+        let rows = stmt
+            .query_map(params![deck_id.trim()], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("Failed querying banned_pubkeys: {e}"))?;
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(list)
+    }
+
+    pub fn ensure_member_can_post(
+        &self,
+        deck_id: &str,
+        pubkey: &str,
+        now_secs: i64,
+    ) -> Result<(), String> {
+        if self.is_pubkey_banned(deck_id, pubkey)? {
+            return Err("DECK_BANNED: You are banned from this Deck.".to_string());
+        }
+        if let Some(member) = self.get_deck_member(deck_id, pubkey)? {
+            if member.banned {
+                return Err("DECK_BANNED: You are banned from this Deck.".to_string());
+            }
+            if let Some(until) = member.muted_until {
+                if until > now_secs {
+                    return Err(format!(
+                        "You are timed out in this Deck for {}s.",
+                        until - now_secs
+                    ));
+                }
+            }
+        } else {
+            let member_count = self.load_deck_members(deck_id)?.len();
+            if member_count > 0 {
+                return Err("DECK_KICKED: You are not an active member of this Deck.".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_member_role(
+        &self,
+        deck_id: &str,
+        actor_pubkey: &str,
+        target_pubkey: &str,
+        new_role: &str,
+    ) -> Result<Vec<VaultDeckMember>, String> {
+        if !matches!(new_role, "admin" | "mod" | "member") {
+            return Err("Role must be 'admin', 'mod', or 'member'.".to_string());
+        }
+        let clean_deck = deck_id.trim();
+        let clean_actor = actor_pubkey.trim();
+        let clean_target = target_pubkey.trim();
+        if clean_actor == clean_target {
+            return Err("Cannot change your own role.".to_string());
+        }
+
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        let actor = Self::query_single_member_with_conn(&conn, clean_deck, clean_actor)?
+            .ok_or_else(|| "Actor is not a member of this Deck.".to_string())?;
+        if actor.banned || !matches!(actor.role.as_str(), "owner" | "admin") {
+            return Err("Only 'owner' or 'admin' can change member roles.".to_string());
+        }
+
+        let target = Self::query_single_member_with_conn(&conn, clean_deck, clean_target)?
+            .ok_or_else(|| "Target member not found in this Deck.".to_string())?;
+        if role_rank(&actor.role) <= role_rank(&target.role) {
+            return Err("Cannot modify role of an equal or higher-ranked member.".to_string());
+        }
+        if actor.role != "owner" && role_rank(&actor.role) <= role_rank(new_role) {
+            return Err("Admins can only assign 'mod' or 'member' roles.".to_string());
+        }
+
+        conn.execute(
+            "UPDATE deck_members SET role = ?3 WHERE deck_id = ?1 AND pubkey = ?2",
+            params![clean_deck, clean_target, new_role],
+        )
+        .map_err(|e| format!("Failed to update member role: {e}"))?;
+
+        Self::query_deck_members_with_conn(&conn, clean_deck)
+    }
+
+    pub fn moderate_member(
+        &self,
+        deck_id: &str,
+        actor_pubkey: &str,
+        target_pubkey: &str,
+        action: &str,
+        duration_secs: Option<i64>,
+    ) -> Result<Vec<VaultDeckMember>, String> {
+        let clean_deck = deck_id.trim();
+        let clean_actor = actor_pubkey.trim();
+        let clean_target = target_pubkey.trim();
+        if clean_actor == clean_target {
+            return Err("Cannot moderate yourself.".to_string());
+        }
+        if !matches!(action, "kick" | "ban" | "unban" | "timeout") {
+            return Err(format!("Unsupported moderation action: {action}"));
+        }
+
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        let actor = Self::query_single_member_with_conn(&conn, clean_deck, clean_actor)?
+            .ok_or_else(|| "Actor is not a member of this Deck.".to_string())?;
+        if actor.banned || !matches!(actor.role.as_str(), "owner" | "admin" | "mod") {
+            return Err("Only 'owner', 'admin', or 'mod' can moderate members.".to_string());
+        }
+
+        let target_opt = Self::query_single_member_with_conn(&conn, clean_deck, clean_target)?;
+        if let Some(ref target) = target_opt {
+            if role_rank(&actor.role) <= role_rank(&target.role) {
+                return Err("Cannot moderate an equal or higher-ranked member.".to_string());
+            }
+        } else if action != "unban" {
+            return Err("Target member not found in this Deck.".to_string());
+        }
+
+        let canonical_target = canonical_ed25519_pubkey(clean_target);
+        match action {
+            "kick" => {
+                conn.execute(
+                    "DELETE FROM deck_members WHERE deck_id = ?1 AND (pubkey = ?2 OR pubkey = ?3)",
+                    params![clean_deck, clean_target, &canonical_target],
+                )
+                .map_err(|e| format!("Failed to kick member: {e}"))?;
+            }
+            "ban" => {
+                conn.execute(
+                    "INSERT INTO banned_pubkeys (deck_id, pubkey, banned_by, reason, banned_at)
+                     VALUES (?1, ?2, ?3, '', ?4)
+                     ON CONFLICT(deck_id, pubkey) DO UPDATE SET banned_by = excluded.banned_by, banned_at = excluded.banned_at",
+                    params![clean_deck, &canonical_target, clean_actor, now_unix_secs()],
+                )
+                .map_err(|e| format!("Failed to persist ban: {e}"))?;
+                conn.execute(
+                    "DELETE FROM deck_members WHERE deck_id = ?1 AND (pubkey = ?2 OR pubkey = ?3)",
+                    params![clean_deck, clean_target, &canonical_target],
+                )
+                .map_err(|e| format!("Failed removing banned member from roster: {e}"))?;
+            }
+            "unban" => {
+                conn.execute(
+                    "DELETE FROM banned_pubkeys WHERE deck_id = ?1 AND (pubkey = ?2 OR pubkey = ?3)",
+                    params![clean_deck, clean_target, &canonical_target],
+                )
+                .map_err(|e| format!("Failed to unban member: {e}"))?;
+                conn.execute(
+                    "UPDATE deck_members SET banned = 0 WHERE deck_id = ?1 AND (pubkey = ?2 OR pubkey = ?3)",
+                    params![clean_deck, clean_target, &canonical_target],
+                )
+                .map_err(|e| format!("Failed to clear banned flag: {e}"))?;
+            }
+            "timeout" => {
+                let secs = duration_secs.unwrap_or(300).max(1);
+                let until = now_unix_secs() + secs;
+                conn.execute(
+                    "UPDATE deck_members SET muted_until = ?3 WHERE deck_id = ?1 AND (pubkey = ?2 OR pubkey = ?4)",
+                    params![clean_deck, clean_target, until, &canonical_target],
+                )
+                .map_err(|e| format!("Failed to timeout member: {e}"))?;
+            }
+            _ => {}
+        }
+
+        Self::query_deck_members_with_conn(&conn, clean_deck)
+    }
+
+    pub fn delete_deck_message(
+        &self,
+        deck_id: &str,
+        channel: &str,
+        message_id: &str,
+        actor_pubkey: &str,
+    ) -> Result<bool, String> {
+        let clean_deck = deck_id.trim();
+        let clean_channel = Self::normalize_channel_slug(channel);
+        let clean_msg = message_id.trim();
+        let clean_actor = actor_pubkey.trim();
+
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        let sender_opt: Option<String> = conn
+            .query_row(
+                "SELECT sender_pubkey FROM deck_messages
+                 WHERE id = ?1 AND deck_id = ?2 AND channel = ?3",
+                params![clean_msg, clean_deck, clean_channel],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Failed to lookup message for deletion: {e}"))?;
+
+        let Some(sender_pubkey) = sender_opt else {
+            return Ok(false);
+        };
+
+        if sender_pubkey != clean_actor {
+            let actor = Self::query_single_member_with_conn(&conn, clean_deck, clean_actor)?
+                .ok_or_else(|| "Only message authors or moderators can delete messages.".to_string())?;
+            if actor.banned || !matches!(actor.role.as_str(), "owner" | "admin" | "mod") {
+                return Err("Insufficient permissions to delete another member's message.".to_string());
+            }
+        }
+
+        conn.execute(
+            "DELETE FROM deck_messages WHERE id = ?1 AND deck_id = ?2",
+            params![clean_msg, clean_deck],
+        )
+        .map_err(|e| format!("Failed to delete deck message: {e}"))?;
+
+        conn.execute(
+            "DELETE FROM deck_reactions WHERE message_id = ?1 AND deck_id = ?2",
+            params![clean_msg, clean_deck],
+        )
+        .map_err(|e| format!("Failed to delete message reactions: {e}"))?;
+
+        Ok(true)
+    }
+
+    pub fn force_delete_deck_message(
+        &self,
+        deck_id: &str,
+        message_id: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        conn.execute(
+            "DELETE FROM deck_messages WHERE id = ?1 AND deck_id = ?2",
+            params![message_id.trim(), deck_id.trim()],
+        )
+        .map_err(|e| format!("Failed to delete synced message: {e}"))?;
+        conn.execute(
+            "DELETE FROM deck_reactions WHERE message_id = ?1 AND deck_id = ?2",
+            params![message_id.trim(), deck_id.trim()],
+        )
+        .map_err(|e| format!("Failed to delete synced reactions: {e}"))?;
+        Ok(())
+    }
+
+    pub fn toggle_deck_reaction(
+        &self,
+        deck_id: &str,
+        channel: &str,
+        message_id: &str,
+        emoji: &str,
+        pubkey: &str,
+    ) -> Result<Vec<VaultDeckReaction>, String> {
+        let clean_deck = deck_id.trim();
+        let clean_channel = Self::normalize_channel_slug(channel);
+        let clean_msg = message_id.trim();
+        let clean_emoji = emoji.trim();
+        let clean_pub = pubkey.trim();
+
+        if clean_msg.is_empty() || clean_emoji.is_empty() || clean_emoji.len() > 32 || clean_pub.is_empty() {
+            return Err("Invalid reaction parameters.".to_string());
+        }
+
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        if let Some(member) = Self::query_single_member_with_conn(&conn, clean_deck, clean_pub)? {
+            if member.banned {
+                return Err("Banned members cannot react to messages.".to_string());
+            }
+        }
+
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM deck_reactions
+                 WHERE message_id = ?1 AND emoji = ?2 AND pubkey = ?3",
+                params![clean_msg, clean_emoji, clean_pub],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("Failed checking existing reaction: {e}"))?;
+
+        if exists > 0 {
+            conn.execute(
+                "DELETE FROM deck_reactions
+                 WHERE message_id = ?1 AND emoji = ?2 AND pubkey = ?3",
+                params![clean_msg, clean_emoji, clean_pub],
+            )
+            .map_err(|e| format!("Failed to remove reaction: {e}"))?;
+        } else {
+            conn.execute(
+                "INSERT INTO deck_reactions (message_id, deck_id, channel, emoji, pubkey)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![clean_msg, clean_deck, clean_channel, clean_emoji, clean_pub],
+            )
+            .map_err(|e| format!("Failed to insert reaction: {e}"))?;
+        }
+
+        Self::query_reactions_for_message_with_conn(&conn, clean_deck, clean_msg)
+    }
+
+    fn query_reactions_for_message_with_conn(
+        conn: &Connection,
+        deck_id: &str,
+        message_id: &str,
+    ) -> Result<Vec<VaultDeckReaction>, String> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT message_id, deck_id, channel, emoji, pubkey
+                 FROM deck_reactions
+                 WHERE deck_id = ?1 AND message_id = ?2
+                 ORDER BY rowid ASC",
+            )
+            .map_err(|e| format!("Failed to prepare message reactions query: {e}"))?;
+        let rows = stmt
+            .query_map(params![deck_id, message_id], |r| {
+                Ok(VaultDeckReaction {
+                    message_id: r.get(0)?,
+                    deck_id: r.get(1)?,
+                    channel: r.get(2)?,
+                    emoji: r.get(3)?,
+                    pubkey: r.get(4)?,
+                })
+            })
+            .map_err(|e| format!("Failed to query message reactions: {e}"))?;
+
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row.map_err(|e| format!("Reaction row error: {e}"))?);
+        }
+        Ok(list)
+    }
+
+    pub fn load_deck_reactions(
+        &self,
+        deck_id: &str,
+        channel: &str,
+    ) -> Result<Vec<VaultDeckReaction>, String> {
+        let clean_channel = Self::normalize_channel_slug(channel);
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT message_id, deck_id, channel, emoji, pubkey
+                 FROM deck_reactions
+                 WHERE deck_id = ?1 AND channel = ?2
+                 ORDER BY rowid ASC",
+            )
+            .map_err(|e| format!("Failed to prepare load_deck_reactions: {e}"))?;
+        let rows = stmt
+            .query_map(params![deck_id.trim(), clean_channel], |r| {
+                Ok(VaultDeckReaction {
+                    message_id: r.get(0)?,
+                    deck_id: r.get(1)?,
+                    channel: r.get(2)?,
+                    emoji: r.get(3)?,
+                    pubkey: r.get(4)?,
+                })
+            })
+            .map_err(|e| format!("Failed to query deck reactions: {e}"))?;
+
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row.map_err(|e| format!("Reaction row error: {e}"))?);
+        }
+        Ok(list)
+    }
+
+    pub fn load_all_deck_reactions(&self, deck_id: &str) -> Result<Vec<VaultDeckReaction>, String> {
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT message_id, deck_id, channel, emoji, pubkey
+                 FROM deck_reactions
+                 WHERE deck_id = ?1
+                 ORDER BY rowid ASC",
+            )
+            .map_err(|e| format!("Failed to prepare load_all_deck_reactions: {e}"))?;
+        let rows = stmt
+            .query_map(params![deck_id.trim()], |r| {
+                Ok(VaultDeckReaction {
+                    message_id: r.get(0)?,
+                    deck_id: r.get(1)?,
+                    channel: r.get(2)?,
+                    emoji: r.get(3)?,
+                    pubkey: r.get(4)?,
+                })
+            })
+            .map_err(|e| format!("Failed to query all deck reactions: {e}"))?;
+
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row.map_err(|e| format!("Reaction row error: {e}"))?);
+        }
+        Ok(list)
+    }
+
+    pub fn replace_message_reactions(
+        &self,
+        deck_id: &str,
+        message_id: &str,
+        reactions: &[VaultDeckReaction],
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        conn.execute(
+            "DELETE FROM deck_reactions WHERE deck_id = ?1 AND message_id = ?2",
+            params![deck_id.trim(), message_id.trim()],
+        )
+        .map_err(|e| format!("Failed to clear message reactions: {e}"))?;
+        for r in reactions {
+            conn.execute(
+                "INSERT OR IGNORE INTO deck_reactions (message_id, deck_id, channel, emoji, pubkey)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    r.message_id.trim(),
+                    deck_id.trim(),
+                    Self::normalize_channel_slug(&r.channel),
+                    r.emoji.trim(),
+                    r.pubkey.trim(),
+                ],
+            )
+            .map_err(|e| format!("Failed to insert synced reaction: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn replace_all_deck_reactions(
+        &self,
+        deck_id: &str,
+        reactions: &[VaultDeckReaction],
+    ) -> Result<(), String> {
+        let clean_deck = deck_id.trim();
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        conn.execute(
+            "DELETE FROM deck_reactions WHERE deck_id = ?1",
+            params![clean_deck],
+        )
+        .map_err(|e| format!("Failed to clear deck reactions: {e}"))?;
+        for r in reactions {
+            conn.execute(
+                "INSERT OR IGNORE INTO deck_reactions (message_id, deck_id, channel, emoji, pubkey)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    r.message_id.trim(),
+                    clean_deck,
+                    Self::normalize_channel_slug(&r.channel),
+                    r.emoji.trim(),
+                    r.pubkey.trim(),
+                ],
+            )
+            .map_err(|e| format!("Failed to insert synced deck reaction: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_vault_path(name: &str) -> PathBuf {
+        let idx = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let pid = std::process::id();
+        std::env::temp_dir().join(format!("nullpoint_test_{name}_{pid}_{idx}.db"))
+    }
+
+    #[test]
+    fn test_save_and_load_contacts() {
+        let path = temp_vault_path("contacts");
+        let vault = VaultState::new(path.clone()).expect("init vault");
+
+        let saved = vault
+            .save_contact("ed25519_alice", "alice123456.onion", "Alice")
+            .expect("save contact");
+        assert_eq!(saved.pubkey, "ed25519_alice");
+        assert_eq!(saved.onion_address, "alice123456.onion");
+        assert_eq!(saved.alias, "Alice");
+        assert!(saved.last_seen_at.is_none());
+
+        // Upsert updates alias & onion_address while keeping original added_at
+        let updated = vault
+            .save_contact("ed25519_alice", "alice789.onion", "Alice V2")
+            .expect("upsert contact");
+        assert_eq!(updated.added_at, saved.added_at);
+        assert_eq!(updated.onion_address, "alice789.onion");
+        assert_eq!(updated.alias, "Alice V2");
+
+        vault
+            .save_contact("ed25519_bob", "bob123.onion", "Bob")
+            .expect("save second contact");
+
+        let contacts = vault.load_contacts().expect("load contacts");
+        assert_eq!(contacts.len(), 2);
+        assert_eq!(contacts[0].pubkey, "ed25519_alice");
+        assert_eq!(contacts[1].pubkey, "ed25519_bob");
+
+        vault.delete_contact("ed25519_alice").expect("delete contact");
+        let after_delete = vault.load_contacts().expect("load after delete");
+        assert_eq!(after_delete.len(), 1);
+        assert_eq!(after_delete[0].pubkey, "ed25519_bob");
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_save_load_messages_and_outbox_transitions() {
+        let path = temp_vault_path("messages");
+        let vault = VaultState::new(path.clone()).expect("init vault");
+
+        vault
+            .save_contact("ed25519_peer", "peerxyz.onion", "Peer")
+            .expect("save contact");
+
+        let m1 = vault
+            .save_message("msg_1", "ed25519_peer", "ed25519_me", "first", 1000, "received")
+            .expect("save m1");
+        let m2 = vault
+            .save_message("msg_2", "ed25519_peer", "ed25519_me", "second", 2000, "queued")
+            .expect("save m2");
+        let m3 = vault
+            .save_message("msg_3", "ed25519_peer", "ed25519_me", "third", 3000, "queued")
+            .expect("save m3");
+
+        assert_eq!(m1.status, "received");
+        assert_eq!(m2.status, "queued");
+        assert_eq!(m3.status, "queued");
+
+        // Verify limit returns the newest N messages in chronological order
+        let latest_two = vault.load_messages("ed25519_peer", 2).expect("load latest 2");
+        assert_eq!(latest_two.len(), 2);
+        assert_eq!(latest_two[0].id, "msg_2");
+        assert_eq!(latest_two[1].id, "msg_3");
+
+        // Verify outbox contains both queued messages joined with contact onion_address
+        let outbox = vault.load_queued_outbox().expect("load outbox");
+        assert_eq!(outbox.len(), 2);
+        assert_eq!(outbox[0].message.id, "msg_2");
+        assert_eq!(outbox[0].onion_address.as_deref(), Some("peerxyz.onion"));
+
+        // Transition msg_2 from queued -> sent
+        let updated = vault
+            .update_message_status("msg_2", "sent")
+            .expect("update status");
+        assert!(updated);
+
+        let outbox_after = vault.load_queued_outbox().expect("load outbox after");
+        assert_eq!(outbox_after.len(), 1);
+        assert_eq!(outbox_after[0].message.id, "msg_3");
+
+        let all_msgs = vault.load_messages("ed25519_peer", 100).expect("load all");
+        assert_eq!(all_msgs.len(), 3);
+        assert_eq!(all_msgs[1].status, "sent");
+
+        // Invalid status should fail cleanly
+        assert!(vault.update_message_status("msg_3", "invalid").is_err());
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_legacy_burst1_schema_migration() {
+        let path = temp_vault_path("migration");
+        {
+            let conn = Connection::open(&path).expect("open legacy db");
+            conn.execute_batch(
+                "
+                CREATE TABLE contacts (
+                    public_key TEXT PRIMARY KEY,
+                    username TEXT NOT NULL,
+                    onion_addr TEXT,
+                    iroh_node_id TEXT,
+                    added_at INTEGER NOT NULL
+                );
+                CREATE TABLE messages (
+                    id TEXT PRIMARY KEY,
+                    channel_id TEXT NOT NULL,
+                    sender_pubkey TEXT NOT NULL,
+                    sender_name TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    timestamp INTEGER NOT NULL,
+                    delivered INTEGER NOT NULL DEFAULT 1
+                );
+                ",
+            )
+            .expect("seed legacy schema");
+        }
+
+        let vault = VaultState::new(path.clone()).expect("migrate vault");
+        let contact = vault
+            .save_contact("ed25519_mig", "mig.onion", "Migrated")
+            .expect("save migrated contact");
+        assert_eq!(contact.alias, "Migrated");
+
+        let msg = vault
+            .save_message("mig_1", "ed25519_mig", "ed25519_me", "hello", 5000, "queued")
+            .expect("save migrated msg");
+        assert_eq!(msg.status, "queued");
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_deck_crud_and_ring_buffer_pruning() {
+        let path = temp_vault_path("decks");
+        let vault = VaultState::new(path.clone()).expect("init vault");
+
+        let deck = vault
+            .save_deck(
+                "deck_alpha",
+                "Obsidian Ops",
+                "endpoint_123",
+                "sec_abc",
+                true,
+                &["General".to_string(), "Dev Telemetry".to_string()],
+                "live",
+            )
+            .expect("save deck");
+        assert_eq!(deck.channels, vec!["general", "dev-telemetry"]);
+        assert!(deck.is_host);
+
+        let updated = vault
+            .add_deck_channel("deck_alpha", "Cypher Punks")
+            .expect("add channel");
+        assert_eq!(updated.channels, vec!["general", "dev-telemetry", "cypher-punks"]);
+
+        let loaded_decks = vault.load_decks().expect("load decks");
+        assert_eq!(loaded_decks.len(), 1);
+        assert_eq!(loaded_decks[0].name, "Obsidian Ops");
+
+        // 1. Test 7-day TTL pruning: insert an expired message + fresh messages
+        let base_now_ms: i64 = 1_750_000_000_000;
+        let eight_days_ms: i64 = 8 * 24 * 60 * 60 * 1000;
+        vault
+            .save_deck_message_at(
+                &VaultDeckMessage {
+                    id: "old_msg".to_string(),
+                    deck_id: "deck_alpha".to_string(),
+                    channel: "general".to_string(),
+                    sender_pubkey: "ed25519_a".to_string(),
+                    sender_alias: "alice".to_string(),
+                    content: "expired".to_string(),
+                    timestamp: base_now_ms - eight_days_ms,
+                    reply_to_id: None,
+                    embed_json: None,
+                },
+                base_now_ms,
+            )
+            .expect("save old msg");
+
+        // 2. Test 500-message ring buffer cap per (deck_id, channel)
+        for i in 0..520i64 {
+            vault
+                .save_deck_message_at(
+                    &VaultDeckMessage {
+                        id: format!("m_{i}"),
+                        deck_id: "deck_alpha".to_string(),
+                        channel: "general".to_string(),
+                        sender_pubkey: "ed25519_a".to_string(),
+                        sender_alias: "alice".to_string(),
+                        content: format!("msg {i}"),
+                        timestamp: base_now_ms + i,
+                        reply_to_id: None,
+                        embed_json: None,
+                    },
+                    base_now_ms + i,
+                )
+                .expect("save ring buffer msg");
+        }
+
+        let remaining = vault
+            .load_deck_messages("deck_alpha", "general", 500)
+            .expect("load ring buffer");
+        assert_eq!(remaining.len(), 500);
+        assert_eq!(remaining[0].id, "m_20");
+        assert_eq!(remaining[499].id, "m_519");
+
+        // Other channels are isolated from general's 500-message cap
+        vault
+            .save_deck_message_at(
+                &VaultDeckMessage {
+                    id: "other_ch_1".to_string(),
+                    deck_id: "deck_alpha".to_string(),
+                    channel: "dev-telemetry".to_string(),
+                    sender_pubkey: "ed25519_b".to_string(),
+                    sender_alias: "bob".to_string(),
+                    content: "telemetry online".to_string(),
+                    timestamp: base_now_ms + 600,
+                    reply_to_id: None,
+                    embed_json: None,
+                },
+                base_now_ms + 600,
+            )
+            .expect("save other channel msg");
+        let dev_msgs = vault
+            .load_deck_messages("deck_alpha", "dev-telemetry", 50)
+            .expect("load dev-telemetry");
+        assert_eq!(dev_msgs.len(), 1);
+        assert_eq!(dev_msgs[0].id, "other_ch_1");
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_deck_roles_and_moderation() {
+        let path = temp_vault_path("roles_mod");
+        let vault = VaultState::new(path.clone()).expect("init vault");
+
+        vault
+            .upsert_deck_member("deck_r", "ed25519_owner", "owner_user", "owner")
+            .expect("add owner");
+        vault
+            .upsert_deck_member("deck_r", "ed25519_mod", "mod_user", "member")
+            .expect("add mod candidate");
+        vault
+            .upsert_deck_member("deck_r", "ed25519_target", "target_user", "member")
+            .expect("add target");
+
+        // Owner promotes mod_user -> mod
+        let members = vault
+            .set_member_role("deck_r", "ed25519_owner", "ed25519_mod", "mod")
+            .expect("owner promotes mod");
+        assert_eq!(members.len(), 3);
+        assert_eq!(members[0].role, "owner");
+        assert_eq!(members[1].role, "mod");
+
+        // Mod cannot promote or demote anyone
+        assert!(vault
+            .set_member_role("deck_r", "ed25519_mod", "ed25519_target", "admin")
+            .is_err());
+
+        // Mod cannot moderate owner
+        assert!(vault
+            .moderate_member("deck_r", "ed25519_mod", "ed25519_owner", "ban", None)
+            .is_err());
+
+        // Mod can timeout target_user
+        vault
+            .moderate_member("deck_r", "ed25519_mod", "ed25519_target", "timeout", Some(120))
+            .expect("mod timeouts target");
+        let now = now_unix_secs();
+        assert!(vault
+            .ensure_member_can_post("deck_r", "ed25519_target", now)
+            .is_err());
+        assert!(vault
+            .ensure_member_can_post("deck_r", "ed25519_target", now + 200)
+            .is_ok());
+
+        // Admin can ban target_user: removed from active roster, added to banned_pubkeys, blocks posting
+        vault
+            .set_member_role("deck_r", "ed25519_owner", "ed25519_mod", "admin")
+            .expect("owner promotes admin");
+        let after_ban = vault
+            .moderate_member("deck_r", "ed25519_mod", "ed25519_target", "ban", None)
+            .expect("admin bans target");
+        assert_eq!(after_ban.len(), 2);
+        assert!(vault.is_pubkey_banned("deck_r", "ed25519_target").expect("banned flag"));
+        let err_msg = vault
+            .ensure_member_can_post("deck_r", "ed25519_target", now + 9999)
+            .expect_err("banned user rejected");
+        assert!(err_msg.contains("DECK_BANNED"));
+
+        // Unban removes from banned_pubkeys; target can rejoin and later be kicked
+        vault
+            .moderate_member("deck_r", "ed25519_mod", "ed25519_target", "unban", None)
+            .expect("admin unbans target");
+        assert!(!vault.is_pubkey_banned("deck_r", "ed25519_target").expect("unbanned"));
+        vault
+            .upsert_deck_member("deck_r", "ed25519_target", "target_user", "member")
+            .expect("re-join after unban");
+        assert!(vault
+            .ensure_member_can_post("deck_r", "ed25519_target", now + 9999)
+            .is_ok());
+        let after_kick = vault
+            .moderate_member("deck_r", "ed25519_mod", "ed25519_target", "kick", None)
+            .expect("admin kicks target");
+        assert_eq!(after_kick.len(), 2);
+        let kick_err = vault
+            .ensure_member_can_post("deck_r", "ed25519_target", now + 9999)
+            .expect_err("kicked user cannot post");
+        assert!(kick_err.contains("DECK_KICKED"));
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_deck_metadata_update_and_delete_completely() {
+        let path = temp_vault_path("deck_meta_del");
+        let vault = VaultState::new(path.clone()).expect("init vault");
+
+        vault
+            .save_deck(
+                "d_edit",
+                "Original Name",
+                "ep_1",
+                "sec_1",
+                true,
+                &["general".to_string(), "random".to_string()],
+                "live",
+            )
+            .expect("save deck");
+        let updated = vault
+            .update_deck_metadata(
+                "d_edit",
+                "Obsidian HQ",
+                "MOTD: Zero clearnet DNS",
+                &["general".to_string(), "ops-room".to_string()],
+            )
+            .expect("update meta");
+        assert_eq!(updated.name, "Obsidian HQ");
+        assert_eq!(updated.description, "MOTD: Zero clearnet DNS");
+        assert_eq!(updated.channels, vec!["general", "ops-room"]);
+
+        vault
+            .upsert_deck_member("d_edit", "ed25519_owner", "owner", "owner")
+            .expect("owner");
+        vault
+            .moderate_member("d_edit", "ed25519_owner", "ed25519_bad", "unban", None)
+            .expect("unban noop");
+
+        vault.delete_deck_completely("d_edit").expect("delete deck");
+        assert!(vault.get_deck("d_edit").expect("get").is_none());
+        assert!(vault.load_deck_members("d_edit").expect("members").is_empty());
+        assert!(vault.load_banned_pubkeys("d_edit").expect("bans").is_empty());
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_reactions_replies_embeds_and_orphan_cleanup() {
+        let path = temp_vault_path("rich_msgs");
+        let vault = VaultState::new(path.clone()).expect("init vault");
+
+        vault
+            .upsert_deck_member("deck_x", "ed25519_owner", "owner", "owner")
+            .expect("owner");
+        vault
+            .upsert_deck_member("deck_x", "ed25519_alice", "alice", "member")
+            .expect("alice");
+        vault
+            .upsert_deck_member("deck_x", "ed25519_bob", "bob", "member")
+            .expect("bob");
+
+        let base_ms = 1_800_000_000_000i64;
+        let embed = r#"{"url":"https://example.com","title":"Example","description":"Desc","site_name":"Example"}"#;
+        let m1 = vault
+            .save_deck_message_at(
+                &VaultDeckMessage {
+                    id: "rm_1".to_string(),
+                    deck_id: "deck_x".to_string(),
+                    channel: "general".to_string(),
+                    sender_pubkey: "ed25519_alice".to_string(),
+                    sender_alias: "alice".to_string(),
+                    content: "Check https://example.com".to_string(),
+                    timestamp: base_ms,
+                    reply_to_id: None,
+                    embed_json: Some(embed.to_string()),
+                },
+                base_ms,
+            )
+            .expect("save rm_1");
+        assert_eq!(m1.embed_json.as_deref(), Some(embed));
+
+        let m2 = vault
+            .save_deck_message_at(
+                &VaultDeckMessage {
+                    id: "rm_2".to_string(),
+                    deck_id: "deck_x".to_string(),
+                    channel: "general".to_string(),
+                    sender_pubkey: "ed25519_bob".to_string(),
+                    sender_alias: "bob".to_string(),
+                    content: "Nice link!".to_string(),
+                    timestamp: base_ms + 1,
+                    reply_to_id: Some("rm_1".to_string()),
+                    embed_json: None,
+                },
+                base_ms + 1,
+            )
+            .expect("save rm_2");
+        assert_eq!(m2.reply_to_id.as_deref(), Some("rm_1"));
+
+        // Toggle reaction add & remove
+        let r1 = vault
+            .toggle_deck_reaction("deck_x", "general", "rm_1", "🔥", "ed25519_bob")
+            .expect("add reaction");
+        assert_eq!(r1.len(), 1);
+        let r2 = vault
+            .toggle_deck_reaction("deck_x", "general", "rm_1", "🔥", "ed25519_bob")
+            .expect("remove reaction");
+        assert_eq!(r2.len(), 0);
+
+        // Add a reaction back to rm_1 and verify ring buffer purge cleans orphaned reaction
+        vault
+            .toggle_deck_reaction("deck_x", "general", "rm_1", "⚡", "ed25519_bob")
+            .expect("re-add reaction");
+        for i in 0..505i64 {
+            vault
+                .save_deck_message_at(
+                    &VaultDeckMessage {
+                        id: format!("fill_{i}"),
+                        deck_id: "deck_x".to_string(),
+                        channel: "general".to_string(),
+                        sender_pubkey: "ed25519_alice".to_string(),
+                        sender_alias: "alice".to_string(),
+                        content: format!("fill {i}"),
+                        timestamp: base_ms + 10 + i,
+                        reply_to_id: None,
+                        embed_json: None,
+                    },
+                    base_ms + 10 + i,
+                )
+                .expect("fill buffer");
+        }
+        let leftover = vault
+            .load_deck_reactions("deck_x", "general")
+            .expect("load reactions after purge");
+        assert_eq!(leftover.len(), 0);
+
+        // Bob cannot delete Alice's message, Alice or Owner can
+        assert!(vault
+            .delete_deck_message("deck_x", "general", "fill_504", "ed25519_bob")
+            .is_err());
+        assert!(vault
+            .delete_deck_message("deck_x", "general", "fill_504", "ed25519_owner")
+            .expect("owner deletes"));
+
+        // 1:1 DM reply & embed persistence
+        let dm = vault
+            .save_message_rich(
+                "dm_rich_1",
+                "ed25519_peer",
+                "ed25519_me",
+                "reply dm",
+                base_ms,
+                "queued",
+                Some("dm_orig"),
+                Some(embed),
+            )
+            .expect("save rich dm");
+        assert_eq!(dm.reply_to_id.as_deref(), Some("dm_orig"));
+        assert_eq!(dm.embed_json.as_deref(), Some(embed));
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_dual_mode_decks_and_privacy_settings() {
+        let path = temp_vault_path("dual_mode_privacy");
+        {
+            // Simulate pre-Burst-5 `decks` table lacking `transport_mode`
+            let conn = Connection::open(&path).expect("open legacy db");
+            conn.execute_batch(
+                "CREATE TABLE decks (
+                    deck_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    host_endpoint_id TEXT NOT NULL,
+                    invite_secret TEXT NOT NULL,
+                    is_host INTEGER NOT NULL,
+                    channels_json TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+                INSERT INTO decks VALUES ('legacy_1', 'Legacy Live', 'ep_legacy', 'sec_1', 1, '[\"general\"]', 100);",
+            )
+            .expect("seed legacy deck");
+        }
+
+        let vault = VaultState::new(path.clone()).expect("migrate vault");
+        let defaults = vault.get_privacy_settings().expect("default privacy");
+        assert!(defaults.strict_no_dns_iroh);
+
+        let updated = vault.set_privacy_settings(false).expect("disable strict no dns");
+        assert!(!updated.strict_no_dns_iroh);
+        assert!(!vault.get_privacy_settings().expect("read privacy").strict_no_dns_iroh);
+
+        let loaded = vault.load_decks().expect("load migrated decks");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].transport_mode, "live");
+
+        let ghost = vault
+            .save_deck(
+                "ghost_1",
+                "Phantom Ops",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion",
+                "sec_g",
+                true,
+                &["general".to_string()],
+                "ghost",
+            )
+            .expect("save ghost deck");
+        assert_eq!(ghost.transport_mode, "ghost");
+
+        assert!(vault
+            .save_deck(
+                "bad_1",
+                "Bad Mode",
+                "ep_bad",
+                "sec_b",
+                true,
+                &["general".to_string()],
+                "clearnet",
+            )
+            .is_err());
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_contact_3state_transitions_and_tray_setting() {
+        let path = temp_vault_path("contact_3state");
+        let vault = VaultState::new(path.clone()).expect("init vault");
+
+        assert!(vault.get_close_to_tray().expect("default close_to_tray"));
+        vault.set_close_to_tray(false).expect("disable close_to_tray");
+        assert!(!vault.get_close_to_tray().expect("read close_to_tray"));
+
+        let c1 = vault
+            .save_contact_with_status("ed25519_bob", "bob.onion", "Bob", "pending_outgoing")
+            .expect("pending outgoing");
+        assert_eq!(c1.status, "pending_outgoing");
+
+        // Accepting upgrades pending_outgoing -> accepted
+        let c1_acc = vault
+            .save_contact_with_status("ed25519_bob", "bob.onion", "Bob", "accepted")
+            .expect("accept");
+        assert_eq!(c1_acc.status, "accepted");
+
+        // Re-sending friend_request never downgrades an accepted friend
+        let c1_stay = vault
+            .save_contact_with_status("ed25519_bob", "bob.onion", "Bob", "incoming_request")
+            .expect("no downgrade");
+        assert_eq!(c1_stay.status, "accepted");
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_mailbox_x25519_e2ee_and_ttl_delete_on_pickup() {
+        let path = temp_vault_path("mailbox_e2ee");
+        let vault = VaultState::new(path.clone()).expect("init vault");
+
+        let seed = [42u8; 32];
+        let sk = SigningKey::from_bytes(&seed);
+        let pubkey = format!("ed25519_{}", B64.encode(sk.verifying_key().to_bytes()));
+
+        let secret_msg = b"{\"kind\":\"friend_request\",\"id\":\"r1\"}";
+        let (eph, nonce, ct) = encrypt_mailbox_payload(&pubkey, secret_msg).expect("encrypt");
+        let decrypted = decrypt_mailbox_payload(&seed, &eph, &nonce, &ct).expect("decrypt");
+        assert_eq!(decrypted, secret_msg);
+
+        // Wrong seed fails decryption
+        let wrong_seed = [9u8; 32];
+        assert!(decrypt_mailbox_payload(&wrong_seed, &eph, &nonce, &ct).is_err());
+
+        let now = 1_800_000_000i64;
+        // Expired envelope (> 7 days old)
+        vault
+            .save_mailbox_envelope_at(
+                &VaultMailboxEnvelope {
+                    id: "env_old".to_string(),
+                    deck_id: "deck_m".to_string(),
+                    recipient_pubkey: pubkey.clone(),
+                    ephemeral_pubkey: eph.clone(),
+                    nonce_b64: nonce.clone(),
+                    ciphertext_b64: ct.clone(),
+                    created_at: now - (8 * 24 * 60 * 60),
+                },
+                now,
+            )
+            .expect("save old");
+
+        // Fresh envelope
+        vault
+            .save_mailbox_envelope_at(
+                &VaultMailboxEnvelope {
+                    id: "env_fresh".to_string(),
+                    deck_id: "deck_m".to_string(),
+                    recipient_pubkey: pubkey.clone(),
+                    ephemeral_pubkey: eph,
+                    nonce_b64: nonce,
+                    ciphertext_b64: ct,
+                    created_at: now - 10,
+                },
+                now,
+            )
+            .expect("save fresh");
+
+        let picked = vault
+            .pickup_mailbox_envelopes_at("deck_m", &pubkey, now)
+            .expect("pickup");
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].id, "env_fresh");
+
+        // Delete-on-pickup: second pickup returns empty
+        let picked_again = vault
+            .pickup_mailbox_envelopes_at("deck_m", &pubkey, now)
+            .expect("pickup 2");
+        assert!(picked_again.is_empty());
+
+        let _ = std::fs::remove_file(path);
     }
 }

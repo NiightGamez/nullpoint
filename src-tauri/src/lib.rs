@@ -1,18 +1,57 @@
+mod deck;
 mod vault;
-use vault::{AccountProfile, CreatedAccountResult, VaultState};
+use deck::{
+    add_channel_to_remote_host, emit_deck_deleted, emit_deck_members, emit_deck_message_deleted,
+    emit_deck_moderation, emit_deck_reaction, emit_deck_updated, ensure_deck_subscriber,
+    format_deck_invite_uri, join_and_sync_deck, make_signed_deck_deleted,
+    make_signed_metadata_update, make_signed_moderation_event, post_message_to_remote_host,
+    random_hex_token, send_delete_message_to_host, send_mailbox_drop_to_host,
+    send_mod_action_to_host, send_set_role_to_host, send_toggle_reaction_to_host,
+    start_ghost_deck_service, start_iroh_if_unlocked, sync_mailbox_from_remote_host,
+    CreateDeckResult, DeckBroadcastEvent, DeckState, TorClientHolder,
+};
+use vault::{
+    canonical_ed25519_pubkey, decode_ed25519_pubkey_bytes, decrypt_mailbox_payload,
+    encrypt_mailbox_payload, now_unix_ms, now_unix_secs, AccountProfile, CreatedAccountResult,
+    PrivacySettings, VaultContact, VaultDeck, VaultDeckMember, VaultDeckMessage,
+    VaultDeckReaction, VaultMailboxEnvelope, VaultMessage, VaultState,
+};
 use safelog::DisplayRedacted;
+use arti_client::config::TorClientConfigBuilder;
 use arti_client::{TorClient, TorClientConfig};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State, Window};
+use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_notification::NotificationExt;
 use tokio::net::UdpSocket;
-use tokio::sync::RwLock;
+use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify, RwLock};
+use tor_hscrypto::pk::{HsIdKey, HsIdKeypair};
 use tor_rtcompat::PreferredRuntime;
+use zeroize::Zeroize;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct MessageStatusEvent {
+    pub id: String,
+    pub peer_pubkey: String,
+    pub status: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LinkPreview {
+    pub url: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub site_name: Option<String>,
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "kind")]
@@ -25,6 +64,10 @@ pub enum Packet {
         recipient_pubkey: String,
         text: String,
         timestamp: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        embed_json: Option<String>,
     },
     #[serde(rename = "server")]
     ServerMessage {
@@ -42,6 +85,10 @@ pub enum Packet {
         sender_alias: String,
         sender_addr: String,
         recipient_pubkey: String,
+        #[serde(default)]
+        timestamp: i64,
+        #[serde(default)]
+        sig: String,
     },
     #[serde(rename = "friend_accept")]
     FriendAccept {
@@ -50,7 +97,28 @@ pub enum Packet {
         sender_alias: String,
         sender_addr: String,
         recipient_pubkey: String,
+        #[serde(default)]
+        timestamp: i64,
+        #[serde(default)]
+        sig: String,
     },
+    #[serde(rename = "mailbox_drop")]
+    MailboxDrop {
+        id: String,
+        deck_id: String,
+        envelope: VaultMailboxEnvelope,
+    },
+    #[serde(rename = "mailbox_sync")]
+    MailboxSync {
+        deck_id: String,
+        envelopes: Vec<VaultMailboxEnvelope>,
+    },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct AppSettings {
+    pub close_to_tray: bool,
+    pub autostart_enabled: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -63,6 +131,7 @@ pub struct NodeIdentity {
     pub alias: String,
     pub target_alias: String,
     pub onion_address: Option<String>,
+    pub app_version: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -80,6 +149,9 @@ pub struct SocketsState {
     pub filters: Arc<RwLock<NotificationFilterSettings>>,
     pub tor_client: Arc<RwLock<Option<Arc<TorClient<PreferredRuntime>>>>>,
     pub onion_address: Arc<RwLock<Option<String>>>,
+    pub outbox_notify: Arc<Notify>,
+    pub in_flight_outbox: Arc<AsyncMutex<HashSet<String>>>,
+    pub dm_service_started: Arc<AsyncMutex<bool>>,
 }
 
 #[tauri::command]
@@ -138,10 +210,24 @@ async fn init_node(
     let pubkey_bytes = signing_key.verifying_key().to_bytes();
     let pubkey_str = format!("ed25519_{}", B64.encode(pubkey_bytes));
 
-    let (local_port, target_port, alias, target_alias) = if is_peer {
-        (9877, 0, "Peer Node", "")
+    let actual_port = if is_peer {
+        state
+            .peer_socket
+            .local_addr()
+            .map(|a| a.port())
+            .unwrap_or(9877)
     } else {
-        (9876, 0, "mvoorhies", "")
+        state
+            .main_socket
+            .local_addr()
+            .map(|a| a.port())
+            .unwrap_or(9876)
+    };
+
+    let (local_port, target_port, alias, target_alias) = if is_peer {
+        (actual_port, 0, "Peer Node", "")
+    } else {
+        (actual_port, 0, "mvoorhies", "")
     };
 
     let onion_lock = state.onion_address.read().await;
@@ -161,34 +247,36 @@ async fn init_node(
         alias: alias.into(),
         target_alias: target_alias.into(),
         onion_address: onion_addr,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
     })
 }
 
-#[tauri::command]
-async fn send_packet(
-    window: Window,
-    target_addr: String,
-    packet: Packet,
-    state: State<'_, SocketsState>,
-) -> Result<Packet, String> {
+async fn deliver_packet(
+    tor_client: &Arc<RwLock<Option<Arc<TorClient<PreferredRuntime>>>>>,
+    main_socket: &Arc<UdpSocket>,
+    peer_socket: &Arc<UdpSocket>,
+    window_label: &str,
+    target_addr: &str,
+    packet: &Packet,
+) -> Result<(), String> {
     use tokio::io::AsyncWriteExt;
 
-    let serialized = serde_json::to_vec(&packet).map_err(|e| e.to_string())?;
-    let label = window.label();
+    let serialized = serde_json::to_vec(packet).map_err(|e| e.to_string())?;
 
     if target_addr.contains(".onion") {
-        let tor_guard = state.tor_client.read().await;
-        let tor_client = tor_guard
-            .as_ref()
-            .ok_or_else(|| "Tor client is still bootstrapping circuits. Please wait a moment.".to_string())?;
+        let client_opt = {
+            let tor_guard = tor_client.read().await;
+            tor_guard.clone()
+        };
+        let tor_client = client_opt.ok_or_else(|| {
+            "Tor client is still bootstrapping circuits. Please wait a moment.".to_string()
+        })?;
 
         let onion_host = target_addr
             .trim_start_matches("nullpoint://")
             .split('@')
             .last()
-            .unwrap_or(&target_addr);
-
-        // Direct Tor circuit dispatch across the distributed Tor network
+            .unwrap_or(target_addr);
 
         let target_dest = if onion_host.contains(':') {
             onion_host.to_string()
@@ -213,26 +301,108 @@ async fn send_packet(
             .flush()
             .await
             .map_err(|e| format!("Failed flushing Tor stream: {}", e))?;
+        let _ = stream.shutdown().await;
     } else {
-        let socket = if label == "peer" {
-            state.peer_socket.clone()
+        let socket = if window_label == "peer" {
+            peer_socket.clone()
         } else {
-            state.main_socket.clone()
+            main_socket.clone()
         };
 
         let target = if target_addr.contains(':') {
-            target_addr
+            target_addr.to_string()
         } else {
-            let default_port = if label == "peer" { 9876 } else { 9877 };
+            let default_port = if window_label == "peer" { 9876 } else { 9877 };
             format!("{}:{}", target_addr, default_port)
         };
 
         socket
             .send_to(&serialized, &target)
             .await
-            .map_err(|e| format!("Send failed from {}: {}", label, e))?;
+            .map_err(|e| format!("Send failed from {}: {}", window_label, e))?;
     }
 
+    Ok(())
+}
+
+async fn attempt_outbox_delivery(
+    app: &AppHandle,
+    tor_client: &Arc<RwLock<Option<Arc<TorClient<PreferredRuntime>>>>>,
+    main_socket: &Arc<UdpSocket>,
+    peer_socket: &Arc<UdpSocket>,
+    in_flight_outbox: &Arc<AsyncMutex<HashSet<String>>>,
+    window_label: &str,
+    target_addr: &str,
+    peer_pubkey: &str,
+    packet: &Packet,
+) -> bool {
+    let msg_id = match packet {
+        Packet::DirectMessage { id, .. } => id.clone(),
+        _ => return false,
+    };
+
+    {
+        let mut guard = in_flight_outbox.lock().await;
+        if !guard.insert(msg_id.clone()) {
+            return false;
+        }
+    }
+
+    let send_res = deliver_packet(
+        tor_client,
+        main_socket,
+        peer_socket,
+        window_label,
+        target_addr,
+        packet,
+    )
+    .await;
+
+    {
+        let mut guard = in_flight_outbox.lock().await;
+        guard.remove(&msg_id);
+    }
+
+    match send_res {
+        Ok(()) => {
+            let vault = app.state::<Arc<VaultState>>();
+            if let Err(e) = vault.update_message_status(&msg_id, "sent") {
+                eprintln!("[OUTBOX STATUS UPDATE ERROR] {}: {}", msg_id, e);
+            }
+            let _ = vault.touch_contact_last_seen(peer_pubkey, now_unix_secs());
+            let _ = app.emit(
+                "message_status_updated",
+                MessageStatusEvent {
+                    id: msg_id,
+                    peer_pubkey: peer_pubkey.to_string(),
+                    status: "sent".to_string(),
+                },
+            );
+            true
+        }
+        Err(err) => {
+            eprintln!("[OUTBOX DEFER] {} queued for retry: {}", msg_id, err);
+            false
+        }
+    }
+}
+
+#[tauri::command]
+async fn send_packet(
+    window: Window,
+    target_addr: String,
+    packet: Packet,
+    state: State<'_, SocketsState>,
+) -> Result<Packet, String> {
+    deliver_packet(
+        &state.tor_client,
+        &state.main_socket,
+        &state.peer_socket,
+        window.label(),
+        &target_addr,
+        &packet,
+    )
+    .await?;
     Ok(packet)
 }
 
@@ -279,8 +449,8 @@ async fn trigger_native_notification(
             let _ = handle
                 .notification()
                 .builder()
-                .title("NullPoint: Incoming Request")
-                .body(format!("{} sent you a chat request", sender_alias))
+                .title(format!("Incoming Friend Request from {}", sender_alias))
+                .body(format!("{} wants to establish an encrypted DM circuit", sender_alias))
                 .show();
         }
         Packet::FriendAccept { sender_alias, .. } => {
@@ -288,10 +458,299 @@ async fn trigger_native_notification(
                 .notification()
                 .builder()
                 .title("NullPoint: Request Accepted")
-                .body(format!("{} accepted your chat request", sender_alias))
+                .body(format!("{} accepted your friend request", sender_alias))
                 .show();
         }
+        Packet::MailboxDrop { .. } | Packet::MailboxSync { .. } => {}
     }
+}
+
+fn handshake_sign_payload(
+    kind: &str,
+    id: &str,
+    sender_pubkey: &str,
+    sender_alias: &str,
+    sender_addr: &str,
+    recipient_pubkey: &str,
+    timestamp: i64,
+) -> Vec<u8> {
+    format!(
+        "nullpoint:handshake:v1|{}|{}|{}|{}|{}|{}|{}",
+        kind,
+        id.trim(),
+        canonical_ed25519_pubkey(sender_pubkey),
+        sender_alias.trim(),
+        sender_addr.trim(),
+        canonical_ed25519_pubkey(recipient_pubkey),
+        timestamp
+    )
+    .into_bytes()
+}
+
+pub fn sign_handshake_packet(
+    seed: &[u8; 32],
+    kind: &str,
+    id: &str,
+    sender_pubkey: &str,
+    sender_alias: &str,
+    sender_addr: &str,
+    recipient_pubkey: &str,
+    timestamp: i64,
+) -> String {
+    let signing_key = SigningKey::from_bytes(seed);
+    let payload = handshake_sign_payload(
+        kind,
+        id,
+        sender_pubkey,
+        sender_alias,
+        sender_addr,
+        recipient_pubkey,
+        timestamp,
+    );
+    let sig: Signature = signing_key.sign(&payload);
+    B64.encode(sig.to_bytes())
+}
+
+pub fn verify_handshake_packet(
+    kind: &str,
+    id: &str,
+    sender_pubkey: &str,
+    sender_alias: &str,
+    sender_addr: &str,
+    recipient_pubkey: &str,
+    timestamp: i64,
+    sig_b64: &str,
+) -> Result<(), String> {
+    if sig_b64.trim().is_empty() {
+        return Err("Missing handshake signature".to_string());
+    }
+    let pk_bytes = decode_ed25519_pubkey_bytes(sender_pubkey)?;
+    let vk = VerifyingKey::from_bytes(&pk_bytes)
+        .map_err(|e| format!("Invalid sender verifying key: {e}"))?;
+    let sig_bytes = B64
+        .decode(sig_b64.trim())
+        .map_err(|e| format!("Invalid signature base64: {e}"))?;
+    let sig = Signature::from_slice(&sig_bytes)
+        .map_err(|e| format!("Invalid Ed25519 signature bytes: {e}"))?;
+    let payload = handshake_sign_payload(
+        kind,
+        id,
+        sender_pubkey,
+        sender_alias,
+        sender_addr,
+        recipient_pubkey,
+        timestamp,
+    );
+    vk.verify(&payload, &sig)
+        .map_err(|e| format!("Handshake signature verification failed: {e}"))
+}
+
+pub fn derive_deterministic_hsid_keypair(master_seed: &[u8; 32]) -> (HsIdKeypair, String) {
+    let mut hs_seed: [u8; 32] = Sha256::new()
+        .chain_update(b"nullpoint/tor-hs-v3/v1")
+        .chain_update(master_seed)
+        .finalize()
+        .into();
+    let kp = tor_llcrypto::pk::ed25519::Keypair::from_bytes(&hs_seed);
+    hs_seed.zeroize();
+    let expanded = tor_llcrypto::pk::ed25519::ExpandedKeypair::from(&kp);
+    let hsid_keypair = HsIdKeypair::from(expanded);
+    let hsid = HsIdKey::from(&hsid_keypair).id();
+    let full = format!("{}", hsid.display_unredacted()).to_ascii_lowercase();
+    let onion = if full.ends_with(".onion") {
+        full
+    } else {
+        format!("{full}.onion")
+    };
+    (hsid_keypair, onion)
+}
+
+async fn handle_inbound_packet(
+    pkt: Packet,
+    app: &AppHandle,
+    vault: &Arc<VaultState>,
+    filters: &Arc<RwLock<NotificationFilterSettings>>,
+    notify: &Arc<Notify>,
+) {
+    match &pkt {
+        Packet::DirectMessage {
+            id,
+            sender_pubkey,
+            text,
+            timestamp,
+            reply_to_id,
+            embed_json,
+            ..
+        } => {
+            let ts = timestamp
+                .trim()
+                .parse::<i64>()
+                .unwrap_or_else(|_| now_unix_ms());
+            if let Err(e) = vault.save_message_rich(
+                id,
+                sender_pubkey,
+                sender_pubkey,
+                text,
+                ts,
+                "received",
+                reply_to_id.as_deref(),
+                embed_json.as_deref(),
+            ) {
+                eprintln!("[VAULT INBOUND SAVE ERROR] {}", e);
+            }
+            let _ = vault.touch_contact_last_seen(sender_pubkey, now_unix_secs());
+            notify.notify_one();
+        }
+        Packet::FriendRequest {
+            id,
+            sender_pubkey,
+            sender_alias,
+            sender_addr,
+            recipient_pubkey,
+            timestamp,
+            sig,
+        } => {
+            if let Err(e) = verify_handshake_packet(
+                "friend_request",
+                id,
+                sender_pubkey,
+                sender_alias,
+                sender_addr,
+                recipient_pubkey,
+                *timestamp,
+                sig,
+            ) {
+                eprintln!("[HANDSHAKE REJECT] Invalid FriendRequest signature: {}", e);
+                return;
+            }
+            let clean_pub = canonical_ed25519_pubkey(sender_pubkey);
+            if let Err(e) =
+                vault.save_contact_with_status(&clean_pub, sender_addr, sender_alias, "incoming_request")
+            {
+                eprintln!("[VAULT HANDSHAKE SAVE ERROR] {}", e);
+            }
+            let _ = vault.touch_contact_last_seen(&clean_pub, now_unix_secs());
+            notify.notify_one();
+        }
+        Packet::FriendAccept {
+            id,
+            sender_pubkey,
+            sender_alias,
+            sender_addr,
+            recipient_pubkey,
+            timestamp,
+            sig,
+        } => {
+            if let Err(e) = verify_handshake_packet(
+                "friend_accept",
+                id,
+                sender_pubkey,
+                sender_alias,
+                sender_addr,
+                recipient_pubkey,
+                *timestamp,
+                sig,
+            ) {
+                eprintln!("[HANDSHAKE REJECT] Invalid FriendAccept signature: {}", e);
+                return;
+            }
+            let clean_pub = canonical_ed25519_pubkey(sender_pubkey);
+            if let Err(e) =
+                vault.save_contact_with_status(&clean_pub, sender_addr, sender_alias, "accepted")
+            {
+                eprintln!("[VAULT HANDSHAKE ACCEPT SAVE ERROR] {}", e);
+            }
+            let _ = vault.touch_contact_last_seen(&clean_pub, now_unix_secs());
+            notify.notify_one();
+        }
+        Packet::ServerMessage { .. }
+        | Packet::MailboxDrop { .. }
+        | Packet::MailboxSync { .. } => {}
+    }
+
+    trigger_native_notification(app, &pkt, filters).await;
+    let _ = app.emit("p2p_message", &pkt);
+}
+
+async fn process_mailbox_envelopes(
+    envelopes: Vec<VaultMailboxEnvelope>,
+    app: &AppHandle,
+    vault: &Arc<VaultState>,
+    filters: &Arc<RwLock<NotificationFilterSettings>>,
+    notify: &Arc<Notify>,
+) {
+    if envelopes.is_empty() {
+        return;
+    }
+    let Some(mut seed) = vault.unlocked_seed_copy() else {
+        return;
+    };
+    for env in envelopes {
+        match decrypt_mailbox_payload(
+            &seed,
+            &env.ephemeral_pubkey,
+            &env.nonce_b64,
+            &env.ciphertext_b64,
+        ) {
+            Ok(plain) => match serde_json::from_slice::<Packet>(&plain) {
+                Ok(pkt) => {
+                    println!(
+                        "[DECK MAILBOX PICKUP] Decrypted envelope {} from Deck {}",
+                        env.id, env.deck_id
+                    );
+                    handle_inbound_packet(pkt, app, vault, filters, notify).await;
+                }
+                Err(e) => eprintln!("[DECK MAILBOX JSON ERROR] {}", e),
+            },
+            Err(e) => eprintln!("[DECK MAILBOX DECRYPT ERROR] {}", e),
+        }
+    }
+    seed.zeroize();
+}
+
+async fn drop_encrypted_packet_to_decks(
+    recipient_pubkey: &str,
+    packet: &Packet,
+    vault: &Arc<VaultState>,
+    deck_state: &Arc<DeckState>,
+    tor_client_holder: &TorClientHolder,
+) -> Result<usize, String> {
+    let payload_bytes = serde_json::to_vec(packet).map_err(|e| format!("Serialize error: {e}"))?;
+    let (eph_pub, nonce_b64, ciphertext_b64) =
+        encrypt_mailbox_payload(recipient_pubkey, &payload_bytes)?;
+    let canonical_recip = canonical_ed25519_pubkey(recipient_pubkey);
+    let decks = vault.load_decks()?;
+    let mut dropped = 0usize;
+
+    for d in decks {
+        let env = VaultMailboxEnvelope {
+            id: format!("mbox_{}_{}", now_unix_ms(), random_hex_token(4)),
+            deck_id: d.deck_id.clone(),
+            recipient_pubkey: canonical_recip.clone(),
+            ephemeral_pubkey: eph_pub.clone(),
+            nonce_b64: nonce_b64.clone(),
+            ciphertext_b64: ciphertext_b64.clone(),
+            created_at: now_unix_secs(),
+        };
+        if d.is_host {
+            if vault.save_mailbox_envelope(&env).is_ok() {
+                dropped += 1;
+            }
+        } else if send_mailbox_drop_to_host(
+            &d,
+            env,
+            vault,
+            deck_state,
+            Some(tor_client_holder),
+        )
+        .await
+        .is_ok()
+        {
+            dropped += 1;
+        }
+    }
+
+    Ok(dropped)
 }
 
 
@@ -314,9 +773,291 @@ fn set_keyring_remember(
     Ok(())
 }
 
+async fn activate_ghost_decks_if_ready(
+    vault: Arc<VaultState>,
+    deck_state: Arc<DeckState>,
+    tor_client_holder: TorClientHolder,
+    app: Option<AppHandle>,
+) {
+    if !vault.is_unlocked() {
+        return;
+    }
+    if tor_client_holder.read().await.is_none() {
+        return;
+    }
+    let Ok(decks) = vault.load_decks() else {
+        return;
+    };
+    for deck in decks.into_iter().filter(|d| d.transport_mode == "ghost") {
+        if deck.is_host {
+            match start_ghost_deck_service(
+                &deck.deck_id,
+                &tor_client_holder,
+                vault.clone(),
+                deck_state.clone(),
+                app.clone(),
+            )
+            .await
+            {
+                Ok(onion) => {
+                    if onion != deck.host_endpoint_id {
+                        if let Ok(updated) = vault.update_deck_host_endpoint(&deck.deck_id, &onion)
+                        {
+                            if let Some(ref handle) = app {
+                                let _ = handle.emit("deck_updated", &updated);
+                            }
+                        }
+                    }
+                }
+                Err(e) => eprintln!("[GHOST DECK SERVICE ERROR] {}", e),
+            }
+        } else {
+            ensure_deck_subscriber(
+                deck,
+                vault.clone(),
+                deck_state.clone(),
+                Some(tor_client_holder.clone()),
+                app.clone(),
+            )
+            .await;
+        }
+    }
+}
+
+async fn ensure_dm_onion_service_started(
+    app: &AppHandle,
+    vault: &Arc<VaultState>,
+    sockets: &SocketsState,
+) {
+    let Some(mut seed) = vault.unlocked_seed_copy() else {
+        return;
+    };
+    let Some(client_arc) = ({
+        let guard = sockets.tor_client.read().await;
+        guard.clone()
+    }) else {
+        seed.zeroize();
+        return;
+    };
+
+    let mut started = sockets.dm_service_started.lock().await;
+    if *started {
+        seed.zeroize();
+        return;
+    }
+
+    let (hsid_keypair, expected_onion) = derive_deterministic_hsid_keypair(&seed);
+    seed.zeroize();
+
+    let cfg = tor_hsservice::config::OnionServiceConfigBuilder::default()
+        .nickname("nullpoint-svc".parse().unwrap())
+        .build()
+        .unwrap();
+
+    type BoxedRendStream =
+        std::pin::Pin<Box<dyn futures::Stream<Item = tor_hsservice::RendRequest> + Send>>;
+
+    let launch_res: Result<
+        Option<(Arc<tor_hsservice::RunningOnionService>, BoxedRendStream)>,
+        arti_client::Error,
+    > = match client_arc.launch_onion_service_with_hsid(cfg.clone(), hsid_keypair) {
+        Ok(Some((svc, st))) => Ok(Some((svc, Box::pin(st)))),
+        Ok(None) => Ok(None),
+        Err(first_err) => {
+            eprintln!(
+                "[TOR/ARTI ONION] Deterministic key insertion skipped ({}); loading existing keystore identity for {}",
+                first_err, expected_onion
+            );
+            client_arc
+                .launch_onion_service(cfg)
+                .map(|opt| opt.map(|(svc, st)| (svc, Box::pin(st) as BoxedRendStream)))
+        }
+    };
+
+    match launch_res {
+        Ok(None) => {
+            eprintln!("[TOR/ARTI ONION] Service launched in dormant mode.");
+        }
+        Ok(Some((service, mut rend_requests))) => {
+            *started = true;
+            drop(started);
+
+            let onion_addr_opt = service.onion_address();
+            let mut status_events = service.status_events();
+
+            let h_stream = app.clone();
+            let v_stream = vault.clone();
+            let f_stream = sockets.filters.clone();
+            let notify_stream = sockets.outbox_notify.clone();
+            tauri::async_runtime::spawn(async move {
+                let _service_guard = service;
+                use futures::io::AsyncReadExt;
+                use futures::StreamExt;
+                use tor_cell::relaycell::msg::Connected;
+
+                println!("[TOR/ARTI INBOUND] Listening for incoming rendezvous requests...");
+                while let Some(rend_req) = rend_requests.next().await {
+                    let h = h_stream.clone();
+                    let v = v_stream.clone();
+                    let f = f_stream.clone();
+                    let n = notify_stream.clone();
+
+                    tauri::async_runtime::spawn(async move {
+                        match rend_req.accept().await {
+                            Ok(mut stream_requests) => {
+                                while let Some(stream_req) = stream_requests.next().await {
+                                    let h_inner = h.clone();
+                                    let v_inner = v.clone();
+                                    let f_inner = f.clone();
+                                    let n_inner = n.clone();
+
+                                    tauri::async_runtime::spawn(async move {
+                                        match stream_req.accept(Connected::new_empty()).await {
+                                            Ok(mut data_stream) => {
+                                                let mut buf = Vec::new();
+                                                let mut chunk = [0u8; 4096];
+                                                loop {
+                                                    match data_stream.read(&mut chunk).await {
+                                                        Ok(0) => break,
+                                                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                                                        Err(e) => {
+                                                            eprintln!("[TOR INBOUND READ ERROR] {}", e);
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                if let Ok(pkt) = serde_json::from_slice::<Packet>(&buf) {
+                                                    println!("[TOR INBOUND MSG] Successfully received packet over onion circuit");
+                                                    handle_inbound_packet(
+                                                        pkt, &h_inner, &v_inner, &f_inner, &n_inner,
+                                                    )
+                                                    .await;
+                                                }
+                                            }
+                                            Err(e) => eprintln!("[TOR STREAM ACCEPT ERROR] {}", e),
+                                        }
+                                    });
+                                }
+                            }
+                            Err(e) => eprintln!("[TOR REND ACCEPTER ERROR] {}", e),
+                        }
+                    });
+                }
+            });
+
+            if let Some(onion_addr) = onion_addr_opt {
+                let full_str = format!("{}", onion_addr.display_unredacted()).to_lowercase();
+                let addr = if full_str.ends_with(".onion") {
+                    full_str
+                } else {
+                    format!("{}.onion", full_str)
+                };
+                println!("[TOR/ARTI ONION] Service active at: {}", addr);
+                {
+                    let mut on_guard = sockets.onion_address.write().await;
+                    *on_guard = Some(addr.clone());
+                }
+
+                let h_status = app.clone();
+                let addr_ready = addr.clone();
+                let notify_status = sockets.outbox_notify.clone();
+                tauri::async_runtime::spawn(async move {
+                    use futures::StreamExt;
+                    while let Some(status) = status_events.next().await {
+                        let status_dbg = format!("{:?}", status);
+                        println!("[TOR/ARTI STATUS] Onion service status: {}", status_dbg);
+                        if !onion_status_is_published(&status_dbg) {
+                            continue;
+                        }
+                        let _ = h_status.emit("tor_onion_ready", addr_ready.clone());
+                        notify_status.notify_one();
+                        break;
+                    }
+                });
+            }
+        }
+        Err(e) => eprintln!("[TOR/ARTI ONION ERROR] Failed to launch onion service: {}", e),
+    }
+}
+
+async fn sync_all_deck_mailboxes_inner(
+    app: &AppHandle,
+    vault: &Arc<VaultState>,
+    deck_state: &Arc<DeckState>,
+    tor_client: &TorClientHolder,
+    filters: &Arc<RwLock<NotificationFilterSettings>>,
+    notify: &Arc<Notify>,
+) {
+    let (my_pubkey, _) = current_vault_actor(vault);
+    if my_pubkey.is_empty() {
+        return;
+    }
+    let Ok(decks) = vault.load_decks() else {
+        return;
+    };
+    for d in decks {
+        let picked = if d.is_host {
+            vault
+                .pickup_mailbox_envelopes(&d.deck_id, &my_pubkey)
+                .unwrap_or_default()
+        } else {
+            sync_mailbox_from_remote_host(&d, &my_pubkey, vault, deck_state, Some(tor_client))
+                .await
+                .unwrap_or_default()
+        };
+        if !picked.is_empty() {
+            process_mailbox_envelopes(picked, app, vault, filters, notify).await;
+        }
+    }
+}
+
+fn spawn_deck_transports_on_unlock(
+    app: &AppHandle,
+    vault: &Arc<VaultState>,
+    deck_state: &Arc<DeckState>,
+    tor_client: &TorClientHolder,
+) {
+    let v = vault.clone();
+    let ds = deck_state.clone();
+    let tor = tor_client.clone();
+    let h = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let decks = v.load_decks().unwrap_or_default();
+        let has_live_deck = decks.iter().any(|d| d.transport_mode != "ghost");
+        if has_live_deck {
+            if let Err(e) = start_iroh_if_unlocked(
+                v.clone(),
+                ds.clone(),
+                Some(tor.clone()),
+                Some(h.clone()),
+            )
+            .await
+            {
+                eprintln!("[IROH STARTUP ERROR] {}", e);
+            }
+        }
+        activate_ghost_decks_if_ready(v.clone(), ds.clone(), tor.clone(), Some(h.clone())).await;
+
+        let sockets = h.state::<SocketsState>();
+        ensure_dm_onion_service_started(&h, &v, sockets.inner()).await;
+        sync_all_deck_mailboxes_inner(
+            &h,
+            &v,
+            &ds,
+            &tor,
+            &sockets.filters,
+            &sockets.outbox_notify,
+        )
+        .await;
+    });
+}
+
 #[tauri::command]
 fn try_keyring_auto_unlock(
-    vault: State<'_, VaultState>,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
 ) -> Result<Option<AccountProfile>, String> {
     let Some(profile) = vault.has_account()? else {
         return Ok(None);
@@ -326,7 +1067,16 @@ fn try_keyring_auto_unlock(
     };
     match entry.get_password() {
         Ok(saved_pw) => match vault.unlock_account(saved_pw) {
-            Ok(unlocked) => Ok(Some(unlocked)),
+            Ok(unlocked) => {
+                sockets.outbox_notify.notify_one();
+                spawn_deck_transports_on_unlock(
+                    &app,
+                    vault.inner(),
+                    deck_state.inner(),
+                    &sockets.tor_client,
+                );
+                Ok(Some(unlocked))
+            }
             Err(_) => Ok(None),
         },
         Err(_) => Ok(None),
@@ -334,7 +1084,7 @@ fn try_keyring_auto_unlock(
 }
 
 #[tauri::command]
-fn lock_and_forget_keyring(vault: State<'_, VaultState>) -> Result<(), String> {
+fn lock_and_forget_keyring(vault: State<'_, Arc<VaultState>>) -> Result<(), String> {
     if let Some(profile) = vault.active_profile.lock().unwrap().take() {
         if let Ok(entry) = keyring::Entry::new("nullpoint-vault", &profile.username) {
             let _ = entry.delete_credential();
@@ -410,36 +1160,57 @@ fn save_to_password_manager(
 }
 
 #[tauri::command]
-fn check_local_account(vault: State<'_, VaultState>) -> Result<Option<AccountProfile>, String> {
+fn check_local_account(vault: State<'_, Arc<VaultState>>) -> Result<Option<AccountProfile>, String> {
     vault.has_account()
 }
 
 #[tauri::command]
 fn create_vault_account(
+    app: AppHandle,
     username: String,
     password: String,
-    vault: State<'_, VaultState>,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
 ) -> Result<CreatedAccountResult, String> {
-    vault.create_account(username, password)
+    let res = vault.create_account(username, password)?;
+    spawn_deck_transports_on_unlock(&app, vault.inner(), deck_state.inner(), &sockets.tor_client);
+    Ok(res)
 }
 
 #[tauri::command]
 fn unlock_vault_account(
+    app: AppHandle,
     password: String,
-    vault: State<'_, VaultState>,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
 ) -> Result<AccountProfile, String> {
-    vault.unlock_account(password)
+    let profile = vault.unlock_account(password)?;
+    sockets.outbox_notify.notify_one();
+    spawn_deck_transports_on_unlock(&app, vault.inner(), deck_state.inner(), &sockets.tor_client);
+    Ok(profile)
 }
 
 #[tauri::command]
 fn recover_vault_account(
+    app: AppHandle,
     recovery_input: String,
     recovery_password: String,
     new_local_password: String,
     override_username: Option<String>,
-    vault: State<'_, VaultState>,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
 ) -> Result<AccountProfile, String> {
-    vault.recover_account(recovery_input, recovery_password, new_local_password, override_username)
+    let profile = vault.recover_account(
+        recovery_input,
+        recovery_password,
+        new_local_password,
+        override_username,
+    )?;
+    spawn_deck_transports_on_unlock(&app, vault.inner(), deck_state.inner(), &sockets.tor_client);
+    Ok(profile)
 }
 
 #[tauri::command]
@@ -464,152 +1235,1833 @@ fn save_npkey_backup(
     Ok(file_path.to_string_lossy().to_string())
 }
 
+#[tauri::command]
+fn get_app_settings(app: AppHandle, vault: State<'_, Arc<VaultState>>) -> Result<AppSettings, String> {
+    let close_to_tray = vault.get_close_to_tray()?;
+    let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
+    Ok(AppSettings {
+        close_to_tray,
+        autostart_enabled,
+    })
+}
+
+#[tauri::command]
+fn set_close_to_tray(
+    close_to_tray: bool,
+    vault: State<'_, Arc<VaultState>>,
+    close_flag: State<'_, Arc<AtomicBool>>,
+) -> Result<bool, String> {
+    let saved = vault.set_close_to_tray(close_to_tray)?;
+    close_flag.store(saved, Ordering::Relaxed);
+    Ok(saved)
+}
+
+#[tauri::command]
+fn set_autostart_enabled(enabled: bool, app: AppHandle) -> Result<bool, String> {
+    let mgr = app.autolaunch();
+    if enabled {
+        mgr.enable()
+            .map_err(|e| format!("Failed to enable login autostart: {e}"))?;
+    } else {
+        mgr.disable()
+            .map_err(|e| format!("Failed to disable login autostart: {e}"))?;
+    }
+    Ok(mgr.is_enabled().unwrap_or(enabled))
+}
+
+#[tauri::command]
+async fn send_friend_request(
+    peer_pubkey: String,
+    peer_onion: String,
+    alias: String,
+    app: AppHandle,
+    window: Window,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<VaultContact, String> {
+    vault.require_unlocked()?;
+    let mut seed = vault
+        .unlocked_seed_copy()
+        .ok_or_else(|| "Vault seed unavailable".to_string())?;
+    let clean_peer = canonical_ed25519_pubkey(&peer_pubkey);
+    let saved = vault.save_contact_with_status(&clean_peer, &peer_onion, &alias, "pending_outgoing")?;
+
+    let (my_pubkey, my_alias) = current_vault_actor(&vault);
+    let my_addr = {
+        let guard = sockets.onion_address.read().await;
+        guard
+            .clone()
+            .unwrap_or_else(|| format!("127.0.0.1:{}", sockets.main_socket.local_addr().map(|a| a.port()).unwrap_or(9876)))
+    };
+
+    let req_id = format!("freq_{}_{}", now_unix_ms(), random_hex_token(4));
+    let ts = now_unix_secs();
+    let sig = sign_handshake_packet(
+        &seed,
+        "friend_request",
+        &req_id,
+        &my_pubkey,
+        &my_alias,
+        &my_addr,
+        &clean_peer,
+        ts,
+    );
+    seed.zeroize();
+
+    let packet = Packet::FriendRequest {
+        id: req_id,
+        sender_pubkey: my_pubkey,
+        sender_alias: my_alias,
+        sender_addr: my_addr,
+        recipient_pubkey: clean_peer.clone(),
+        timestamp: ts,
+        sig,
+    };
+
+    let tor_client = sockets.tor_client.clone();
+    let main_sock = sockets.main_socket.clone();
+    let peer_sock = sockets.peer_socket.clone();
+    let label = window.label().to_string();
+    let target_addr = peer_onion.trim().to_string();
+    let v_clone = vault.inner().clone();
+    let ds_clone = deck_state.inner().clone();
+    let app_clone = app.clone();
+
+    tauri::async_runtime::spawn(async move {
+        let direct_res = deliver_packet(
+            &tor_client,
+            &main_sock,
+            &peer_sock,
+            &label,
+            &target_addr,
+            &packet,
+        )
+        .await;
+        if let Err(err) = direct_res {
+            eprintln!(
+                "[HANDSHAKE] Direct friend_request delivery to {} failed ({}); dropping to Deck blind mailbox...",
+                target_addr, err
+            );
+            match drop_encrypted_packet_to_decks(
+                &clean_peer,
+                &packet,
+                &v_clone,
+                &ds_clone,
+                &tor_client,
+            )
+            .await
+            {
+                Ok(n) if n > 0 => {
+                    println!("[HANDSHAKE] Dropped encrypted friend_request into {} Deck mailbox(es)", n);
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("[DECK MAILBOX DROP ERROR] {}", e),
+            }
+        }
+        let _ = app_clone.emit("contacts_updated", ());
+    });
+
+    Ok(saved)
+}
+
+#[tauri::command]
+async fn accept_friend_request(
+    sender_pubkey: String,
+    app: AppHandle,
+    window: Window,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<VaultContact, String> {
+    vault.require_unlocked()?;
+    let mut seed = vault
+        .unlocked_seed_copy()
+        .ok_or_else(|| "Vault seed unavailable".to_string())?;
+    let clean_peer = canonical_ed25519_pubkey(&sender_pubkey);
+    let existing = vault
+        .load_contacts()?
+        .into_iter()
+        .find(|c| canonical_ed25519_pubkey(&c.pubkey) == clean_peer)
+        .ok_or_else(|| format!("Contact not found: {clean_peer}"))?;
+
+    let accepted = vault.save_contact_with_status(
+        &existing.pubkey,
+        &existing.onion_address,
+        &existing.alias,
+        "accepted",
+    )?;
+
+    let (my_pubkey, my_alias) = current_vault_actor(&vault);
+    let my_addr = {
+        let guard = sockets.onion_address.read().await;
+        guard
+            .clone()
+            .unwrap_or_else(|| format!("127.0.0.1:{}", sockets.main_socket.local_addr().map(|a| a.port()).unwrap_or(9876)))
+    };
+    let acc_id = format!("facc_{}_{}", now_unix_ms(), random_hex_token(4));
+    let ts = now_unix_secs();
+    let sig = sign_handshake_packet(
+        &seed,
+        "friend_accept",
+        &acc_id,
+        &my_pubkey,
+        &my_alias,
+        &my_addr,
+        &clean_peer,
+        ts,
+    );
+    seed.zeroize();
+
+    let packet = Packet::FriendAccept {
+        id: acc_id,
+        sender_pubkey: my_pubkey,
+        sender_alias: my_alias,
+        sender_addr: my_addr,
+        recipient_pubkey: clean_peer.clone(),
+        timestamp: ts,
+        sig,
+    };
+
+    let tor_client = sockets.tor_client.clone();
+    let main_sock = sockets.main_socket.clone();
+    let peer_sock = sockets.peer_socket.clone();
+    let label = window.label().to_string();
+    let target_addr = accepted.onion_address.clone();
+    let v_clone = vault.inner().clone();
+    let ds_clone = deck_state.inner().clone();
+    let _app = app.clone();
+
+    tauri::async_runtime::spawn(async move {
+        if let Err(err) = deliver_packet(
+            &tor_client,
+            &main_sock,
+            &peer_sock,
+            &label,
+            &target_addr,
+            &packet,
+        )
+        .await
+        {
+            eprintln!(
+                "[HANDSHAKE] Direct friend_accept delivery failed ({}); dropping to Deck blind mailbox...",
+                err
+            );
+            let _ = drop_encrypted_packet_to_decks(
+                &clean_peer,
+                &packet,
+                &v_clone,
+                &ds_clone,
+                &tor_client,
+            )
+            .await;
+        }
+    });
+
+    Ok(accepted)
+}
+
+#[tauri::command]
+fn deny_friend_request(
+    sender_pubkey: String,
+    vault: State<'_, Arc<VaultState>>,
+) -> Result<(), String> {
+    vault.require_unlocked()?;
+    let clean_peer = canonical_ed25519_pubkey(&sender_pubkey);
+    let _ = vault.delete_contact(&sender_pubkey);
+    vault.delete_contact(&clean_peer)
+}
+
+#[tauri::command]
+async fn sync_deck_mailbox(
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<(), String> {
+    vault.require_unlocked()?;
+    sync_all_deck_mailboxes_inner(
+        &app,
+        vault.inner(),
+        deck_state.inner(),
+        &sockets.tor_client,
+        &sockets.filters,
+        &sockets.outbox_notify,
+    )
+    .await;
+    Ok(())
+}
+
+#[tauri::command]
+fn save_contact(
+    pubkey: String,
+    onion_address: String,
+    alias: String,
+    status: Option<String>,
+    vault: State<'_, Arc<VaultState>>,
+) -> Result<VaultContact, String> {
+    vault.require_unlocked()?;
+    vault.save_contact_with_status(
+        &pubkey,
+        &onion_address,
+        &alias,
+        status.as_deref().unwrap_or("accepted"),
+    )
+}
+
+#[tauri::command]
+fn load_contacts(vault: State<'_, Arc<VaultState>>) -> Result<Vec<VaultContact>, String> {
+    vault.require_unlocked()?;
+    vault.load_contacts()
+}
+
+#[tauri::command]
+fn delete_contact(pubkey: String, vault: State<'_, Arc<VaultState>>) -> Result<(), String> {
+    vault.require_unlocked()?;
+    vault.delete_contact(&pubkey)
+}
+
+#[tauri::command]
+fn save_message(
+    id: String,
+    peer_pubkey: String,
+    sender_pubkey: String,
+    content: String,
+    timestamp: i64,
+    status: String,
+    reply_to_id: Option<String>,
+    embed_json: Option<String>,
+    vault: State<'_, Arc<VaultState>>,
+) -> Result<VaultMessage, String> {
+    vault.require_unlocked()?;
+    vault.save_message_rich(
+        &id,
+        &peer_pubkey,
+        &sender_pubkey,
+        &content,
+        timestamp,
+        &status,
+        reply_to_id.as_deref(),
+        embed_json.as_deref(),
+    )
+}
+
+#[tauri::command]
+fn load_messages(
+    peer_pubkey: String,
+    limit: Option<u32>,
+    vault: State<'_, Arc<VaultState>>,
+) -> Result<Vec<VaultMessage>, String> {
+    vault.require_unlocked()?;
+    vault.load_messages(&peer_pubkey, limit.unwrap_or(200))
+}
+
+#[tauri::command]
+fn update_message_status(
+    id: String,
+    status: String,
+    vault: State<'_, Arc<VaultState>>,
+) -> Result<bool, String> {
+    vault.require_unlocked()?;
+    vault.update_message_status(&id, &status)
+}
+
+#[tauri::command]
+async fn send_message(
+    app: AppHandle,
+    window: Window,
+    id: Option<String>,
+    peer_pubkey: String,
+    target_addr: Option<String>,
+    sender_pubkey: Option<String>,
+    sender_alias: Option<String>,
+    content: String,
+    timestamp: Option<i64>,
+    reply_to_id: Option<String>,
+    embed_json: Option<String>,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+) -> Result<VaultMessage, String> {
+    vault.require_unlocked()?;
+
+    let ts = timestamp.unwrap_or_else(now_unix_ms);
+    let msg_id = id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("pkt_{}_{}", ts, rand::random::<u32>()));
+
+    let profile = vault.active_profile_snapshot();
+    let resolved_sender_pubkey = sender_pubkey
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            profile
+                .as_ref()
+                .map(|p| {
+                    if p.public_key.starts_with("ed25519_") {
+                        p.public_key.clone()
+                    } else {
+                        format!("ed25519_{}", p.public_key)
+                    }
+                })
+                .unwrap_or_default()
+        });
+    let resolved_sender_alias = sender_alias
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            profile
+                .as_ref()
+                .map(|p| p.username.clone())
+                .unwrap_or_else(|| "operator".to_string())
+        });
+
+    let clean_reply = reply_to_id.filter(|s| !s.trim().is_empty());
+    let clean_embed = embed_json.filter(|s| !s.trim().is_empty());
+
+    let saved = vault.save_message_rich(
+        &msg_id,
+        &peer_pubkey,
+        &resolved_sender_pubkey,
+        &content,
+        ts,
+        "queued",
+        clean_reply.as_deref(),
+        clean_embed.as_deref(),
+    )?;
+
+    let resolved_target = target_addr
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| vault.get_contact_onion(&peer_pubkey).ok().flatten())
+        .unwrap_or_default();
+
+    if !resolved_target.is_empty() {
+        let packet = Packet::DirectMessage {
+            id: saved.id.clone(),
+            sender_pubkey: resolved_sender_pubkey,
+            sender_alias: resolved_sender_alias,
+            recipient_pubkey: peer_pubkey.clone(),
+            text: content,
+            timestamp: ts.to_string(),
+            reply_to_id: clean_reply,
+            embed_json: clean_embed,
+        };
+
+        let app_clone = app.clone();
+        let tor_client = sockets.tor_client.clone();
+        let main_socket = sockets.main_socket.clone();
+        let peer_socket = sockets.peer_socket.clone();
+        let in_flight = sockets.in_flight_outbox.clone();
+        let label = window.label().to_string();
+
+        tauri::async_runtime::spawn(async move {
+            attempt_outbox_delivery(
+                &app_clone,
+                &tor_client,
+                &main_socket,
+                &peer_socket,
+                &in_flight,
+                &label,
+                &resolved_target,
+                &peer_pubkey,
+                &packet,
+            )
+            .await;
+        });
+    }
+
+    Ok(saved)
+}
+
+#[tauri::command]
+async fn get_iroh_status(
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<Option<String>, String> {
+    Ok(deck_state.current_endpoint_id().await)
+}
+
+fn current_vault_actor(vault: &VaultState) -> (String, String) {
+    let profile = vault.active_profile_snapshot();
+    let pubkey = profile
+        .as_ref()
+        .map(|p| {
+            if p.public_key.starts_with("ed25519_") {
+                p.public_key.clone()
+            } else {
+                format!("ed25519_{}", p.public_key)
+            }
+        })
+        .unwrap_or_default();
+    let alias = profile
+        .as_ref()
+        .map(|p| p.username.clone())
+        .unwrap_or_else(|| "operator".to_string());
+    (pubkey, alias)
+}
+
+#[tauri::command]
+fn get_privacy_settings(vault: State<'_, Arc<VaultState>>) -> Result<PrivacySettings, String> {
+    vault.get_privacy_settings()
+}
+
+#[tauri::command]
+fn set_privacy_settings(
+    strict_no_dns_iroh: bool,
+    vault: State<'_, Arc<VaultState>>,
+) -> Result<PrivacySettings, String> {
+    vault.require_unlocked()?;
+    vault.set_privacy_settings(strict_no_dns_iroh)
+}
+
+#[tauri::command]
+async fn create_deck(
+    name: String,
+    channels: Option<Vec<String>>,
+    transport_mode: Option<String>,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<CreateDeckResult, String> {
+    vault.require_unlocked()?;
+    let mode = VaultState::normalize_transport_mode(
+        transport_mode.as_deref().unwrap_or("ghost"),
+    )?;
+    let deck_id = format!("deck_{}", random_hex_token(8));
+    let invite_secret = random_hex_token(16);
+    let chs = channels.unwrap_or_else(|| vec!["general".to_string(), "lobby".to_string()]);
+
+    let host_endpoint_id = if mode == "ghost" {
+        start_ghost_deck_service(
+            &deck_id,
+            &sockets.tor_client,
+            vault.inner().clone(),
+            deck_state.inner().clone(),
+            Some(app.clone()),
+        )
+        .await?
+    } else {
+        start_iroh_if_unlocked(
+            vault.inner().clone(),
+            deck_state.inner().clone(),
+            Some(sockets.tor_client.clone()),
+            Some(app.clone()),
+        )
+        .await?
+    };
+
+    let deck = vault.save_deck(
+        &deck_id,
+        &name,
+        &host_endpoint_id,
+        &invite_secret,
+        true,
+        &chs,
+        mode,
+    )?;
+
+    let addr_ticket = if deck.transport_mode == "live" {
+        deck_state.current_addr_ticket().await
+    } else {
+        None
+    };
+    let deck = if let Some(ref ticket) = addr_ticket {
+        vault
+            .update_deck_addr_ticket(&deck.deck_id, Some(ticket))
+            .unwrap_or(deck)
+    } else {
+        deck
+    };
+
+    let (owner_pubkey, owner_alias) = current_vault_actor(&vault);
+    if !owner_pubkey.is_empty() {
+        let _ = vault.upsert_deck_member(&deck.deck_id, &owner_pubkey, &owner_alias, "owner");
+        if let Ok(members) = vault.load_deck_members(&deck.deck_id) {
+            emit_deck_members(&Some(app), &deck.deck_id, &members);
+        }
+    }
+
+    let invite_uri = format_deck_invite_uri(
+        &deck.transport_mode,
+        &deck.deck_id,
+        &host_endpoint_id,
+        &deck.invite_secret,
+        addr_ticket.as_deref(),
+    );
+
+    Ok(CreateDeckResult { deck, invite_uri })
+}
+
+#[tauri::command]
+async fn get_deck_invite_uri(
+    deck_id: String,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<String, String> {
+    vault.require_unlocked()?;
+    let deck = vault
+        .get_deck(&deck_id)?
+        .ok_or_else(|| format!("Deck not found: {deck_id}"))?;
+
+    let addr_ticket = if deck.transport_mode == "live" {
+        if deck.is_host {
+            if deck_state.current_endpoint().await.is_none() {
+                let _ = start_iroh_if_unlocked(
+                    vault.inner().clone(),
+                    deck_state.inner().clone(),
+                    Some(sockets.tor_client.clone()),
+                    Some(app),
+                )
+                .await;
+            }
+            deck_state
+                .current_addr_ticket()
+                .await
+                .or_else(|| deck.host_addr_ticket.clone())
+        } else {
+            deck.host_addr_ticket.clone()
+        }
+    } else {
+        None
+    };
+
+    Ok(format_deck_invite_uri(
+        &deck.transport_mode,
+        &deck.deck_id,
+        &deck.host_endpoint_id,
+        &deck.invite_secret,
+        addr_ticket.as_deref(),
+    ))
+}
+
+#[tauri::command]
+async fn join_deck(
+    invite_uri: String,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<VaultDeck, String> {
+    vault.require_unlocked()?;
+    join_and_sync_deck(
+        &invite_uri,
+        vault.inner().clone(),
+        deck_state.inner().clone(),
+        Some(sockets.tor_client.clone()),
+        Some(app),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn send_deck_message(
+    deck_id: String,
+    channel: String,
+    content: String,
+    reply_to_id: Option<String>,
+    embed_json: Option<String>,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<VaultDeckMessage, String> {
+    vault.require_unlocked()?;
+    if content.trim().is_empty() {
+        return Err("Message content cannot be empty.".to_string());
+    }
+    let deck = vault
+        .get_deck(&deck_id)?
+        .ok_or_else(|| format!("Deck not found: {deck_id}"))?;
+
+    let (sender_pubkey, sender_alias) = current_vault_actor(&vault);
+    let clean_reply = reply_to_id.filter(|s| !s.trim().is_empty());
+    let clean_embed = embed_json.filter(|s| !s.trim().is_empty());
+
+    let msg = VaultDeckMessage {
+        id: format!("dmsg_{}_{}", now_unix_ms(), random_hex_token(4)),
+        deck_id: deck.deck_id.clone(),
+        channel,
+        sender_pubkey: sender_pubkey.clone(),
+        sender_alias,
+        content,
+        timestamp: now_unix_ms(),
+        reply_to_id: clean_reply,
+        embed_json: clean_embed,
+    };
+
+    if deck.is_host {
+        vault.ensure_member_can_post(&deck.deck_id, &sender_pubkey, now_unix_secs())?;
+        let saved = vault.save_deck_message(&msg)?;
+        deck_state
+            .broadcast_message(&deck.deck_id, saved.clone())
+            .await;
+        let _ = app.emit("deck_message", &saved);
+        Ok(saved)
+    } else {
+        if let Err(err) = post_message_to_remote_host(
+            &deck,
+            &msg,
+            vault.inner(),
+            deck_state.inner(),
+            Some(&sockets.tor_client),
+        )
+        .await
+        {
+            let upper = err.to_ascii_uppercase();
+            if upper.contains("DECK_BANNED") {
+                emit_deck_moderation(&Some(app), &deck.deck_id, "ban", &sender_pubkey, "", &err);
+            } else if upper.contains("DECK_KICKED") {
+                emit_deck_moderation(&Some(app), &deck.deck_id, "kick", &sender_pubkey, "", &err);
+            }
+            return Err(err);
+        }
+        let saved = vault.save_deck_message(&msg)?;
+        let _ = app.emit("deck_message", &saved);
+        Ok(saved)
+    }
+}
+
+#[tauri::command]
+async fn add_deck_channel(
+    deck_id: String,
+    channel: String,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<VaultDeck, String> {
+    vault.require_unlocked()?;
+    let deck = vault
+        .get_deck(&deck_id)?
+        .ok_or_else(|| format!("Deck not found: {deck_id}"))?;
+
+    if !deck.is_host {
+        let _ = add_channel_to_remote_host(
+            &deck,
+            &channel,
+            vault.inner(),
+            deck_state.inner(),
+            Some(&sockets.tor_client),
+        )
+        .await?;
+        vault.add_deck_channel(&deck_id, &channel)
+    } else {
+        let updated = vault.add_deck_channel(&deck_id, &channel)?;
+        let ev = make_signed_metadata_update(&vault, &updated);
+        deck_state.broadcast_event(&updated.deck_id, ev).await;
+        emit_deck_updated(&Some(app), &updated);
+        Ok(updated)
+    }
+}
+
+#[tauri::command]
+fn load_deck_banned_pubkeys(
+    deck_id: String,
+    vault: State<'_, Arc<VaultState>>,
+) -> Result<Vec<String>, String> {
+    vault.require_unlocked()?;
+    vault.load_banned_pubkeys(&deck_id)
+}
+
+#[tauri::command]
+fn load_decks(vault: State<'_, Arc<VaultState>>) -> Result<Vec<VaultDeck>, String> {
+    vault.require_unlocked()?;
+    vault.load_decks()
+}
+
+#[tauri::command]
+fn load_deck_messages(
+    deck_id: String,
+    channel: String,
+    limit: Option<u32>,
+    vault: State<'_, Arc<VaultState>>,
+) -> Result<Vec<VaultDeckMessage>, String> {
+    vault.require_unlocked()?;
+    vault.load_deck_messages(&deck_id, &channel, limit.unwrap_or(200))
+}
+
+#[tauri::command]
+fn load_deck_members(
+    deck_id: String,
+    vault: State<'_, Arc<VaultState>>,
+) -> Result<Vec<VaultDeckMember>, String> {
+    vault.require_unlocked()?;
+    vault.load_deck_members(&deck_id)
+}
+
+#[tauri::command]
+fn load_deck_reactions(
+    deck_id: String,
+    channel: String,
+    vault: State<'_, Arc<VaultState>>,
+) -> Result<Vec<VaultDeckReaction>, String> {
+    vault.require_unlocked()?;
+    vault.load_deck_reactions(&deck_id, &channel)
+}
+
+#[tauri::command]
+async fn set_member_role(
+    deck_id: String,
+    target_pubkey: String,
+    role: String,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<Vec<VaultDeckMember>, String> {
+    vault.require_unlocked()?;
+    let deck = vault
+        .get_deck(&deck_id)?
+        .ok_or_else(|| format!("Deck not found: {deck_id}"))?;
+    let (actor_pubkey, _) = current_vault_actor(&vault);
+
+    if deck.is_host {
+        let members = vault.set_member_role(&deck.deck_id, &actor_pubkey, &target_pubkey, &role)?;
+        deck_state
+            .broadcast_event(
+                &deck.deck_id,
+                DeckBroadcastEvent::MemberSync {
+                    deck_id: deck.deck_id.clone(),
+                    members: members.clone(),
+                },
+            )
+            .await;
+        emit_deck_members(&Some(app), &deck.deck_id, &members);
+        Ok(members)
+    } else {
+        send_set_role_to_host(
+            &deck,
+            &actor_pubkey,
+            &target_pubkey,
+            &role,
+            vault.inner(),
+            deck_state.inner(),
+            Some(&sockets.tor_client),
+        )
+        .await?;
+        vault.load_deck_members(&deck.deck_id)
+    }
+}
+
+#[tauri::command]
+async fn moderate_member(
+    deck_id: String,
+    target_pubkey: String,
+    action: String,
+    duration_secs: Option<i64>,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<Vec<VaultDeckMember>, String> {
+    vault.require_unlocked()?;
+    let deck = vault
+        .get_deck(&deck_id)?
+        .ok_or_else(|| format!("Deck not found: {deck_id}"))?;
+    let (actor_pubkey, _) = current_vault_actor(&vault);
+
+    if deck.is_host {
+        let members = vault.moderate_member(
+            &deck.deck_id,
+            &actor_pubkey,
+            &target_pubkey,
+            &action,
+            duration_secs,
+        )?;
+        deck_state
+            .broadcast_event(
+                &deck.deck_id,
+                DeckBroadcastEvent::MemberSync {
+                    deck_id: deck.deck_id.clone(),
+                    members: members.clone(),
+                },
+            )
+            .await;
+        emit_deck_members(&Some(app.clone()), &deck.deck_id, &members);
+        let norm_action = action.trim().to_ascii_lowercase();
+        if norm_action == "kick" {
+            deck_state.mark_kicked(&deck.deck_id, &target_pubkey).await;
+        } else if norm_action == "unban" {
+            deck_state.clear_kicked(&deck.deck_id, &target_pubkey).await;
+        }
+        if norm_action == "kick" || norm_action == "ban" {
+            let reason_msg = if norm_action == "ban" {
+                "DECK_BANNED: You were permanently banned from this Deck."
+            } else {
+                "DECK_KICKED: You were kicked from this Deck."
+            };
+            let ev = make_signed_moderation_event(
+                &vault,
+                &deck.deck_id,
+                &norm_action,
+                &target_pubkey,
+                &actor_pubkey,
+                reason_msg,
+            );
+            deck_state.broadcast_event(&deck.deck_id, ev).await;
+            emit_deck_moderation(
+                &Some(app),
+                &deck.deck_id,
+                &norm_action,
+                &target_pubkey,
+                &actor_pubkey,
+                reason_msg,
+            );
+        }
+        Ok(members)
+    } else {
+        send_mod_action_to_host(
+            &deck,
+            &actor_pubkey,
+            &target_pubkey,
+            &action,
+            duration_secs,
+            vault.inner(),
+            deck_state.inner(),
+            Some(&sockets.tor_client),
+        )
+        .await?;
+        vault.load_deck_members(&deck.deck_id)
+    }
+}
+
+#[tauri::command]
+async fn delete_deck_message(
+    deck_id: String,
+    channel: String,
+    message_id: String,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<bool, String> {
+    vault.require_unlocked()?;
+    let deck = vault
+        .get_deck(&deck_id)?
+        .ok_or_else(|| format!("Deck not found: {deck_id}"))?;
+    let (actor_pubkey, _) = current_vault_actor(&vault);
+
+    if deck.is_host {
+        let deleted =
+            vault.delete_deck_message(&deck.deck_id, &channel, &message_id, &actor_pubkey)?;
+        if deleted {
+            deck_state
+                .broadcast_event(
+                    &deck.deck_id,
+                    DeckBroadcastEvent::MessageDeleted {
+                        deck_id: deck.deck_id.clone(),
+                        channel: channel.clone(),
+                        message_id: message_id.clone(),
+                    },
+                )
+                .await;
+            emit_deck_message_deleted(&Some(app), &deck.deck_id, &channel, &message_id);
+        }
+        Ok(deleted)
+    } else {
+        send_delete_message_to_host(
+            &deck,
+            &actor_pubkey,
+            &channel,
+            &message_id,
+            vault.inner(),
+            deck_state.inner(),
+            Some(&sockets.tor_client),
+        )
+        .await?;
+        let _ = vault.force_delete_deck_message(&deck.deck_id, &message_id);
+        emit_deck_message_deleted(&Some(app), &deck.deck_id, &channel, &message_id);
+        Ok(true)
+    }
+}
+
+#[tauri::command]
+async fn toggle_deck_reaction(
+    deck_id: String,
+    channel: String,
+    message_id: String,
+    emoji: String,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<Vec<VaultDeckReaction>, String> {
+    vault.require_unlocked()?;
+    let deck = vault
+        .get_deck(&deck_id)?
+        .ok_or_else(|| format!("Deck not found: {deck_id}"))?;
+    let (actor_pubkey, _) = current_vault_actor(&vault);
+
+    if deck.is_host {
+        let reactions = vault.toggle_deck_reaction(
+            &deck.deck_id,
+            &channel,
+            &message_id,
+            &emoji,
+            &actor_pubkey,
+        )?;
+        deck_state
+            .broadcast_event(
+                &deck.deck_id,
+                DeckBroadcastEvent::ReactionUpdated {
+                    deck_id: deck.deck_id.clone(),
+                    channel: channel.clone(),
+                    message_id: message_id.clone(),
+                    reactions: reactions.clone(),
+                },
+            )
+            .await;
+        emit_deck_reaction(&Some(app), &deck.deck_id, &channel, &message_id, &reactions);
+        Ok(reactions)
+    } else {
+        if let Err(err) = send_toggle_reaction_to_host(
+            &deck,
+            &actor_pubkey,
+            &channel,
+            &message_id,
+            &emoji,
+            vault.inner(),
+            deck_state.inner(),
+            Some(&sockets.tor_client),
+        )
+        .await
+        {
+            let upper = err.to_ascii_uppercase();
+            if upper.contains("DECK_BANNED") {
+                emit_deck_moderation(&Some(app), &deck.deck_id, "ban", &actor_pubkey, "", &err);
+            } else if upper.contains("DECK_KICKED") {
+                emit_deck_moderation(&Some(app), &deck.deck_id, "kick", &actor_pubkey, "", &err);
+            }
+            return Err(err);
+        }
+        let reactions = vault.toggle_deck_reaction(
+            &deck.deck_id,
+            &channel,
+            &message_id,
+            &emoji,
+            &actor_pubkey,
+        )?;
+        emit_deck_reaction(&Some(app), &deck.deck_id, &channel, &message_id, &reactions);
+        Ok(reactions)
+    }
+}
+
+#[tauri::command]
+async fn update_deck_metadata(
+    deck_id: String,
+    name: String,
+    description: String,
+    channels: Vec<String>,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<VaultDeck, String> {
+    vault.require_unlocked()?;
+    let deck = vault
+        .get_deck(&deck_id)?
+        .ok_or_else(|| format!("Deck not found: {deck_id}"))?;
+    if !deck.is_host {
+        return Err("Only the Deck host can edit Deck settings.".to_string());
+    }
+    let updated = vault.update_deck_metadata(&deck.deck_id, &name, &description, &channels)?;
+    let ev = make_signed_metadata_update(&vault, &updated);
+    deck_state.broadcast_event(&updated.deck_id, ev).await;
+    emit_deck_updated(&Some(app), &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn delete_deck(
+    deck_id: String,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<(), String> {
+    vault.require_unlocked()?;
+    let deck = vault
+        .get_deck(&deck_id)?
+        .ok_or_else(|| format!("Deck not found: {deck_id}"))?;
+    if !deck.is_host {
+        return Err("Only the Deck host can delete a Deck; members can use Leave Deck.".to_string());
+    }
+    let ev = make_signed_deck_deleted(&vault, &deck.deck_id);
+    deck_state.broadcast_event(&deck.deck_id, ev).await;
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    deck_state.stop_deck_services(&deck.deck_id).await;
+    vault.delete_deck_completely(&deck.deck_id)?;
+    emit_deck_deleted(&Some(app), &deck.deck_id);
+    Ok(())
+}
+
+#[tauri::command]
+async fn leave_deck(
+    deck_id: String,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<(), String> {
+    vault.require_unlocked()?;
+    let deck = vault
+        .get_deck(&deck_id)?
+        .ok_or_else(|| format!("Deck not found: {deck_id}"))?;
+    if deck.is_host {
+        return Err("Host cannot leave their own Deck; delete it instead.".to_string());
+    }
+    deck_state.stop_deck_services(&deck.deck_id).await;
+    vault.delete_deck_completely(&deck.deck_id)?;
+    emit_deck_deleted(&Some(app), &deck.deck_id);
+    Ok(())
+}
+
+pub fn is_disallowed_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+            let is_this_net = octets[0] == 0;
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_unspecified()
+                || v4.is_documentation()
+                || is_cgnat
+                || is_this_net
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_ip(IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_ula
+                || is_link_local
+        }
+    }
+}
+
+pub fn validate_preview_url(parsed: &url::Url) -> Result<(String, u16), String> {
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("Only http:// and https:// URLs are supported.".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "URL missing host".to_string())?
+        .trim()
+        .trim_matches(&['[', ']'][..])
+        .to_lowercase();
+
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".local")
+        || host.ends_with(".localhost")
+        || host.ends_with(".internal")
+        || host.ends_with(".onion")
+    {
+        return Err("Blocked private/local/onion host for link preview.".to_string());
+    }
+
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_disallowed_ip(ip) {
+            return Err("Blocked private/loopback IP address.".to_string());
+        }
+    }
+
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| "Missing port".to_string())?;
+    Ok((host, port))
+}
+
+fn decode_html_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+        .trim()
+        .to_string()
+}
+
+fn extract_tag_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let needle_dq = format!("{attr_name}=\"");
+    if let Some(pos) = lower.find(&needle_dq) {
+        let start = pos + needle_dq.len();
+        if let Some(end) = tag[start..].find('"') {
+            return Some(decode_html_entities(&tag[start..start + end]));
+        }
+    }
+    let needle_sq = format!("{attr_name}='");
+    if let Some(pos) = lower.find(&needle_sq) {
+        let start = pos + needle_sq.len();
+        if let Some(end) = tag[start..].find('\'') {
+            return Some(decode_html_entities(&tag[start..start + end]));
+        }
+    }
+    None
+}
+
+pub fn extract_opengraph_metadata(url: &str, html: &str) -> LinkPreview {
+    let mut og_title: Option<String> = None;
+    let mut tw_title: Option<String> = None;
+    let mut og_desc: Option<String> = None;
+    let mut meta_desc: Option<String> = None;
+    let mut og_site: Option<String> = None;
+
+    let lower = html.to_ascii_lowercase();
+    let mut idx = 0usize;
+    while let Some(rel_start) = lower[idx..].find("<meta") {
+        let start = idx + rel_start;
+        let Some(rel_end) = lower[start..].find('>') else {
+            break;
+        };
+        let tag = &html[start..start + rel_end + 1];
+        idx = start + rel_end + 1;
+
+        let prop = extract_tag_attr(tag, "property")
+            .or_else(|| extract_tag_attr(tag, "name"))
+            .map(|s| s.to_ascii_lowercase());
+        let content = extract_tag_attr(tag, "content").filter(|s| !s.is_empty());
+
+        if let (Some(key), Some(val)) = (prop, content) {
+            match key.as_str() {
+                "og:title" if og_title.is_none() => og_title = Some(val),
+                "twitter:title" if tw_title.is_none() => tw_title = Some(val),
+                "og:description" if og_desc.is_none() => og_desc = Some(val),
+                "description" | "twitter:description" if meta_desc.is_none() => {
+                    meta_desc = Some(val)
+                }
+                "og:site_name" if og_site.is_none() => og_site = Some(val),
+                _ => {}
+            }
+        }
+    }
+
+    let fallback_title = if og_title.is_none() && tw_title.is_none() {
+        lower.find("<title>").and_then(|t_start| {
+            let body_start = t_start + "<title>".len();
+            lower[body_start..]
+                .find("</title>")
+                .map(|rel_end| decode_html_entities(&html[body_start..body_start + rel_end]))
+                .filter(|s| !s.is_empty())
+        })
+    } else {
+        None
+    };
+
+    LinkPreview {
+        url: url.to_string(),
+        title: og_title.or(tw_title).or(fallback_title),
+        description: og_desc.or(meta_desc),
+        site_name: og_site,
+    }
+}
+
+async fn send_http_and_read<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    mut stream: S,
+    req_bytes: &[u8],
+    max_total_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    stream
+        .write_all(req_bytes)
+        .await
+        .map_err(|e| format!("Tor HTTP write error: {e}"))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| format!("Tor HTTP flush error: {e}"))?;
+
+    let mut raw = Vec::with_capacity(16 * 1024);
+    let mut chunk = [0u8; 8192];
+    while raw.len() < max_total_bytes {
+        let remaining = max_total_bytes - raw.len();
+        let read_len = remaining.min(chunk.len());
+        match stream.read(&mut chunk[..read_len]).await {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(e) => {
+                // If TLS close_notify wasn't sent after receiving headers/body, break if we already have headers
+                if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+                return Err(format!("Tor HTTP read error: {e}"));
+            }
+        }
+    }
+    Ok(raw)
+}
+
+fn decode_chunked_body(raw: &[u8], max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len().min(max_bytes));
+    let mut pos = 0usize;
+    while pos < raw.len() && out.len() < max_bytes {
+        let Some(rel_crlf) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_line = String::from_utf8_lossy(&raw[pos..pos + rel_crlf]);
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
+            return raw[..raw.len().min(max_bytes)].to_vec();
+        };
+        pos += rel_crlf + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        let available = raw.len().saturating_sub(pos);
+        let take = chunk_len.min(available).min(max_bytes.saturating_sub(out.len()));
+        out.extend_from_slice(&raw[pos..pos + take]);
+        pos += chunk_len.min(available);
+        if raw.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+pub async fn fetch_link_preview_with_client(
+    url: &str,
+    tor_client: Option<Arc<TorClient<PreferredRuntime>>>,
+) -> Result<LinkPreview, String> {
+    let client = tor_client.ok_or_else(|| {
+        "Tor circuit still bootstrapping; link preview blocked to prevent DNS/IP leak".to_string()
+    })?;
+
+    let mut current_url = url::Url::parse(url.trim())
+        .map_err(|e| format!("Invalid URL: {e}"))?;
+
+    let fetch_future = async {
+        const MAX_BODY_BYTES: usize = 512 * 1024;
+        const MAX_HEADER_ALLOWANCE: usize = 16 * 1024;
+
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("TLS config error: {e}"))?
+            .with_root_certificates(root_store)
+            .with_no_client_auth(),
+        );
+
+        for _hop in 0..=3 {
+            let (host, port) = validate_preview_url(&current_url)?;
+            let tor_stream = client
+                .connect((host.as_str(), port))
+                .await
+                .map_err(|e| format!("Tor link preview connect error: {e}"))?;
+
+            let mut path_and_query = current_url.path().to_string();
+            if path_and_query.is_empty() {
+                path_and_query = "/".to_string();
+            }
+            if let Some(q) = current_url.query() {
+                path_and_query.push('?');
+                path_and_query.push_str(q);
+            }
+            let host_header = if current_url.port().is_some() {
+                format!("{host}:{port}")
+            } else {
+                host.clone()
+            };
+
+            let req = format!(
+                "GET {path_and_query} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: NullPoint-Preview/0.2\r\nAccept: text/html,application/xhtml+xml;q=0.9,*/*;q=0.8\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+            );
+
+            let raw_resp = if current_url.scheme() == "https" {
+                let server_name = rustls_pki_types::ServerName::try_from(host.clone())
+                    .map_err(|e| format!("Invalid TLS server name '{host}': {e}"))?;
+                let connector = tokio_rustls::TlsConnector::from(tls_cfg.clone());
+                let tls_stream = connector
+                    .connect(server_name, tor_stream)
+                    .await
+                    .map_err(|e| format!("Tor TLS handshake failed: {e}"))?;
+                send_http_and_read(tls_stream, req.as_bytes(), MAX_BODY_BYTES + MAX_HEADER_ALLOWANCE).await?
+            } else {
+                send_http_and_read(tor_stream, req.as_bytes(), MAX_BODY_BYTES + MAX_HEADER_ALLOWANCE).await?
+            };
+
+            let (hdr_end, sep_len) = if let Some(p) = raw_resp.windows(4).position(|w| w == b"\r\n\r\n") {
+                (p, 4)
+            } else if let Some(p) = raw_resp.windows(2).position(|w| w == b"\n\n") {
+                (p, 2)
+            } else {
+                return Err("Malformed HTTP response from server".to_string());
+            };
+
+            let headers_str = String::from_utf8_lossy(&raw_resp[..hdr_end]);
+            let mut lines = headers_str.lines();
+            let status_line = lines.next().unwrap_or("");
+            let status_code: u16 = status_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u16>().ok())
+                .ok_or_else(|| "Invalid HTTP status line".to_string())?;
+
+            let mut location: Option<String> = None;
+            let mut is_chunked = false;
+            for line in lines {
+                if let Some((k, v)) = line.split_once(':') {
+                    let key = k.trim();
+                    let val = v.trim();
+                    if key.eq_ignore_ascii_case("location") {
+                        location = Some(val.to_string());
+                    } else if key.eq_ignore_ascii_case("transfer-encoding")
+                        && val.to_ascii_lowercase().contains("chunked")
+                    {
+                        is_chunked = true;
+                    }
+                }
+            }
+
+            if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+                let loc = location
+                    .ok_or_else(|| "Redirect response missing Location header".to_string())?;
+                current_url = current_url
+                    .join(&loc)
+                    .map_err(|e| format!("Invalid redirect URL: {e}"))?;
+                continue;
+            }
+
+            if !(200..300).contains(&status_code) {
+                return Err(format!("HTTP error {status_code}"));
+            }
+
+            let raw_body = &raw_resp[hdr_end + sep_len..];
+            let body_bytes = if is_chunked {
+                decode_chunked_body(raw_body, MAX_BODY_BYTES)
+            } else {
+                raw_body[..raw_body.len().min(MAX_BODY_BYTES)].to_vec()
+            };
+            let html = String::from_utf8_lossy(&body_bytes);
+            return Ok(extract_opengraph_metadata(current_url.as_str(), &html));
+        }
+
+        Err("Too many redirects while fetching link preview".to_string())
+    };
+
+    tokio::time::timeout(Duration::from_secs(3), fetch_future)
+        .await
+        .map_err(|_| "Link preview timed out over Tor (3s limit)".to_string())?
+}
+
+#[tauri::command]
+async fn fetch_link_preview(
+    url: String,
+    sockets: State<'_, SocketsState>,
+) -> Result<LinkPreview, String> {
+    let client_opt = {
+        let guard = sockets.tor_client.read().await;
+        guard.clone()
+    };
+    fetch_link_preview_with_client(&url, client_opt).await
+}
+
+fn resolve_app_data_dir(app: &AppHandle) -> std::path::PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        if !xdg.trim().is_empty() {
+            return std::path::PathBuf::from(xdg).join("com.nullpoint.desktop");
+        }
+    }
+    app.path()
+        .app_data_dir()
+        .or_else(|_| app.path().app_local_data_dir())
+        .unwrap_or_else(|_| std::path::PathBuf::from(".nullpoint"))
+}
+
+fn resolve_app_cache_dir(app: &AppHandle, fallback_data_dir: &std::path::Path) -> std::path::PathBuf {
+    if let Ok(xdg_cache) = std::env::var("XDG_CACHE_HOME") {
+        if !xdg_cache.trim().is_empty() {
+            return std::path::PathBuf::from(xdg_cache).join("com.nullpoint.desktop");
+        }
+    }
+    if let Ok(xdg_data) = std::env::var("XDG_DATA_HOME") {
+        if !xdg_data.trim().is_empty() {
+            return std::path::PathBuf::from(xdg_data)
+                .join("com.nullpoint.desktop")
+                .join("cache");
+        }
+    }
+    app.path()
+        .app_cache_dir()
+        .unwrap_or_else(|_| fallback_data_dir.join("cache"))
+}
+
+fn build_tor_client_config(
+    data_dir: &std::path::Path,
+    cache_dir: &std::path::Path,
+) -> TorClientConfig {
+    let state_dir = data_dir.join("arti_state");
+    let cache_subdir = cache_dir.join("arti_cache");
+    let _ = std::fs::create_dir_all(&state_dir);
+    let _ = std::fs::create_dir_all(&cache_subdir);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for dir in [data_dir, &state_dir, cache_dir, &cache_subdir] {
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    TorClientConfigBuilder::from_directories(state_dir, cache_subdir)
+        .build()
+        .unwrap_or_else(|e| {
+            eprintln!("[TOR/ARTI CONFIG WARN] Falling back to default config: {}", e);
+            TorClientConfig::default()
+        })
+}
+
+pub(crate) fn onion_status_is_published(status_debug: &str) -> bool {
+    !status_debug.contains("Shutdown")
+        && !status_debug.contains("Recovering")
+        && !status_debug.contains("Bootstrapping")
+        && !status_debug.contains("DegradedUnreachable")
+        && !status_debug.contains("Broken")
+        && (status_debug.contains("Running") || status_debug.contains("DegradedReachable"))
+}
+
+async fn bind_udp_with_fallback(preferred_port: u16) -> Result<UdpSocket, std::io::Error> {
+    match UdpSocket::bind(("0.0.0.0", preferred_port)).await {
+        Ok(sock) => Ok(sock),
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            eprintln!(
+                "[UDP BIND] Port {} already in use; falling back to ephemeral port",
+                preferred_port
+            );
+            UdpSocket::bind("0.0.0.0:0").await
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sync_linux_desktop_icons(xdg_data_dir: &std::path::Path) {
+    let icon_sizes: &[(&str, &[u8])] = &[
+        ("32x32", include_bytes!("../icons/32x32.png")),
+        ("64x64", include_bytes!("../icons/64x64.png")),
+        ("128x128", include_bytes!("../icons/128x128.png")),
+        ("256x256", include_bytes!("../icons/128x128@2x.png")),
+        ("256x256@2", include_bytes!("../icons/128x128@2x.png")),
+        ("512x512", include_bytes!("../icons/icon.png")),
+    ];
+
+    let hicolor_dir = xdg_data_dir.join("icons").join("hicolor");
+    let mut updated_any_icon = false;
+
+    for (size_dir, bytes) in icon_sizes {
+        let apps_dir = hicolor_dir.join(size_dir).join("apps");
+        if std::fs::create_dir_all(&apps_dir).is_ok() {
+            for icon_name in ["nullpoint.png", "com.nullpoint.desktop.png"] {
+                let path = apps_dir.join(icon_name);
+                let needs_write = std::fs::read(&path)
+                    .map(|existing| existing != *bytes)
+                    .unwrap_or(true);
+                if needs_write && std::fs::write(&path, bytes).is_ok() {
+                    updated_any_icon = true;
+                }
+            }
+        }
+    }
+
+    if updated_any_icon {
+        let _ = std::fs::remove_file(hicolor_dir.join("icon-theme.cache"));
+    }
+
+    let desktop_dir = xdg_data_dir.join("applications");
+    if std::fs::create_dir_all(&desktop_dir).is_ok() {
+        let wm_fallback = desktop_dir.join("com.nullpoint.desktop.desktop");
+        if !wm_fallback.exists() {
+            let content = "[Desktop Entry]\nType=Application\nName=NullPoint\nExec=nullpoint\nIcon=nullpoint\nStartupWMClass=com.nullpoint.desktop\nNoDisplay=true\n";
+            let _ = std::fs::write(wm_fallback, content);
+        }
+    }
+}
+
+fn show_and_focus_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--minimized"]),
+        ))
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    let close_flag = window.app_handle().state::<Arc<AtomicBool>>();
+                    if close_flag.load(Ordering::Relaxed) {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+            }
+        })
         .setup(|app| {
             let handle: AppHandle = app.handle().clone();
-            let vault_dir = app
-                .path()
-                .app_local_data_dir()
-                .unwrap_or_else(|_| std::path::PathBuf::from(".nullpoint"));
-            let vault_state = VaultState::new(vault_dir.join("vault.db"))
-                .expect("Failed to initialize NullPoint encrypted vault");
-            app.manage(vault_state);
+            let app_data_dir = resolve_app_data_dir(&handle);
+            let app_cache_dir = resolve_app_cache_dir(&handle, &app_data_dir);
+            let vault_state = Arc::new(
+                VaultState::new(app_data_dir.join("vault.db"))
+                    .expect("Failed to initialize NullPoint encrypted vault"),
+            );
+            let close_to_tray_init = vault_state.get_close_to_tray().unwrap_or(true);
+            let close_flag = Arc::new(AtomicBool::new(close_to_tray_init));
+            let deck_state = Arc::new(DeckState::new());
 
+            app.manage(vault_state.clone());
+            app.manage(deck_state.clone());
+            app.manage(close_flag);
+
+            // Build system tray icon & menu ("Open NullPoint", "Quit NullPoint")
+            let open_item = tauri::menu::MenuItem::with_id(
+                app,
+                "tray_open",
+                "Open NullPoint",
+                true,
+                None::<&str>,
+            )?;
+            let quit_item = tauri::menu::MenuItem::with_id(
+                app,
+                "tray_quit",
+                "Quit NullPoint",
+                true,
+                None::<&str>,
+            )?;
+            let tray_menu = tauri::menu::Menu::with_items(app, &[&open_item, &quit_item])?;
+
+            let mut tray_builder = tauri::tray::TrayIconBuilder::with_id("nullpoint-tray")
+                .menu(&tray_menu)
+                .show_menu_on_left_click(false)
+                .tooltip("NullPoint // Tor P2P")
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "tray_open" => show_and_focus_main_window(app),
+                    "tray_quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let tauri::tray::TrayIconEvent::Click {
+                        button: tauri::tray::MouseButton::Left,
+                        button_state: tauri::tray::MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_and_focus_main_window(tray.app_handle());
+                    }
+                });
+
+            let app_icon = app
+                .default_window_icon()
+                .cloned()
+                .unwrap_or_else(|| tauri::include_image!("icons/icon.png"));
+            tray_builder = tray_builder.icon(app_icon.clone());
+            let _tray = tray_builder.build(app)?;
+
+            #[cfg(target_os = "linux")]
+            if let Ok(xdg_data) = app.path().data_dir() {
+                sync_linux_desktop_icons(&xdg_data);
+            }
+
+            if let Some(main_win) = app.get_webview_window("main") {
+                let _ = main_win.set_icon(app_icon);
+                // Boot silently to system tray if started with --minimized
+                if std::env::args().any(|a| a == "--minimized") {
+                    let _ = main_win.hide();
+                }
+            }
 
             tauri::async_runtime::block_on(async move {
+                let main_port = std::env::var("PORT")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u16>().ok())
+                    .unwrap_or(9876);
                 let main_sock = Arc::new(
-                    UdpSocket::bind("0.0.0.0:9876")
+                    bind_udp_with_fallback(main_port)
                         .await
-                        .expect("Failed to bind port 9876"),
+                        .expect("Failed to bind main UDP socket"),
                 );
                 let peer_sock = Arc::new(
-                    UdpSocket::bind("0.0.0.0:9877")
+                    bind_udp_with_fallback(9877)
                         .await
-                        .expect("Failed to bind port 9877"),
+                        .expect("Failed to bind peer UDP socket"),
                 );
 
                 let filters = Arc::new(RwLock::new(NotificationFilterSettings::default()));
                 let tor_client_holder = Arc::new(RwLock::new(None));
                 let onion_holder = Arc::new(RwLock::new(None));
+                let outbox_notify = Arc::new(Notify::new());
+                let in_flight_outbox = Arc::new(AsyncMutex::new(HashSet::new()));
+                let dm_service_started = Arc::new(AsyncMutex::new(false));
+
+                // Register encrypted blind-mailbox processor sink for Deck syncs
+                {
+                    let (mbox_tx, mut mbox_rx) = mpsc::unbounded_channel::<Vec<VaultMailboxEnvelope>>();
+                    deck_state.set_mailbox_sink(mbox_tx).await;
+                    let h_mbox = handle.clone();
+                    let v_mbox = vault_state.clone();
+                    let f_mbox = filters.clone();
+                    let n_mbox = outbox_notify.clone();
+                    tauri::async_runtime::spawn(async move {
+                        while let Some(envelopes) = mbox_rx.recv().await {
+                            process_mailbox_envelopes(
+                                envelopes,
+                                &h_mbox,
+                                &v_mbox,
+                                &f_mbox,
+                                &n_mbox,
+                            )
+                            .await;
+                        }
+                    });
+                }
+
+                // Manage SocketsState before spawning background workers that read it
+                app.manage(SocketsState {
+                    main_socket: main_sock.clone(),
+                    peer_socket: peer_sock.clone(),
+                    filters: filters.clone(),
+                    tor_client: tor_client_holder.clone(),
+                    onion_address: onion_holder,
+                    outbox_notify: outbox_notify.clone(),
+                    in_flight_outbox: in_flight_outbox.clone(),
+                    dm_service_started,
+                });
+
+                // Spawn background offline outbox flusher
+                {
+                    let h_flush = handle.clone();
+                    let tor_flush = tor_client_holder.clone();
+                    let main_flush = main_sock.clone();
+                    let peer_flush = peer_sock.clone();
+                    let notify_flush = outbox_notify.clone();
+                    let in_flight_flush = in_flight_outbox.clone();
+
+                    tauri::async_runtime::spawn(async move {
+                        let mut interval = tokio::time::interval(Duration::from_secs(15));
+                        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+                        loop {
+                            tokio::select! {
+                                _ = interval.tick() => {}
+                                _ = notify_flush.notified() => {}
+                            }
+
+                            let vault = h_flush.state::<Arc<VaultState>>();
+                            let queued_items = match vault.load_queued_outbox() {
+                                Ok(items) => items,
+                                Err(e) => {
+                                    eprintln!("[OUTBOX FLUSH ERROR] {}", e);
+                                    continue;
+                                }
+                            };
+
+                            if queued_items.is_empty() {
+                                continue;
+                            }
+
+                            let tor_ready = tor_flush.read().await.is_some();
+                            let sender_alias = vault
+                                .active_profile_snapshot()
+                                .map(|p| p.username)
+                                .or_else(|| vault.has_account().ok().flatten().map(|p| p.username))
+                                .unwrap_or_else(|| "operator".to_string());
+
+                            for item in queued_items {
+                                let Some(target_addr) = item.onion_address.filter(|a| !a.trim().is_empty()) else {
+                                    continue;
+                                };
+                                if target_addr.contains(".onion") && !tor_ready {
+                                    continue;
+                                }
+
+                                let packet = Packet::DirectMessage {
+                                    id: item.message.id.clone(),
+                                    sender_pubkey: item.message.sender_pubkey.clone(),
+                                    sender_alias: sender_alias.clone(),
+                                    recipient_pubkey: item.message.peer_pubkey.clone(),
+                                    text: item.message.content.clone(),
+                                    timestamp: item.message.timestamp.to_string(),
+                                    reply_to_id: item.message.reply_to_id.clone(),
+                                    embed_json: item.message.embed_json.clone(),
+                                };
+
+                                attempt_outbox_delivery(
+                                    &h_flush,
+                                    &tor_flush,
+                                    &main_flush,
+                                    &peer_flush,
+                                    &in_flight_flush,
+                                    "main",
+                                    &target_addr,
+                                    &item.message.peer_pubkey,
+                                    &packet,
+                                )
+                                .await;
+                            }
+                        }
+                    });
+                }
 
                 // Spawn background Tor bootstrap task
                 let tor_client_clone = tor_client_holder.clone();
-                let _onion_clone = onion_holder.clone();
                 let h_boot = handle.clone();
-                let f_boot = filters.clone();
+                let notify_boot = outbox_notify.clone();
+                let arti_data_dir = app_data_dir.clone();
+                let arti_cache_dir = app_cache_dir.clone();
                 tauri::async_runtime::spawn(async move {
-                    println!("[TOR/ARTI] Initializing Tor client configuration...");
-                    let config = TorClientConfig::default();
+                    println!(
+                        "[TOR/ARTI] Initializing Tor client configuration (state: {}, cache: {})...",
+                        arti_data_dir.join("arti_state").display(),
+                        arti_cache_dir.join("arti_cache").display()
+                    );
+                    let config = build_tor_client_config(&arti_data_dir, &arti_cache_dir);
                     match TorClient::create_bootstrapped(config).await {
                         Ok(client) => {
                             println!("[TOR/ARTI SUCCESS] Bootstrapped connection to Tor network.");
-                            let client_arc = client.clone();
-                            let mut write_guard = tor_client_clone.write().await;
-                            *write_guard = Some(client.clone());
-
-                            // Launch onion service on virtual port 9876
-                            match client_arc.launch_onion_service(
-                                tor_hsservice::config::OnionServiceConfigBuilder::default()
-                                    .nickname("nullpoint-svc".parse().unwrap())
-                                    .build()
-                                    .unwrap()
-                            ) {
-                                Ok(None) => { eprintln!("[TOR/ARTI ONION] Service launched in dormant mode."); }
-                                Ok(Some((service, mut rend_requests))) => {
-                                    // Spawn background listener for incoming rendezvous circuits and data streams
-                                    let h_stream = h_boot.clone();
-                                    let f_stream = f_boot.clone();
-                                    tauri::async_runtime::spawn(async move {
-                                        use futures::io::AsyncReadExt;
-                                        use futures::StreamExt;
-                                        use tor_cell::relaycell::msg::Connected;
-
-                                        println!("[TOR/ARTI INBOUND] Listening for incoming rendezvous requests...");
-                                        while let Some(rend_req) = rend_requests.next().await {
-                                            let h = h_stream.clone();
-                                            let f = f_stream.clone();
-
-                                            tauri::async_runtime::spawn(async move {
-                                                match rend_req.accept().await {
-                                                    Ok(mut stream_requests) => {
-                                                        while let Some(stream_req) = stream_requests.next().await {
-                                                            let h_inner = h.clone();
-                                                            let f_inner = f.clone();
-
-                                                            tauri::async_runtime::spawn(async move {
-                                                                match stream_req.accept(Connected::new_empty()).await {
-                                                                    Ok(mut data_stream) => {
-                                                                        let mut buf = Vec::new();
-                                                                        let mut chunk = [0u8; 4096];
-                                                                        loop {
-                                                                            match data_stream.read(&mut chunk).await {
-                                                                                Ok(0) => break,
-                                                                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                                                                                Err(e) => {
-                                                                                    eprintln!("[TOR INBOUND READ ERROR] {}", e);
-                                                                                    break;
-                                                                                }
-                                                                            }
-                                                                        }
-                                                                        if let Ok(pkt) = serde_json::from_slice::<Packet>(&buf) {
-                                                                            println!("[TOR INBOUND MSG] Successfully received packet over onion circuit");
-                                                                            trigger_native_notification(&h_inner, &pkt, &f_inner).await;
-                                                                            let _ = h_inner.emit("p2p_message", &pkt);
-                                                                        }
-                                                                    }
-                                                                    Err(e) => eprintln!("[TOR STREAM ACCEPT ERROR] {}", e),
-                                                                }
-                                                            });
-                                                        }
-                                                    }
-                                                    Err(e) => eprintln!("[TOR REND ACCEPTER ERROR] {}", e),
-                                                }
-                                            });
-                                        }
-                                    });
-
-                                    if let Some(onion_addr) = service.onion_address() {
-                                        let full_str = format!("{}", onion_addr.display_unredacted()).to_lowercase();
-                                        let addr = if full_str.ends_with(".onion") {
-                                            full_str
-                                        } else {
-                                            format!("{}.onion", full_str)
-                                        };
-                                        println!("[TOR/ARTI ONION] Service active at: {}", addr);
-                                        {
-                                            let mut on_guard = _onion_clone.write().await;
-                                            *on_guard = Some(addr.clone());
-                                        }
-
-                                        let mut status_events = service.status_events();
-                                        let h_status = h_boot.clone();
-                                        let addr_ready = addr.clone();
-                                        tauri::async_runtime::spawn(async move {
-                                            use futures::StreamExt;
-                                            while let Some(status) = status_events.next().await {
-                                                println!("[TOR/ARTI STATUS] Onion service status: {:?}", status);
-                                                let _ = h_status.emit("tor_onion_ready", addr_ready.clone());
-                                                break;
-                                            }
-                                        });
-                                    }
-                                }
-                                Err(e) => eprintln!("[TOR/ARTI ONION ERROR] Failed to launch onion service: {}", e),
+                            {
+                                let mut write_guard = tor_client_clone.write().await;
+                                *write_guard = Some(client);
                             }
+                            notify_boot.notify_one();
+
+                            // Activate Ghost Decks + deterministic DM onion service if vault is already unlocked
+                            let v_boot = h_boot.state::<Arc<VaultState>>().inner().clone();
+                            let ds_boot = h_boot.state::<Arc<DeckState>>().inner().clone();
+                            let sockets_boot = h_boot.state::<SocketsState>();
+
+                            activate_ghost_decks_if_ready(
+                                v_boot.clone(),
+                                ds_boot.clone(),
+                                tor_client_clone.clone(),
+                                Some(h_boot.clone()),
+                            )
+                            .await;
+                            ensure_dm_onion_service_started(&h_boot, &v_boot, sockets_boot.inner())
+                                .await;
                         }
                         Err(e) => eprintln!("[TOR/ARTI BOOT ERROR] Failed: {}", e),
                     }
-                });
-
-                app.manage(SocketsState {
-                    main_socket: main_sock,
-                    peer_socket: peer_sock,
-                    filters,
-                    tor_client: tor_client_holder,
-                    onion_address: onion_holder,
                 });
             });
 
@@ -625,6 +3077,41 @@ pub fn run() {
             unlock_vault_account,
             recover_vault_account,
             save_npkey_backup,
+            get_app_settings,
+            set_close_to_tray,
+            set_autostart_enabled,
+            send_friend_request,
+            accept_friend_request,
+            deny_friend_request,
+            sync_deck_mailbox,
+            save_contact,
+            load_contacts,
+            delete_contact,
+            save_message,
+            load_messages,
+            update_message_status,
+            send_message,
+            get_iroh_status,
+            get_privacy_settings,
+            set_privacy_settings,
+            create_deck,
+            get_deck_invite_uri,
+            join_deck,
+            send_deck_message,
+            add_deck_channel,
+            update_deck_metadata,
+            delete_deck,
+            leave_deck,
+            load_decks,
+            load_deck_messages,
+            load_deck_members,
+            load_deck_banned_pubkeys,
+            load_deck_reactions,
+            set_member_role,
+            moderate_member,
+            delete_deck_message,
+            toggle_deck_reaction,
+            fetch_link_preview,
             init_node,
             send_packet,
             generate_new_identity,
@@ -633,4 +3120,431 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+fn resolve_headless_arg(flag: &str) -> Option<String> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == flag {
+            return args.next();
+        }
+        if let Some(val) = arg.strip_prefix(&format!("{flag}=")) {
+            return Some(val.to_string());
+        }
+    }
+    None
+}
+
+fn has_headless_flag(flag: &str) -> bool {
+    std::env::args().skip(1).any(|arg| arg == flag)
+}
+
+fn default_headless_vault_dir() -> std::path::PathBuf {
+    if let Some(dir) = resolve_headless_arg("--vault-dir")
+        .or_else(|| std::env::var("NULLPOINT_VAULT_DIR").ok())
+    {
+        return std::path::PathBuf::from(dir);
+    }
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        if !xdg.trim().is_empty() {
+            return std::path::PathBuf::from(xdg).join("com.nullpoint.desktop");
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            if !appdata.trim().is_empty() {
+                return std::path::PathBuf::from(appdata).join("com.nullpoint.desktop");
+            }
+        }
+        if let Ok(local_appdata) = std::env::var("LOCALAPPDATA") {
+            if !local_appdata.trim().is_empty() {
+                return std::path::PathBuf::from(local_appdata).join("com.nullpoint.desktop");
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return std::path::PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("com.nullpoint.desktop");
+        }
+    }
+    std::path::PathBuf::from(".nullpoint")
+}
+
+pub fn run_headless() {
+    let vault_dir = default_headless_vault_dir();
+    let db_path = vault_dir.join("vault.db");
+    println!("[HEADLESS] Opening NullPoint vault at {}", db_path.display());
+
+    let vault = Arc::new(
+        VaultState::new(db_path).expect("Failed to initialize NullPoint vault in headless mode"),
+    );
+
+    let password = std::env::var("NULLPOINT_VAULT_PASSWORD").unwrap_or_else(|_| {
+        eprint!("Enter vault master password: ");
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .expect("Failed to read vault password from stdin");
+        line.trim_end_matches(&['\r', '\n'][..]).to_string()
+    });
+
+    let profile = match vault.has_account().expect("Failed to inspect vault account") {
+        Some(_) => vault
+            .unlock_account(password)
+            .expect("Failed to unlock NullPoint vault in headless mode"),
+        None => {
+            let username = std::env::var("NULLPOINT_CREATE_USER")
+                .unwrap_or_else(|_| "nullpoint-host".to_string());
+            println!("[HEADLESS] No vault account found; creating '{}'", username);
+            let created = vault
+                .create_account(username, password)
+                .expect("Failed to create headless vault account");
+            println!("[HEADLESS] Recovery phrase (store offline safely):");
+            println!("  {}", created.recovery_phrase);
+            created.profile
+        }
+    };
+
+    println!(
+        "[HEADLESS] Unlocked identity: {} (ed25519_{})",
+        profile.account_tag, profile.public_key
+    );
+
+    let create_deck_name = resolve_headless_arg("--create-deck")
+        .or_else(|| std::env::var("NULLPOINT_CREATE_DECK").ok());
+    let create_ghost_mode = has_headless_flag("--ghost")
+        || matches!(std::env::var("NULLPOINT_GHOST").as_deref(), Ok("1" | "true"));
+
+    let rt = tokio::runtime::Runtime::new().expect("Failed to create headless Tokio runtime");
+    rt.block_on(async move {
+        let deck_state = Arc::new(DeckState::new());
+        let tor_client_holder: TorClientHolder = Arc::new(RwLock::new(None));
+
+        let existing_decks = vault.load_decks().unwrap_or_default();
+        let needs_ghost = existing_decks.iter().any(|d| d.transport_mode == "ghost")
+            || (create_deck_name.is_some() && create_ghost_mode);
+        let needs_live = existing_decks.iter().any(|d| d.transport_mode != "ghost")
+            || (create_deck_name.is_some() && !create_ghost_mode);
+
+        if needs_ghost {
+            println!("[HEADLESS] Bootstrapping Arti Tor client for Ghost Decks...");
+            let cache_dir = std::env::var("XDG_CACHE_HOME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|p| std::path::PathBuf::from(p).join("com.nullpoint.desktop"))
+                .or_else(|| {
+                    #[cfg(target_os = "windows")]
+                    {
+                        return std::env::var("LOCALAPPDATA")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|p| std::path::PathBuf::from(p).join("com.nullpoint.desktop").join("cache"));
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    None
+                })
+                .unwrap_or_else(|| vault_dir.join("cache"));
+            let tor_cfg = build_tor_client_config(&vault_dir, &cache_dir);
+            let client = TorClient::create_bootstrapped(tor_cfg)
+                .await
+                .expect("Failed to bootstrap Tor in headless mode");
+            {
+                let mut guard = tor_client_holder.write().await;
+                *guard = Some(client);
+            }
+            activate_ghost_decks_if_ready(
+                vault.clone(),
+                deck_state.clone(),
+                tor_client_holder.clone(),
+                None,
+            )
+            .await;
+        }
+
+        if needs_live {
+            let ep_id = start_iroh_if_unlocked(
+                vault.clone(),
+                deck_state.clone(),
+                Some(tor_client_holder.clone()),
+                None,
+            )
+            .await
+            .expect("Failed to start iroh endpoint in headless mode");
+            println!("[HEADLESS] iroh EndpointId: {}", ep_id);
+        }
+
+        if let Some(deck_name) = create_deck_name {
+            let deck_id = format!("deck_{}", random_hex_token(8));
+            let secret = random_hex_token(16);
+            let mode = if create_ghost_mode { "ghost" } else { "live" };
+            let host_ep = if mode == "ghost" {
+                start_ghost_deck_service(
+                    &deck_id,
+                    &tor_client_holder,
+                    vault.clone(),
+                    deck_state.clone(),
+                    None,
+                )
+                .await
+                .expect("Failed to launch Ghost Deck onion service in headless mode")
+            } else {
+                deck_state
+                    .current_endpoint_id()
+                    .await
+                    .expect("iroh endpoint missing")
+            };
+            let deck = vault
+                .save_deck(
+                    &deck_id,
+                    &deck_name,
+                    &host_ep,
+                    &secret,
+                    true,
+                    &["general".to_string(), "lobby".to_string()],
+                    mode,
+                )
+                .expect("Failed to create headless Deck");
+            let (owner_pubkey, owner_alias) = current_vault_actor(&vault);
+            if !owner_pubkey.is_empty() {
+                let _ = vault.upsert_deck_member(&deck.deck_id, &owner_pubkey, &owner_alias, "owner");
+            }
+            let addr_ticket = if deck.transport_mode == "live" {
+                deck_state.current_addr_ticket().await
+            } else {
+                None
+            };
+            let uri = format_deck_invite_uri(
+                &deck.transport_mode,
+                &deck.deck_id,
+                &host_ep,
+                &deck.invite_secret,
+                addr_ticket.as_deref(),
+            );
+            println!("[HEADLESS] Created {} Deck '{}' -> {}", mode.to_uppercase(), deck.name, uri);
+        }
+
+        if let Ok(decks) = vault.load_decks() {
+            let hosted: Vec<_> = decks.into_iter().filter(|d| d.is_host).collect();
+            if hosted.is_empty() {
+                println!("[HEADLESS] No hosted Decks yet. Pass --create-deck <name> [--ghost] to provision one.");
+            } else {
+                println!("[HEADLESS] Hosting {} Deck(s):", hosted.len());
+                let live_ticket = deck_state.current_addr_ticket().await;
+                for d in hosted {
+                    let ticket = if d.transport_mode == "live" {
+                        live_ticket.as_deref().or(d.host_addr_ticket.as_deref())
+                    } else {
+                        None
+                    };
+                    let uri = format_deck_invite_uri(
+                        &d.transport_mode,
+                        &d.deck_id,
+                        &d.host_endpoint_id,
+                        &d.invite_secret,
+                        ticket,
+                    );
+                    println!(
+                        "  - {} ({}) [{}] -> {}",
+                        d.name,
+                        d.transport_mode.to_uppercase(),
+                        d.channels.join(", "),
+                        uri
+                    );
+                }
+            }
+        }
+
+        println!("[HEADLESS] Press Ctrl+C to shut down.");
+        let _ = tokio::signal::ctrl_c().await;
+        println!("[HEADLESS] Shutting down cleanly.");
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn test_ssrf_private_ip_blocklist() {
+        assert!(is_disallowed_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+        assert!(is_disallowed_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
+        assert!(is_disallowed_ip(IpAddr::V4(Ipv4Addr::new(172, 16, 5, 4))));
+        assert!(is_disallowed_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+        assert!(is_disallowed_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))));
+        assert!(is_disallowed_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
+        assert!(is_disallowed_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(is_disallowed_ip(IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1))));
+        assert!(is_disallowed_ip(IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1))));
+
+        // Public IP should be allowed
+        assert!(!is_disallowed_ip(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))));
+    }
+
+    #[test]
+    fn test_validate_preview_url_blocks_local_and_private() {
+        let ok = url::Url::parse("https://example.com/article?id=1").unwrap();
+        assert_eq!(validate_preview_url(&ok).unwrap(), ("example.com".to_string(), 443));
+
+        for bad in [
+            "ftp://example.com",
+            "http://localhost:8080/secret",
+            "https://printer.local/admin",
+            "http://metadata.internal/latest",
+            "http://127.0.0.1/status",
+            "http://169.254.169.254/latest/meta-data",
+            "http://10.0.0.5/panel",
+        ] {
+            let parsed = url::Url::parse(bad).unwrap();
+            assert!(validate_preview_url(&parsed).is_err(), "expected block for {bad}");
+        }
+    }
+
+    #[test]
+    fn test_onion_status_is_published_waits_for_running_publisher() {
+        assert!(!onion_status_is_published(
+            "OnionServiceStatus { ipt_mgr: ComponentStatus { state: Running }, publisher: ComponentStatus { state: Shutdown } }"
+        ));
+        assert!(!onion_status_is_published(
+            "OnionServiceStatus { ipt_mgr: ComponentStatus { state: Running }, publisher: ComponentStatus { state: Recovering } }"
+        ));
+        assert!(!onion_status_is_published(
+            "OnionServiceStatus { ipt_mgr: ComponentStatus { state: Bootstrapping }, publisher: ComponentStatus { state: Shutdown } }"
+        ));
+        assert!(onion_status_is_published(
+            "OnionServiceStatus { ipt_mgr: ComponentStatus { state: Running }, publisher: ComponentStatus { state: Running } }"
+        ));
+        assert!(onion_status_is_published(
+            "OnionServiceStatus { ipt_mgr: ComponentStatus { state: DegradedReachable }, publisher: ComponentStatus { state: Running } }"
+        ));
+    }
+
+    #[test]
+    fn test_build_tor_client_config_creates_isolated_arti_dirs() {
+        let base = std::env::temp_dir().join(format!("nullpoint_arti_cfg_{}", rand::random::<u32>()));
+        let data_dir = base.join("data");
+        let cache_dir = base.join("cache");
+        let _cfg = build_tor_client_config(&data_dir, &cache_dir);
+        assert!(data_dir.join("arti_state").is_dir());
+        assert!(cache_dir.join("arti_cache").is_dir());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_udp_bind_falls_back_on_addr_in_use() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let blocker = UdpSocket::bind("0.0.0.0:0").await.expect("bind blocker");
+            let occupied_port = blocker.local_addr().expect("blocker addr").port();
+
+            let fallback = bind_udp_with_fallback(occupied_port)
+                .await
+                .expect("should fall back to ephemeral port on AddrInUse");
+            let fallback_port = fallback.local_addr().expect("fallback addr").port();
+
+            assert_ne!(fallback_port, 0);
+            assert_ne!(fallback_port, occupied_port);
+        });
+    }
+
+    #[test]
+    fn test_fetch_link_preview_fails_closed_without_tor() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let err = rt
+            .block_on(fetch_link_preview_with_client("https://example.com", None))
+            .expect_err("must fail closed without Tor client");
+        assert!(err.contains("Tor circuit still bootstrapping"));
+        assert!(err.contains("DNS/IP leak"));
+    }
+
+    #[test]
+    fn test_extract_opengraph_metadata() {
+        let html = r#"
+            <html><head>
+              <title>Fallback Title</title>
+              <meta property="og:title" content="NullPoint &amp; P2P" />
+              <meta property="og:description" content="Encrypted &quot;zero-server&quot; chat" />
+              <meta property="og:site_name" content="NullPoint" />
+            </head></html>
+        "#;
+        let preview = extract_opengraph_metadata("https://example.com", html);
+        assert_eq!(preview.title.as_deref(), Some("NullPoint & P2P"));
+        assert_eq!(
+            preview.description.as_deref(),
+            Some("Encrypted \"zero-server\" chat")
+        );
+        assert_eq!(preview.site_name.as_deref(), Some("NullPoint"));
+    }
+
+    #[test]
+    fn test_deterministic_hsid_derivation() {
+        let seed_a = [11u8; 32];
+        let seed_b = [22u8; 32];
+
+        let (_kp1, onion1) = derive_deterministic_hsid_keypair(&seed_a);
+        let (_kp2, onion2) = derive_deterministic_hsid_keypair(&seed_a);
+        let (_kp3, onion3) = derive_deterministic_hsid_keypair(&seed_b);
+
+        assert_eq!(onion1, onion2);
+        assert!(onion1.ends_with(".onion"));
+        assert_eq!(onion1.len(), 62); // 56-char base32 + ".onion"
+        assert_ne!(onion1, onion3);
+    }
+
+    #[test]
+    fn test_handshake_sign_and_verify() {
+        let seed = [33u8; 32];
+        let sk = SigningKey::from_bytes(&seed);
+        let pubkey = format!("ed25519_{}", B64.encode(sk.verifying_key().to_bytes()));
+        let sig = sign_handshake_packet(
+            &seed,
+            "friend_request",
+            "req_1",
+            &pubkey,
+            "alice",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion",
+            "ed25519_bob",
+            1_800_000_000,
+        );
+
+        assert!(verify_handshake_packet(
+            "friend_request",
+            "req_1",
+            &pubkey,
+            "alice",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion",
+            "ed25519_bob",
+            1_800_000_000,
+            &sig,
+        )
+        .is_ok());
+
+        // Tampering with sender_addr or missing signature must fail
+        assert!(verify_handshake_packet(
+            "friend_request",
+            "req_1",
+            &pubkey,
+            "alice",
+            "evil.onion",
+            "ed25519_bob",
+            1_800_000_000,
+            &sig,
+        )
+        .is_err());
+        assert!(verify_handshake_packet(
+            "friend_request",
+            "req_1",
+            &pubkey,
+            "alice",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion",
+            "ed25519_bob",
+            1_800_000_000,
+            "",
+        )
+        .is_err());
+    }
 }

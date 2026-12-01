@@ -2,5 +2,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    discord_p2p_lib::run()
+    if std::env::args().any(|arg| arg == "--headless") {
+        discord_p2p_lib::run_headless();
+    } else {
+        discord_p2p_lib::run();
+    }
 }
