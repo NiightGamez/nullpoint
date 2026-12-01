@@ -2,7 +2,7 @@
   <img src="public/nullpoint-icon.png" alt="NullPoint Emblem" width="128" height="128" />
   <h1>NullPoint</h1>
   <p><strong>Zero-server, privacy-first P2P communication platform powered by embedded Tor v3 (<code>arti</code>), <code>iroh</code> QUIC, and a local Argon2id + ChaCha20-Poly1305 cryptographic vault.</strong></p>
-  <p><em>Current Release: v0.2.1 • License: AGPL-3.0-or-later</em></p>
+  <p><em>Current Release: v0.2.2 • License: AGPL-3.0-or-later</em></p>
 </div>
 
 ---
@@ -32,7 +32,7 @@ NullPoint is a cross-platform (**Linux & Windows**) decentralized chat and commu
 
 ---
 
-## Working Features (v0.2.1)
+## Working Features (v0.2.2)
 
 ### Identity, Vault & Recovery
 - [x] **Argon2id + ChaCha20-Poly1305 Local Vault (`vault.db`):** Bundled SQLite vault (`rusqlite`) storing your Ed25519 identity, contacts, channels, messages, and outbox encrypted at rest.
@@ -58,7 +58,7 @@ NullPoint is a cross-platform (**Linux & Windows**) decentralized chat and commu
 ### Desktop Experience, Cross-Platform & Diagnostics
 - [x] **Background System Tray & Autostart:** Native tray icon ("Open NullPoint" / "Quit NullPoint"), close-to-tray persistence so Tor hidden services stay online, `--minimized` tray startup flag, and OS login autostart toggle (`tauri-plugin-autostart`).
 - [x] **Cross-Platform Linux & Windows Support:** Linux XDG desktop/hicolor integration + `.AppImage`/`.deb` bundles alongside native Windows support (`WebView2`, Windows Credential Manager via `windows-native-keyring-store`, `%APPDATA%`/`%LOCALAPPDATA%` paths, and `.exe` NSIS installer via GitHub Actions).
-- [x] **Obsidian Cyberdeck UI:** Custom NullPoint circular emblem across window/taskbar, system tray, loading splash, login/vault unlock screen, and header; native OS notifications with DND/keyword filters; verified `[DEV]` badge pinning; dynamic version telemetry (`v0.2.1`); and multi-instance local testing (`PORT` env + ephemeral UDP bind fallback).
+- [x] **Obsidian Cyberdeck UI:** Custom NullPoint circular emblem across window/taskbar, system tray, loading splash, login/vault unlock screen, and header; native OS notifications with DND/keyword filters; verified `[DEV]` badge pinning; dynamic version telemetry (`v0.2.2`); and multi-instance local testing (`PORT` env + ephemeral UDP bind fallback).
 
 ---
 
