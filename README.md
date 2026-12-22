@@ -2,7 +2,7 @@
   <img src="public/nullpoint-icon.png" alt="NullPoint Emblem" width="128" height="128" />
   <h1>NullPoint</h1>
   <p><strong>Zero-server, metadata-resistant P2P communication platform powered by embedded Tor v3 (<code>arti</code>), <code>iroh</code> QUIC, and a local Argon2id + ChaCha20-Poly1305 cryptographic vault.</strong></p>
-  <p><em>Current Release: v0.2.2 • License: AGPL-3.0-or-later</em></p>
+  <p><em>Current Release: v0.2.2 • License: AGPL-3.0-or-later</em></p> [![Build Linux & Windows](https://github.com/NiightGamez/nullpoint/actions/workflows/ci-build.yml/badge.svg)](https://github.com/NiightGamez/nullpoint/actions/workflows/ci-build.yml)
 </div>
 
 ---
