@@ -1,7 +1,168 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useId } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
+import { QRCodeSVG } from "qrcode.react";
+import SettingsModal, { type SettingsTabId } from "./components/SettingsModal";
+import {
+  loadNullPointSettings,
+  saveNullPointSettings,
+  type NullPointSettings,
+} from "./settings";
+import { playEventSound } from "./audio/sounds";
+
+function NullPointLogo({ className = "w-8 h-8" }: { className?: string }) {
+  const uid = useId().replace(/:/g, "");
+  const bgId = `np-bg-${uid}`;
+  const ringId = `np-ring-${uid}`;
+  const rimId = `np-rim-${uid}`;
+  const glowId = `np-glow-${uid}`;
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox="0 0 1024 1024"
+      className={className}
+      aria-label="NullPoint"
+      role="img"
+    >
+      <defs>
+        <linearGradient id={bgId} x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stopColor="#090c12" />
+          <stop offset="50%" stopColor="#050608" />
+          <stop offset="100%" stopColor="#030406" />
+        </linearGradient>
+        <linearGradient id={ringId} x1="15%" y1="85%" x2="85%" y2="15%">
+          <stop offset="0%" stopColor="#10b981" />
+          <stop offset="52%" stopColor="#06b6d4" />
+          <stop offset="100%" stopColor="#22d3ee" />
+        </linearGradient>
+        <linearGradient id={rimId} x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stopColor="#06b6d4" stopOpacity="0.45" />
+          <stop offset="50%" stopColor="#8b5cf6" stopOpacity="0.22" />
+          <stop offset="100%" stopColor="#10b981" stopOpacity="0.35" />
+        </linearGradient>
+        <radialGradient id={glowId} cx="50%" cy="50%" r="50%">
+          <stop offset="0%" stopColor="#ecfeff" stopOpacity="0.95" />
+          <stop offset="22%" stopColor="#22d3ee" stopOpacity="0.55" />
+          <stop offset="55%" stopColor="#06b6d4" stopOpacity="0.16" />
+          <stop offset="100%" stopColor="#050608" stopOpacity="0" />
+        </radialGradient>
+      </defs>
+      <rect x="24" y="24" width="976" height="976" rx="220" ry="220" fill={`url(#${bgId})`} />
+      <rect
+        x="24"
+        y="24"
+        width="976"
+        height="976"
+        rx="220"
+        ry="220"
+        fill="none"
+        stroke={`url(#${rimId})`}
+        strokeWidth="10"
+      />
+      <g stroke="#8b5cf6" strokeLinecap="round">
+        <line x1="512" y1="112" x2="512" y2="176" strokeWidth="22" opacity="0.95" />
+        <line x1="512" y1="848" x2="512" y2="912" strokeWidth="22" opacity="0.95" />
+        <line x1="112" y1="512" x2="176" y2="512" strokeWidth="22" opacity="0.95" />
+        <line x1="848" y1="512" x2="912" y2="512" strokeWidth="22" opacity="0.95" />
+        <line x1="229" y1="229" x2="269" y2="269" strokeWidth="14" opacity="0.72" />
+        <line x1="229" y1="795" x2="269" y2="755" strokeWidth="14" opacity="0.72" />
+        <line x1="795" y1="795" x2="755" y2="755" strokeWidth="14" opacity="0.72" />
+      </g>
+      <path
+        d="M 600.4 240.0 A 286 286 0 1 0 791.7 452.5"
+        fill="none"
+        stroke={`url(#${ringId})`}
+        strokeWidth="68"
+        strokeLinecap="round"
+      />
+      <circle
+        cx="512"
+        cy="512"
+        r="182"
+        fill="none"
+        stroke="#06b6d4"
+        strokeWidth="12"
+        strokeDasharray="48 28 14 28"
+        strokeLinecap="round"
+        opacity="0.5"
+      />
+      <line
+        x1="646"
+        y1="378"
+        x2="788"
+        y2="236"
+        stroke="#8b5cf6"
+        strokeWidth="16"
+        strokeLinecap="round"
+        opacity="0.88"
+      />
+      <circle cx="798" cy="226" r="18" fill="#10b981" />
+      <circle cx="512" cy="512" r="130" fill={`url(#${glowId})`} />
+      <circle cx="512" cy="512" r="52" fill="#06b6d4" opacity="0.32" />
+      <circle cx="512" cy="512" r="36" fill="#ecfeff" />
+    </svg>
+  );
+}
+
+interface DeviceLinkReceiverInfo {
+  session_id: string;
+  link_uri: string;
+  transport: "tor" | "loopback";
+  expires_at_ms: number;
+}
+
+interface DeviceLinkSasInfo {
+  session_id: string;
+  sas_code: string;
+  peer_endpoint: string;
+  transport: "tor" | "loopback";
+  expires_at_ms: number;
+}
+
+interface DeviceLinkSasEvent {
+  session_id: string;
+  sas_code: string;
+  expires_at_ms: number;
+}
+
+interface DeviceLinkBundleReceivedEvent {
+  session_id: string;
+  username: string;
+  account_tag: string;
+  contacts_count: number;
+  messages_count: number;
+  decks_count: number;
+}
+
+interface VoiceParticipant {
+  pubkey: string;
+  alias: string;
+  channel: string;
+  muted: boolean;
+  deafened: boolean;
+}
+
+interface VoiceSessionInfo {
+  deck_id: string;
+  channel: string;
+  muted: boolean;
+  deafened: boolean;
+  participants: VoiceParticipant[];
+}
+
+interface VoiceRosterEvent {
+  deck_id: string;
+  participants: VoiceParticipant[];
+}
+
+interface VoiceAudioFrameEvent {
+  deck_id: string;
+  channel: string;
+  sender_pubkey: string;
+  pcm_b64: string;
+  level: number;
+}
 
 export type UserStatus = "online" | "idle" | "dnd" | "invisible";
 
@@ -309,8 +470,8 @@ function formatMessageTimestamp(ts: string | number): string {
 export default function App() {
   // Cryptographic Root of Trust for Developer Badge
   const VERIFIED_DEV_KEYS = new Set([
-    "ed25519_dsAtuLsqvCN2DcEKPrVNfSt5rGx0xAFUq6fDKNs0G3M=",
-    "dsAtuLsqvCN2DcEKPrVNfSt5rGx0xAFUq6fDKNs0G3M=",
+    "ed25519_5kI73IK1HJEST4iRiDUXjsN3sFMRJ2+9FIwuQc4PsnI=",
+    "5kI73IK1HJEST4iRiDUXjsN3sFMRJ2+9FIwuQc4PsnI=",
   ]);
 
   const renderDevBadge = (senderPubkey?: string) => {
@@ -341,7 +502,30 @@ export default function App() {
   const [toasts, setToasts] = useState<InAppToast[]>([]);
   const [vaultChecked, setVaultChecked] = useState<boolean>(false);
   const [showAuthModal, setShowAuthModal] = useState<boolean>(false);
-  const [authTab, setAuthTab] = useState<"unlock" | "new" | "import">("new");
+  const [authTab, setAuthTab] = useState<"unlock" | "new" | "import" | "link">("new");
+  const [linkReceiver, setLinkReceiver] = useState<DeviceLinkReceiverInfo | null>(null);
+  const [linkReceiverSas, setLinkReceiverSas] = useState<string | null>(null);
+  const [linkReceiverBundle, setLinkReceiverBundle] =
+    useState<DeviceLinkBundleReceivedEvent | null>(null);
+  const [linkReceiverBusy, setLinkReceiverBusy] = useState(false);
+  const [linkReceiverError, setLinkReceiverError] = useState("");
+  const [linkReceiverCopied, setLinkReceiverCopied] = useState(false);
+  const [linkLocalPassword, setLinkLocalPassword] = useState("");
+  const [linkLocalPasswordConfirm, setLinkLocalPasswordConfirm] = useState("");
+  const [linkNowMs, setLinkNowMs] = useState(() => Date.now());
+  const [senderLinkUriInput, setSenderLinkUriInput] = useState("");
+  const [senderLinkSasInfo, setSenderLinkSasInfo] = useState<DeviceLinkSasInfo | null>(null);
+  const [senderLinkBusy, setSenderLinkBusy] = useState(false);
+  const [senderLinkError, setSenderLinkError] = useState("");
+  const [senderLinkDone, setSenderLinkDone] = useState(false);
+  const [voiceSession, setVoiceSession] = useState<VoiceSessionInfo | null>(null);
+  const [voiceRosters, setVoiceRosters] = useState<Record<string, VoiceParticipant[]>>({});
+  const [speakingPeers, setSpeakingPeers] = useState<Record<string, number>>({});
+  const [voiceMicError, setVoiceMicError] = useState("");
+  const voiceAudioCtxRef = useRef<AudioContext | null>(null);
+  const voiceNextPlayTimeRef = useRef<number>(0);
+  const voiceMutedRef = useRef<boolean>(false);
+  const voiceDeafenedRef = useRef<boolean>(false);
   const [existingProfile, setExistingProfile] = useState<VaultProfile | null>(null);
   const [usernameInput, setUsernameInput] = useState("");
   const [passwordInput, setPasswordInput] = useState("");
@@ -357,6 +541,12 @@ export default function App() {
   const [savedBackupPath, setSavedBackupPath] = useState<string | null>(null);
   const [showPhraseWords, setShowPhraseWords] = useState(false);
   const [showExportModal, setShowExportModal] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTabId>("account");
+  const [showTorPopover, setShowTorPopover] = useState(false);
+  const [appPrefs, setAppPrefs] = useState<NullPointSettings>(() => loadNullPointSettings());
+  const appPrefsRef = useRef<NullPointSettings>(appPrefs);
+  const pttHeldRef = useRef<boolean>(false);
+  const voiceRostersRef = useRef<Record<string, VoiceParticipant[]>>({});
 
   // Navigation: "deck" (home telemetry dashboard), "dm" (direct peer stream), "server" (iroh Deck channel)
   const [navMode, setNavMode] = useState<"deck" | "dm" | "server">("deck");
@@ -491,6 +681,307 @@ export default function App() {
       }
     }
   }, []);
+
+  // Listen for ephemeral device linking events even before vault unlock
+  useEffect(() => {
+    if (!isTauri) return;
+    let active = true;
+    const unsubs: Array<() => void> = [];
+    (async () => {
+      const u1 = await listen<DeviceLinkSasEvent>("device_link_sas_ready", (ev) => {
+        if (!active) return;
+        setLinkReceiverSas(ev.payload.sas_code);
+      });
+      const u2 = await listen<DeviceLinkBundleReceivedEvent>(
+        "device_link_bundle_received",
+        (ev) => {
+          if (!active) return;
+          setLinkReceiverBundle(ev.payload);
+        }
+      );
+      unsubs.push(u1, u2);
+    })();
+    return () => {
+      active = false;
+      unsubs.forEach((fn) => fn());
+    };
+  }, []);
+
+  // Tick countdown clock while a pairing session is displayed
+  useEffect(() => {
+    const hasActive = Boolean(
+      (authTab === "link" && linkReceiver && !linkReceiverBundle) ||
+        (showExportModal && settingsTab === "linking" && senderLinkSasInfo && !senderLinkDone)
+    );
+    if (!hasActive) return;
+    const id = setInterval(() => setLinkNowMs(Date.now()), 500);
+    return () => clearInterval(id);
+  }, [authTab, linkReceiver, linkReceiverBundle, showExportModal, settingsTab, senderLinkSasInfo, senderLinkDone]);
+
+  // Clear expired speaking ring indicators smoothly
+  useEffect(() => {
+    if (Object.keys(speakingPeers).length === 0) return;
+    const id = setInterval(() => {
+      const now = Date.now();
+      setSpeakingPeers((prev) => {
+        let changed = false;
+        const next: Record<string, number> = {};
+        for (const [k, exp] of Object.entries(prev)) {
+          if (exp > now) next[k] = exp;
+          else changed = true;
+        }
+        return changed ? next : prev;
+      });
+    }, 200);
+    return () => clearInterval(id);
+  }, [Object.keys(speakingPeers).length]);
+
+  // Keep refs synced for Web Audio capture callback & persist nullpoint_settings
+  useEffect(() => {
+    voiceMutedRef.current = Boolean(voiceSession?.muted);
+    voiceDeafenedRef.current = Boolean(voiceSession?.deafened);
+  }, [voiceSession]);
+
+  useEffect(() => {
+    appPrefsRef.current = appPrefs;
+    saveNullPointSettings(appPrefs);
+  }, [appPrefs]);
+
+  useEffect(() => {
+    voiceRostersRef.current = voiceRosters;
+  }, [voiceRosters]);
+
+  // Sync notification preferences & DND state to Rust native notification filter
+  useEffect(() => {
+    if (!isTauri) return;
+    invoke("update_notification_filters", {
+      settings: {
+        user_status: userStatus,
+        blocked_pubkeys: [],
+        muted_dm_pubkeys: [],
+        muted_servers: [],
+        muted_channels: [],
+        desktop_enabled: appPrefs.notifications.desktopEnabled,
+        dm_enabled: appPrefs.notifications.dmEnabled,
+        friend_request_enabled: appPrefs.notifications.friendRequestEnabled,
+        deck_mention_enabled: appPrefs.notifications.deckMentionEnabled,
+      },
+    }).catch(() => {});
+  }, [
+    userStatus,
+    appPrefs.notifications.desktopEnabled,
+    appPrefs.notifications.dmEnabled,
+    appPrefs.notifications.friendRequestEnabled,
+    appPrefs.notifications.deckMentionEnabled,
+  ]);
+
+  // Track Push-to-Talk key hold state
+  useEffect(() => {
+    if (!voiceSession || appPrefs.audio.inputMode !== "ptt") {
+      pttHeldRef.current = false;
+      return;
+    }
+    const targetCode = appPrefs.audio.pttKey || "Space";
+    const isTypingTarget = (el: EventTarget | null) => {
+      if (!(el instanceof HTMLElement)) return false;
+      const tag = el.tagName;
+      return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable;
+    };
+    const onDown = (e: KeyboardEvent) => {
+      if (isTypingTarget(e.target)) return;
+      if (e.code === targetCode) pttHeldRef.current = true;
+    };
+    const onUp = (e: KeyboardEvent) => {
+      if (e.code === targetCode) pttHeldRef.current = false;
+    };
+    const onBlur = () => {
+      pttHeldRef.current = false;
+    };
+    window.addEventListener("keydown", onDown);
+    window.addEventListener("keyup", onUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      pttHeldRef.current = false;
+      window.removeEventListener("keydown", onDown);
+      window.removeEventListener("keyup", onUp);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [voiceSession, appPrefs.audio.inputMode, appPrefs.audio.pttKey]);
+
+  // Listen for Live Deck voice roster & encrypted audio frames
+  useEffect(() => {
+    if (!isTauri) return;
+    let active = true;
+    const unsubs: Array<() => void> = [];
+    (async () => {
+      const u1 = await listen<VoiceRosterEvent>("voice_roster_updated", (ev) => {
+        if (!active) return;
+        const prevCount = (voiceRostersRef.current[ev.payload.deck_id] || []).length;
+        const nextCount = ev.payload.participants.length;
+        if (nextCount > prevCount) {
+          playEventSound("voice_join", appPrefsRef.current, statusRef.current);
+        } else if (nextCount < prevCount) {
+          playEventSound("voice_leave", appPrefsRef.current, statusRef.current);
+        }
+        setVoiceRosters((prev) => ({
+          ...prev,
+          [ev.payload.deck_id]: ev.payload.participants,
+        }));
+        setVoiceSession((prev) =>
+          prev && prev.deck_id === ev.payload.deck_id
+            ? { ...prev, participants: ev.payload.participants }
+            : prev
+        );
+      });
+      const u2 = await listen<VoiceAudioFrameEvent>("voice_audio_frame", (ev) => {
+        if (!active || voiceDeafenedRef.current) return;
+        const { sender_pubkey, pcm_b64, level } = ev.payload;
+        if (level >= 8) {
+          setSpeakingPeers((prev) => ({
+            ...prev,
+            [sender_pubkey]: Date.now() + 450,
+          }));
+        }
+        try {
+          let ctx = voiceAudioCtxRef.current;
+          if (!ctx) {
+            ctx = new AudioContext({ sampleRate: 16000 });
+            voiceAudioCtxRef.current = ctx;
+            voiceNextPlayTimeRef.current = ctx.currentTime;
+          }
+          const outId = appPrefsRef.current.audio.outputDeviceId;
+          if (outId && typeof (ctx as unknown as { setSinkId?: (id: string) => Promise<void> }).setSinkId === "function") {
+            (ctx as unknown as { setSinkId: (id: string) => Promise<void> }).setSinkId(outId).catch(() => {});
+          }
+          if (ctx.state === "suspended") {
+            ctx.resume().catch(() => {});
+          }
+          const bin = atob(pcm_b64);
+          const samples = Math.floor(bin.length / 2);
+          if (samples === 0) return;
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          const view = new DataView(bytes.buffer);
+          const buffer = ctx.createBuffer(1, samples, 16000);
+          const chData = buffer.getChannelData(0);
+          for (let i = 0; i < samples; i++) {
+            chData[i] = view.getInt16(i * 2, true) / 32768;
+          }
+          const src = ctx.createBufferSource();
+          src.buffer = buffer;
+          const gainNode = ctx.createGain();
+          gainNode.gain.value = appPrefsRef.current.audio.outputVolume / 100;
+          src.connect(gainNode);
+          gainNode.connect(ctx.destination);
+          const startAt = Math.max(ctx.currentTime + 0.01, voiceNextPlayTimeRef.current);
+          src.start(startAt);
+          voiceNextPlayTimeRef.current = startAt + buffer.duration;
+        } catch {
+          // ignore malformed audio frame
+        }
+      });
+      unsubs.push(u1, u2);
+    })();
+    return () => {
+      active = false;
+      unsubs.forEach((fn) => fn());
+    };
+  }, []);
+
+  // Capture microphone PCM16 (16kHz mono, 20ms / 320 samples) while joined to a Live Deck voice channel
+  useEffect(() => {
+    if (!isTauri || !voiceSession) return;
+    let cancelled = false;
+    let stream: MediaStream | null = null;
+    let captureCtx: AudioContext | null = null;
+    let processor: ScriptProcessorNode | null = null;
+    let pending: number[] = [];
+    const myPub = account?.pubkey || "";
+
+    (async () => {
+      try {
+        setVoiceMicError("");
+        const audioConstraint: MediaTrackConstraints = {
+          echoCancellation: appPrefsRef.current.audio.echoCancellation,
+          noiseSuppression: appPrefsRef.current.audio.noiseSuppression,
+          autoGainControl: appPrefsRef.current.audio.autoGainControl,
+        };
+        if (appPrefsRef.current.audio.inputDeviceId) {
+          audioConstraint.deviceId = { exact: appPrefsRef.current.audio.inputDeviceId };
+        }
+        stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint });
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        captureCtx = new AudioContext();
+        const inputRate = captureCtx.sampleRate;
+        const source = captureCtx.createMediaStreamSource(stream);
+        processor = captureCtx.createScriptProcessor(1024, 1, 1);
+        const ratio = inputRate / 16000;
+        processor.onaudioprocess = (ev) => {
+          if (cancelled || voiceMutedRef.current || voiceDeafenedRef.current) return;
+          const prefs = appPrefsRef.current.audio;
+          if (prefs.inputMode === "ptt" && !pttHeldRef.current) return;
+          const inGain = prefs.inputVolume / 100;
+          const input = ev.inputBuffer.getChannelData(0);
+          for (let i = 0; i < input.length; i += ratio) {
+            const idx = Math.floor(i);
+            if (idx < input.length) pending.push(input[idx] * inGain);
+          }
+          while (pending.length >= 320) {
+            const frame = pending.splice(0, 320);
+            const pcmBuf = new ArrayBuffer(640);
+            const view = new DataView(pcmBuf);
+            let sumSq = 0;
+            for (let j = 0; j < 320; j++) {
+              const s = Math.max(-1, Math.min(1, frame[j]));
+              sumSq += s * s;
+              view.setInt16(j * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+            }
+            const rms = Math.sqrt(sumSq / 320);
+            const level = Math.min(100, Math.round(rms * 350));
+            if (prefs.inputMode === "vad" && level < prefs.vadThreshold) continue;
+            if (myPub && level >= 8) {
+              setSpeakingPeers((prev) => ({
+                ...prev,
+                [myPub]: Date.now() + 450,
+              }));
+            }
+            const bytes = new Uint8Array(pcmBuf);
+            let bin = "";
+            for (let j = 0; j < bytes.length; j++) bin += String.fromCharCode(bytes[j]);
+            invoke("send_voice_audio_frame", { pcmB64: btoa(bin), level }).catch(() => {});
+          }
+        };
+        source.connect(processor);
+        processor.connect(captureCtx.destination);
+      } catch {
+        if (!cancelled) {
+          setVoiceMicError("Mic unavailable — listen-only mode.");
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      try {
+        processor?.disconnect();
+        captureCtx?.close().catch(() => {});
+        stream?.getTracks().forEach((t) => t.stop());
+      } catch {
+        // ignore teardown errors
+      }
+    };
+  }, [
+    voiceSession?.deck_id,
+    voiceSession?.channel,
+    account?.pubkey,
+    appPrefs.audio.inputDeviceId,
+    appPrefs.audio.noiseSuppression,
+    appPrefs.audio.echoCancellation,
+    appPrefs.audio.autoGainControl,
+  ]);
 
   // Persist contacts in browser-only preview mode (Tauri uses encrypted vault.db)
   useEffect(() => {
@@ -718,6 +1209,12 @@ export default function App() {
             activeChannelRef.current === msg.channel;
 
           if (!isViewing && statusRef.current !== "dnd" && msg.sender_pubkey !== account.pubkey) {
+            const isMention =
+              Boolean(account.username) &&
+              msg.content.toLowerCase().includes(`@${account.username.toLowerCase()}`);
+            if (isMention) {
+              playEventSound("deck_mention", appPrefsRef.current, statusRef.current);
+            }
             setUnreads((prev) => ({
               ...prev,
               [`deck:${msg.deck_id}:${msg.channel}`]:
@@ -932,6 +1429,7 @@ export default function App() {
               body: `Signed request from ${packet.sender_addr.slice(0, 18)}...`,
               kind: "dm",
             });
+            playEventSound("friend_request", appPrefsRef.current, statusRef.current);
             return;
           }
 
@@ -969,6 +1467,9 @@ export default function App() {
           });
 
           if (packet.kind === "dm") {
+            if (packet.sender_pubkey !== account.pubkey) {
+              playEventSound("dm", appPrefsRef.current, statusRef.current);
+            }
             setContacts((prev) => {
               const exists = prev.some(
                 (c) => c.pubkey === packet.sender_pubkey || (!c.pubkey && c.alias === packet.sender_alias)
@@ -1166,6 +1667,173 @@ export default function App() {
       setAuthError(err.toString());
     } finally {
       setAuthBusy(false);
+    }
+  };
+
+  const handleStartLinkReceiver = async () => {
+    setLinkReceiverError("");
+    setLinkReceiverSas(null);
+    setLinkReceiverBundle(null);
+    setLinkReceiverCopied(false);
+    setLinkLocalPassword("");
+    setLinkLocalPasswordConfirm("");
+    if (!isTauri) {
+      setLinkReceiverError("Device linking requires the desktop NullPoint runtime.");
+      return;
+    }
+    setLinkReceiverBusy(true);
+    try {
+      const info = await invoke<DeviceLinkReceiverInfo>("start_device_link_receiver");
+      setLinkReceiver(info);
+      setLinkNowMs(Date.now());
+    } catch (err: any) {
+      setLinkReceiverError(err.toString());
+    } finally {
+      setLinkReceiverBusy(false);
+    }
+  };
+
+  const handleFinalizeLinkedVault = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLinkReceiverError("");
+    if (linkLocalPassword.length < 10) {
+      setLinkReceiverError("Local master password must be at least 10 characters.");
+      return;
+    }
+    if (linkLocalPassword !== linkLocalPasswordConfirm) {
+      setLinkReceiverError("Passwords do not match.");
+      return;
+    }
+    setLinkReceiverBusy(true);
+    try {
+      const profile = await invoke<VaultProfile>("finalize_linked_vault", {
+        localPassword: linkLocalPassword,
+      });
+      await invoke("set_keyring_remember", {
+        username: profile.username,
+        password: linkLocalPassword,
+        remember: rememberOnDevice,
+      }).catch(() => {});
+      setAccount({
+        username: profile.username,
+        secret_key: "[LOCKED_IN_RUST_VAULT]",
+        pubkey: profile.public_key.startsWith("ed25519_")
+          ? profile.public_key
+          : `ed25519_${profile.public_key}`,
+        account_tag: profile.account_tag,
+      });
+      setLinkReceiver(null);
+      setLinkReceiverSas(null);
+      setLinkReceiverBundle(null);
+      setLinkLocalPassword("");
+      setLinkLocalPasswordConfirm("");
+      setShowAuthModal(false);
+      pushToast({
+        title: "DEVICE LINKED",
+        body: `Synced encrypted vault for ${profile.account_tag}.`,
+        kind: "dm",
+      });
+    } catch (err: any) {
+      setLinkReceiverError(err.toString());
+    } finally {
+      setLinkReceiverBusy(false);
+    }
+  };
+
+  const handleInitiateSenderLink = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSenderLinkError("");
+    setSenderLinkDone(false);
+    if (!senderLinkUriInput.trim()) return;
+    setSenderLinkBusy(true);
+    try {
+      const info = await invoke<DeviceLinkSasInfo>("initiate_device_link_sender", {
+        linkUri: senderLinkUriInput.trim(),
+      });
+      setSenderLinkSasInfo(info);
+      setLinkNowMs(Date.now());
+    } catch (err: any) {
+      setSenderLinkError(err.toString());
+    } finally {
+      setSenderLinkBusy(false);
+    }
+  };
+
+  const handleConfirmSenderTransfer = async () => {
+    setSenderLinkError("");
+    setSenderLinkBusy(true);
+    try {
+      await invoke("confirm_device_link_transfer");
+      setSenderLinkDone(true);
+      pushToast({
+        title: "VAULT TRANSFERRED",
+        body: "Encrypted identity & history sent to new device.",
+        kind: "dm",
+      });
+    } catch (err: any) {
+      setSenderLinkError(err.toString());
+    } finally {
+      setSenderLinkBusy(false);
+    }
+  };
+
+  const handleJoinVoice = async (deckId: string, channel: string) => {
+    if (!isTauri) return;
+    try {
+      const info = await invoke<VoiceSessionInfo>("join_voice_channel", {
+        deckId,
+        channel,
+      });
+      setVoiceSession(info);
+      setVoiceRosters((prev) => ({ ...prev, [deckId]: info.participants }));
+      pushToast({
+        title: "VOICE CONNECTED (E2EE)",
+        body: `Joined #${channel} over iroh QUIC datagrams.`,
+        kind: "server",
+        roomId: deckId,
+        targetId: channel,
+      });
+    } catch (err: any) {
+      pushToast({
+        title: "VOICE BLOCKED",
+        body: err.toString(),
+        kind: "server",
+      });
+    }
+  };
+
+  const handleLeaveVoice = async () => {
+    if (!isTauri) return;
+    try {
+      await invoke("leave_voice_channel");
+    } catch {
+      // ignore
+    }
+    setVoiceSession(null);
+    setVoiceMicError("");
+  };
+
+  const handleToggleVoiceMute = async () => {
+    if (!voiceSession) return;
+    try {
+      const info = await invoke<VoiceSessionInfo>("set_voice_mute", {
+        muted: !voiceSession.muted,
+      });
+      setVoiceSession(info);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleToggleVoiceDeafen = async () => {
+    if (!voiceSession) return;
+    try {
+      const info = await invoke<VoiceSessionInfo>("set_voice_deafen", {
+        deafened: !voiceSession.deafened,
+      });
+      setVoiceSession(info);
+    } catch {
+      // ignore
     }
   };
 
@@ -1921,89 +2589,117 @@ export default function App() {
         ))}
       </div>
 
-      {/* TOP OBSIDIAN TELEMETRY BAR */}
-      <header className="h-12 flex-shrink-0 px-4 flex items-center justify-between border-b border-white/[0.07] bg-[#080a0f]/80 backdrop-blur-md z-20">
-        {/* Left: Brand & Tor Circuit Status */}
-        <div className="flex items-center gap-4">
+      {/* TOP MINIMAL HEADER */}
+      <header className="relative h-12 flex-shrink-0 px-4 flex items-center justify-between border-b border-white/[0.07] bg-[#080a0f]/85 backdrop-blur-md z-20">
+        {/* Left: Brand & Compact Clickable Tor Status Pill */}
+        <div className="flex items-center gap-3">
           <button
             onClick={() => setNavMode("deck")}
             className="flex items-center gap-2.5 group cursor-pointer"
           >
-            <img
-              src="/nullpoint-icon.png"
-              alt="NullPoint"
-              className="w-8 h-8 rounded-full object-contain drop-shadow-[0_0_10px_rgba(6,182,212,0.45)] group-hover:scale-105 transition-transform"
-            />
-            <div className="flex flex-col text-left">
-              <div className="flex items-center gap-1.5">
-                <span className="text-xs font-mono font-bold tracking-widest text-white uppercase">
-                  NULLPOINT
-                </span>
-                <span className="text-[10px] font-mono text-cyan-400/80 bg-cyan-950/60 px-1.5 py-0.2 rounded border border-cyan-500/20">
-                  v{appVersion}
-                </span>
-              </div>
-            </div>
+            <NullPointLogo className="w-7 h-7 drop-shadow-[0_0_8px_rgba(6,182,212,0.4)] group-hover:scale-105 transition-transform flex-shrink-0" />
+            <span className="text-xs font-mono font-bold tracking-widest text-white uppercase">
+              NULLPOINT
+            </span>
           </button>
 
-          <div className="h-4 w-[1px] bg-white/[0.08]" />
-
-          {/* Live Arti / Tor Status Pill */}
-          <div className="flex items-center gap-2 px-2.5 py-1 rounded bg-white/[0.03] border border-white/[0.07] text-[11px] font-mono">
-            <span
-              className={`w-2 h-2 rounded-full ${
-                isTorOnline
-                  ? "bg-emerald-400 shadow-[0_0_8px_#34d399]"
-                  : "bg-amber-400 animate-pulse"
-              }`}
-            />
-            <span className="text-slate-400">ARTI:</span>
-            <span className={isTorOnline ? "text-emerald-300 font-semibold" : "text-amber-300"}>
-              {isTorOnline ? "TOR V3 HIDDEN SERVICE" : "LOCAL LOOPBACK"}
-            </span>
-          </div>
-
-          {identity?.onion_address && (
-            <div className="hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded bg-cyan-950/20 border border-cyan-500/20 text-[11px] font-mono text-cyan-300/90">
-              <span className="text-cyan-500">ONION //</span>
-              <span>
-                {identity.onion_address.slice(0, 10)}...{identity.onion_address.slice(-12)}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setShowTorPopover((v) => !v)}
+              className="flex items-center gap-1.5 px-2 py-1 rounded-full bg-white/[0.03] hover:bg-white/[0.07] border border-white/[0.08] text-[10px] font-mono cursor-pointer transition-all"
+              title="Tor circuit status & quick invite"
+            >
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  isTorOnline
+                    ? "bg-emerald-400 shadow-[0_0_8px_#34d399]"
+                    : "bg-amber-400 animate-pulse"
+                }`}
+              />
+              <span className={isTorOnline ? "text-emerald-300" : "text-amber-300"}>
+                {isTorOnline ? "Tor v3" : "Bootstrapping"}
               </span>
-            </div>
-          )}
+            </button>
+
+            {showTorPopover && (
+              <div className="absolute left-0 top-9 w-80 p-3.5 rounded-xl bg-[#0b0f17]/95 backdrop-blur-xl border border-white/[0.12] shadow-2xl space-y-2.5 z-50 font-mono text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] uppercase tracking-wider text-slate-400">
+                    Arti Hidden Service
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowTorPopover(false)}
+                    className="text-[10px] text-slate-500 hover:text-white cursor-pointer"
+                  >
+                    ✕
+                  </button>
+                </div>
+                <div className="text-[11px] text-slate-200 font-sans">
+                  {isTorOnline
+                    ? "Published and reachable over Tor v3 onion circuits."
+                    : "Listening locally; waiting for Tor descriptor publication…"}
+                </div>
+                {identity?.onion_address && (
+                  <div className="p-2 rounded bg-black/60 border border-white/[0.08] text-[10px] text-cyan-300 break-all select-all">
+                    {identity.onion_address}
+                  </div>
+                )}
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      copyMyInvite();
+                      setShowTorPopover(false);
+                    }}
+                    className="flex-1 py-1.5 rounded bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-[10px] text-cyan-300 uppercase font-bold cursor-pointer"
+                  >
+                    {copiedKey ? "✓ Copied" : "Copy Invite URI"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowTorPopover(false);
+                      setSettingsTab("account");
+                      setShowExportModal(true);
+                    }}
+                    className="px-2.5 py-1.5 rounded bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] text-[10px] text-slate-300 uppercase cursor-pointer"
+                  >
+                    Details
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
 
-        {/* Right: Quick Share URI & Operator Identity */}
-        <div className="flex items-center gap-3">
-          <button
-            onClick={copyMyInvite}
-            className="px-3 py-1.5 rounded text-[11px] font-mono font-semibold tracking-wider uppercase transition-all cursor-pointer border bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-300 border-cyan-500/30 shadow-[0_0_12px_rgba(6,182,212,0.15)]"
+        {/* Right: Single Clean Settings Gear Button */}
+        <button
+          type="button"
+          onClick={() => {
+            setShowTorPopover(false);
+            setSettingsTab("account");
+            setShowExportModal(true);
+          }}
+          className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-white/[0.03] hover:bg-white/[0.08] border border-white/[0.08] text-slate-300 hover:text-white transition-all cursor-pointer"
+          title="Settings"
+          aria-label="Open Settings"
+        >
+          <svg
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.8"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            className="w-4 h-4"
           >
-            {copiedKey ? "✓ URI COPIED TO CLIPBOARD" : "COPY INVITE URI"}
-          </button>
-
-          <button
-            onClick={() => setShowExportModal(true)}
-            className="flex items-center gap-2 px-2.5 py-1 rounded bg-white/[0.03] hover:bg-white/[0.07] border border-white/[0.08] transition-all cursor-pointer"
-            title="Inspect Node Keypair & Security Settings"
-          >
-            <span
-              className={`w-2 h-2 rounded-full ${
-                userStatus === "online"
-                  ? "bg-emerald-400"
-                  : userStatus === "idle"
-                  ? "bg-amber-400"
-                  : userStatus === "dnd"
-                  ? "bg-rose-500"
-                  : "bg-slate-500"
-              }`}
-            />
-            <span className="text-xs font-mono font-semibold text-white">
-              {account?.username || identity?.alias || "anon"}
-            </span>
-            {renderDevBadge(identity?.pubkey || account?.pubkey)}
-          </button>
-        </div>
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c0 .66.39 1.26 1 1.51.16.07.33.1.51.1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.26.39-1.51 1Z" />
+          </svg>
+          <span className="text-[11px] font-mono hidden sm:inline">Settings</span>
+        </button>
       </header>
 
       {/* MAIN WORKSPACE */}
@@ -2292,6 +2988,39 @@ export default function App() {
                           </button>
                         );
                       })}
+
+                      {!isGhost && (voiceRosters[d.deck_id] || []).length > 0 && (
+                        <div className="mt-1 pl-2 space-y-1 border-l border-emerald-500/25">
+                          <div className="text-[9px] font-mono text-emerald-400/80 uppercase px-1">
+                            Voice Active ({(voiceRosters[d.deck_id] || []).length})
+                          </div>
+                          {(voiceRosters[d.deck_id] || []).map((vp) => {
+                            const isSpeaking = (speakingPeers[vp.pubkey] || 0) > Date.now();
+                            return (
+                              <div
+                                key={`${vp.pubkey}:${vp.channel}`}
+                                className="flex items-center justify-between gap-1 px-1.5 py-0.5 rounded bg-white/[0.02] text-[10px] font-mono"
+                              >
+                                <span className="flex items-center gap-1.5 min-w-0">
+                                  <span
+                                    className={`w-2 h-2 rounded-full flex-shrink-0 transition-all ${
+                                      isSpeaking
+                                        ? "bg-emerald-400 ring-2 ring-emerald-400/60 shadow-[0_0_8px_#34d399]"
+                                        : vp.muted || vp.deafened
+                                        ? "bg-rose-400/70"
+                                        : "bg-cyan-400/60"
+                                    }`}
+                                  />
+                                  <span className="text-slate-200 truncate">{vp.alias}</span>
+                                </span>
+                                <span className="text-[8px] uppercase text-slate-500 flex-shrink-0">
+                                  {vp.deafened ? "DEAF" : vp.muted ? "MUTED" : `#${vp.channel}`}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
                   );
                   })}
@@ -2330,183 +3059,139 @@ export default function App() {
         {/* CENTER VIEWPORT: COMMAND DECK OR SIGNED PACKET STREAM */}
         <main className="flex-1 flex flex-col min-w-0 bg-[#050608]/60">
           {navMode === "deck" ? (
-            /* NODE COMMAND DECK (DEFAULT LAUNCH SCREEN) */
-            <div className="flex-1 overflow-y-auto p-6 md:p-10 flex flex-col justify-between max-w-5xl mx-auto w-full gap-6">
-              <div className="space-y-6">
-                {/* Hero Header */}
-                <div className="p-6 rounded-xl bg-[#0b0f17]/80 backdrop-blur-xl border border-white/[0.08] shadow-2xl space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-4">
-                    <div className="flex items-center gap-4">
-                      <img
-                        src="/nullpoint-icon.png"
-                        alt="NullPoint"
-                        className="w-12 h-12 rounded-full object-contain drop-shadow-[0_0_14px_rgba(6,182,212,0.45)] flex-shrink-0"
-                      />
-                      <div>
-                        <div className="text-[11px] font-mono text-cyan-400 uppercase tracking-widest mb-1">
-                          // SELF-SOVEREIGN P2P TELEMETRY DECK
-                        </div>
-                        <h1 className="text-2xl font-mono font-bold text-white tracking-tight flex items-center">
-                          NODE: {account?.username || identity?.alias || "mvoorhies"}
-                          {renderDevBadge(identity?.pubkey || account?.pubkey)}
-                        </h1>
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        onClick={copyMyInvite}
-                        className="px-4 py-2 rounded-md bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-mono font-bold text-xs tracking-wider uppercase transition-all cursor-pointer shadow-[0_0_20px_rgba(6,182,212,0.35)]"
-                      >
-                        {copiedKey ? "✓ COPIED SHAREABLE URI" : "COPY SHAREABLE ONION URI"}
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Shareable URI Display Box */}
-                  <div className="space-y-1.5">
-                    <label className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
-                      YOUR UNREDACTED TOR V3 INVITE URI
-                    </label>
-                    <div className="p-3 rounded-lg bg-black/60 border border-cyan-500/25 font-mono text-xs text-cyan-300 break-all select-all">
-                      {identity?.shareable_invite || "Bootstrapping Tor Hidden Service..."}
-                    </div>
-                  </div>
+            /* CLEAN DECLUTTERED HOME SCREEN */
+            <div className="flex-1 overflow-y-auto px-6 py-10 md:py-14 flex flex-col max-w-3xl mx-auto w-full gap-8">
+              {/* Calm Greeting + Primary Actions */}
+              <div className="flex flex-col items-center text-center gap-5 py-4">
+                <NullPointLogo className="w-16 h-16 drop-shadow-[0_0_18px_rgba(6,182,212,0.4)]" />
+                <div className="space-y-1.5">
+                  <h1 className="text-2xl font-mono font-bold text-white tracking-tight inline-flex items-center justify-center">
+                    Welcome, {account?.username || identity?.alias || "operator"}
+                    {renderDevBadge(identity?.pubkey || account?.pubkey)}
+                  </h1>
+                  <p className="text-xs text-slate-400">
+                    {isTorOnline
+                      ? "Your encrypted Tor v3 node is online and ready."
+                      : "Starting embedded Tor v3 node — you can still browse local chats and settings."}
+                  </p>
                 </div>
-
-                {/* Quick Dial Peer Card + Telemetry Grid */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  {/* Dial a Peer */}
-                  <form
-                    onSubmit={parseAndAddInvite}
-                    className="p-5 rounded-xl bg-[#0b0f17]/80 backdrop-blur-xl border border-white/[0.08] flex flex-col justify-between space-y-4"
+                <div className="flex flex-wrap items-center justify-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowAddContactModal(true)}
+                    className="px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-mono font-bold text-xs uppercase tracking-wider cursor-pointer transition-all shadow-[0_0_18px_rgba(6,182,212,0.3)]"
                   >
-                    <div className="space-y-1">
-                      <div className="text-xs font-mono font-bold text-white uppercase tracking-wider">
-                        ⚡ ESTABLISH DIRECT PEER CIRCUIT
-                      </div>
-                      <p className="text-xs text-slate-400">
-                        Paste a peer&apos;s <span className="font-mono text-cyan-300">nullpoint://</span>{" "}
-                        URI to add their Ed25519 key and dial their hidden service.
-                      </p>
-                    </div>
+                    + Dial Peer
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowJoinDeckModal(true)}
+                    className="px-4 py-2 rounded-lg bg-violet-500/15 hover:bg-violet-500/25 border border-violet-400/40 text-violet-200 font-mono font-semibold text-xs uppercase tracking-wider cursor-pointer transition-all"
+                  >
+                    Join Deck
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowCreateDeckModal(true)}
+                    className="px-4 py-2 rounded-lg bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.1] text-slate-200 font-mono text-xs uppercase tracking-wider cursor-pointer transition-all"
+                  >
+                    Create Deck
+                  </button>
+                  <button
+                    type="button"
+                    onClick={copyMyInvite}
+                    className="px-3.5 py-2 rounded-lg bg-white/[0.03] hover:bg-white/[0.08] border border-white/[0.08] text-cyan-300 font-mono text-xs cursor-pointer transition-all"
+                  >
+                    {copiedKey ? "✓ Invite Copied" : "Copy Invite"}
+                  </button>
+                </div>
+              </div>
 
-                    <div className="space-y-2.5">
-                      <input
-                        type="text"
-                        value={manualAlias}
-                        onChange={(e) => setManualAlias(e.target.value)}
-                        placeholder="Peer Callsign / Alias (optional)"
-                        className="w-full px-3 py-2 rounded bg-black/50 border border-white/[0.1] text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400"
-                      />
-                      <div className="flex gap-2">
-                        <input
-                          type="text"
-                          value={inviteInput}
-                          onChange={(e) => setInviteInput(e.target.value)}
-                          placeholder="nullpoint://ed25519_...@...onion"
-                          className="flex-1 px-3 py-2 rounded bg-black/50 border border-white/[0.1] text-xs font-mono text-cyan-200 placeholder-slate-500 focus:outline-none focus:border-cyan-400"
-                        />
-                        <button
-                          type="submit"
-                          className="px-4 py-2 rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-cyan-300 font-mono font-bold text-xs uppercase cursor-pointer transition-all"
-                        >
-                          DIAL
-                        </button>
+              {/* Pending Friend Requests */}
+              {incomingRequests.length > 0 && (
+                <section className="space-y-2.5">
+                  <h2 className="text-[11px] font-mono font-semibold uppercase tracking-wider text-amber-300/90 px-1">
+                    Pending Friend Requests ({incomingRequests.length})
+                  </h2>
+                  <div className="space-y-2">
+                    {incomingRequests.map((req) => (
+                      <div
+                        key={req.id}
+                        className="p-3.5 rounded-xl bg-[#0b0f17]/80 border border-amber-500/25 flex items-center justify-between gap-3"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-sm font-mono font-semibold text-white truncate">
+                            {req.sender_alias || "Peer Node"}
+                          </div>
+                          <div className="text-[11px] font-mono text-slate-400 truncate">
+                            {req.sender_addr}
+                          </div>
+                        </div>
+                        <div className="flex gap-2 flex-shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleAcceptRequest(req)}
+                            className="px-3 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-300 text-xs font-mono font-bold uppercase cursor-pointer"
+                          >
+                            Accept
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDenyRequest(req)}
+                            className="px-3 py-1.5 rounded-lg bg-white/[0.04] hover:bg-rose-500/20 border border-white/[0.1] hover:border-rose-400/40 text-slate-300 hover:text-rose-300 text-xs font-mono uppercase cursor-pointer"
+                          >
+                            Deny
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  </form>
-
-                  {/* Node Telemetry Readout */}
-                  <div className="p-5 rounded-xl bg-[#0b0f17]/80 backdrop-blur-xl border border-white/[0.08] space-y-3 font-mono">
-                    <div className="text-xs font-bold text-white uppercase tracking-wider">
-                      📡 CRYPTOGRAPHIC & TRANSPORT TELEMETRY
-                    </div>
-                    <div className="space-y-2 text-xs">
-                      <div className="flex justify-between py-1 border-b border-white/[0.05]">
-                        <span className="text-slate-400">1:1 DM TRANSPORT</span>
-                        <span className="text-emerald-300">ARTI // TOR V3 HS</span>
-                      </div>
-                      <div className="flex justify-between py-1 border-b border-white/[0.05] gap-2">
-                        <span className="text-slate-400">IROH QUIC DECK ID</span>
-                        <span className="text-violet-300 truncate max-w-[190px]">
-                          {irohEndpointId ? `${irohEndpointId.slice(0, 14)}...` : "IDLE (GHOST-ONLY)"}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between py-1 border-b border-white/[0.05] gap-2">
-                        <span
-                          className="text-slate-400"
-                          title="When ON, Live Decks use iroh presets::Minimal (zero clearnet DNS or Pkarr lookups). Link previews always route strictly via Arti Tor."
-                        >
-                          ZERO-DNS IROH MODE
-                        </span>
-                        <button
-                          type="button"
-                          onClick={handleToggleStrictNoDns}
-                          disabled={privacySaving}
-                          className={`px-2 py-0.5 rounded border text-[10px] font-bold uppercase cursor-pointer transition-all ${
-                            strictNoDnsIroh
-                              ? "bg-emerald-500/15 border-emerald-400/40 text-emerald-300"
-                              : "bg-amber-500/15 border-amber-400/40 text-amber-300"
-                          }`}
-                        >
-                          {strictNoDnsIroh ? "STRICT // ON" : "PKARR // OFF"}
-                        </button>
-                      </div>
-                      <div className="flex items-center justify-between py-1 border-b border-white/[0.05] gap-2">
-                        <span className="text-slate-400">CLOSE TO SYSTEM TRAY</span>
-                        <button
-                          type="button"
-                          onClick={handleToggleCloseToTray}
-                          disabled={traySettingsSaving}
-                          className={`px-2 py-0.5 rounded border text-[10px] font-bold uppercase cursor-pointer transition-all ${
-                            closeToTray
-                              ? "bg-cyan-500/15 border-cyan-400/40 text-cyan-300"
-                              : "bg-white/[0.04] border-white/[0.12] text-slate-400"
-                          }`}
-                        >
-                          {closeToTray ? "ON" : "OFF"}
-                        </button>
-                      </div>
-                      <div className="flex items-center justify-between py-1 border-b border-white/[0.05] gap-2">
-                        <span className="text-slate-400">LAUNCH MINIMIZED ON LOGIN</span>
-                        <button
-                          type="button"
-                          onClick={handleToggleAutostart}
-                          disabled={traySettingsSaving}
-                          className={`px-2 py-0.5 rounded border text-[10px] font-bold uppercase cursor-pointer transition-all ${
-                            autostartEnabled
-                              ? "bg-cyan-500/15 border-cyan-400/40 text-cyan-300"
-                              : "bg-white/[0.04] border-white/[0.12] text-slate-400"
-                          }`}
-                        >
-                          {autostartEnabled ? "ON" : "OFF"}
-                        </button>
-                      </div>
-                      <div className="flex justify-between py-1 border-b border-white/[0.05]">
-                        <span className="text-slate-400">SIGNATURE SCHEME</span>
-                        <span className="text-cyan-300">Ed25519 (RFC 8032)</span>
-                      </div>
-                      <div className="flex justify-between py-1">
-                        <span className="text-slate-400">CIRCUITS / DECKS</span>
-                        <span className="text-white font-bold">
-                          {contacts.length} PEERS // {decks.length} DECKS
-                        </span>
-                      </div>
-                    </div>
+                    ))}
                   </div>
-                </div>
-              </div>
+                </section>
+              )}
 
-              {/* Bottom Terminal Log Banner */}
-              <div className="p-3 rounded-lg bg-black/60 border border-white/[0.06] font-mono text-[11px] text-slate-400 flex items-center justify-between">
-                <div>
-                  <span className="text-emerald-400 mr-2">[DAEMON OK]</span>
-                  {identity?.onion_address
-                    ? `Hidden service published at ${identity.onion_address}`
-                    : "Listening on local loopback socket; awaiting Tor circuit descriptor upload..."}
-                </div>
-                <span className="text-slate-600">ZERO CENTRAL SERVERS</span>
-              </div>
+              {/* Recent Direct Messages */}
+              <section className="space-y-2.5">
+                <h2 className="text-[11px] font-mono font-semibold uppercase tracking-wider text-slate-400 px-1">
+                  Recent Direct Messages
+                </h2>
+                {contacts.length === 0 ? (
+                  <div className="p-8 rounded-xl bg-[#0b0f17]/50 border border-dashed border-white/[0.1] text-center space-y-2">
+                    <div className="text-sm font-mono text-slate-300">No peers connected yet</div>
+                    <p className="text-xs text-slate-500">
+                      Share your invite link or click <span className="text-cyan-300">+ Dial Peer</span> to start a private Tor v3 conversation.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {contacts.slice(0, 6).map((c) => {
+                      const uCount = unreads[`dm:${c.pubkey}`] || unreads[`dm:${c.addr}`] || 0;
+                      return (
+                        <button
+                          key={c.pubkey || c.addr}
+                          type="button"
+                          onClick={() => handleSelectContact(c)}
+                          className="p-3.5 rounded-xl bg-[#0b0f17]/70 hover:bg-[#101622] border border-white/[0.07] hover:border-cyan-500/35 text-left flex items-center justify-between gap-3 transition-all cursor-pointer"
+                        >
+                          <div className="min-w-0">
+                            <div className="text-sm font-mono font-semibold text-white truncate flex items-center gap-1">
+                              {c.alias}
+                              {renderDevBadge(c.pubkey)}
+                            </div>
+                            <div className="text-[11px] font-mono text-slate-500 truncate">
+                              {c.status === "pending_outgoing" ? "Pending acceptance…" : "Direct Tor v3 DM"}
+                            </div>
+                          </div>
+                          {uCount > 0 && (
+                            <span className="px-2 py-0.5 rounded-full bg-cyan-500 text-slate-950 font-mono font-bold text-[10px] flex-shrink-0">
+                              {uCount}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
             </div>
           ) : (
             /* ACTIVE STREAM VIEW (DIRECT PEER OR MESH SWARM) */
@@ -2557,6 +3242,40 @@ export default function App() {
                     </span>
                     {activeDeck && (
                       <>
+                        {activeDeck.transport_mode === "live" ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const inThisVoice =
+                                voiceSession?.deck_id === activeDeck.deck_id &&
+                                voiceSession?.channel === activeChannel;
+                              if (inThisVoice) {
+                                handleLeaveVoice();
+                              } else {
+                                handleJoinVoice(activeDeck.deck_id, activeChannel);
+                              }
+                            }}
+                            className={`px-2 py-0.5 rounded border text-[10px] font-mono font-bold uppercase cursor-pointer flex-shrink-0 ${
+                              voiceSession?.deck_id === activeDeck.deck_id &&
+                              voiceSession?.channel === activeChannel
+                                ? "bg-emerald-500/20 border-emerald-400/50 text-emerald-300"
+                                : "bg-violet-500/15 hover:bg-violet-500/25 border-violet-400/40 text-violet-300"
+                            }`}
+                            title="Encrypted voice channel over direct iroh QUIC datagrams (Live Decks only)."
+                          >
+                            {voiceSession?.deck_id === activeDeck.deck_id &&
+                            voiceSession?.channel === activeChannel
+                              ? "● IN VOICE"
+                              : "🔊 JOIN VOICE"}
+                          </button>
+                        ) : (
+                          <span
+                            className="px-2 py-0.5 rounded bg-emerald-950/40 border border-emerald-500/25 font-mono text-[9px] text-emerald-300/80 uppercase flex-shrink-0 hidden sm:inline"
+                            title="Ghost Decks are strictly text-only to preserve Tor IP anonymity."
+                          >
+                            TEXT ONLY · TOR V3
+                          </span>
+                        )}
                         <button
                           type="button"
                           onClick={() => copyDeckInviteUri(activeDeck)}
@@ -3607,97 +4326,114 @@ export default function App() {
       )}
 
       {/* MODAL: EXPORT / INSPECT IDENTITY KEYS */}
-      {showExportModal && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-lg p-6 rounded-xl bg-[#0b0e15] border border-white/[0.12] space-y-4 font-mono">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <img
-                  src="/nullpoint-icon.png"
-                  alt="NullPoint"
-                  className="w-6 h-6 rounded-full object-contain drop-shadow-[0_0_8px_rgba(6,182,212,0.4)]"
-                />
-                <h3 className="text-sm font-bold text-white uppercase tracking-wider">
-                  CRYPTOGRAPHIC NODE VAULT &amp; SETTINGS
-                </h3>
-                <span className="text-[10px] text-cyan-400/80 bg-cyan-950/60 px-1.5 py-0.5 rounded border border-cyan-500/20">
-                  v{appVersion}
-                </span>
-              </div>
-              <button
-                onClick={() => setShowExportModal(false)}
-                className="text-xs text-slate-400 hover:text-white cursor-pointer"
-              >
-                [CLOSE]
-              </button>
-            </div>
-            <div className="space-y-3 text-xs">
-              <div>
-                <div className="text-[10px] text-slate-400 uppercase mb-1">ED25519 PUBLIC KEY</div>
-                <div className="p-2.5 rounded bg-black/60 border border-white/[0.08] text-cyan-300 break-all select-all">
-                  {account?.pubkey || identity?.pubkey}
+      {voiceSession && (
+        <div className="fixed bottom-4 right-4 z-40 w-80 p-3 rounded-xl bg-[#0b0f17]/95 backdrop-blur-xl border border-emerald-400/40 shadow-[0_12px_32px_rgba(0,0,0,0.8)] font-mono space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span
+                className={`w-2.5 h-2.5 rounded-full flex-shrink-0 ${
+                  (speakingPeers[account?.pubkey || ""] || 0) > Date.now()
+                    ? "bg-emerald-400 ring-2 ring-emerald-400/60 shadow-[0_0_10px_#34d399]"
+                    : "bg-emerald-500/70"
+                }`}
+              />
+              <div className="min-w-0">
+                <div className="text-[10px] font-bold text-emerald-300 uppercase tracking-wider truncate">
+                  VOICE // #{voiceSession.channel}
                 </div>
-              </div>
-              <div>
-                <div className="text-[10px] text-rose-400 uppercase mb-1">
-                  ED25519 SECRET KEY SEED (KEEP PRIVATE)
+                <div className="text-[9px] text-slate-400 truncate">
+                  E2EE iroh QUIC · {voiceSession.participants.length} peer(s)
                 </div>
-                <div className="p-2.5 rounded bg-black/60 border border-rose-500/30 text-rose-300 break-all select-all">
-                  {account?.secret_key || "Managed by Hardware Vault"}
-                </div>
-              </div>
-              <div className="p-3 rounded-lg bg-black/40 border border-white/[0.08] space-y-2.5">
-                <div className="text-[10px] text-cyan-400 uppercase tracking-wider">
-                  SYSTEM TRAY &amp; AUTOSTART SETTINGS
-                </div>
-                <label className="flex items-center justify-between gap-3 cursor-pointer">
-                  <span className="text-slate-200">Close window to system tray</span>
-                  <input
-                    type="checkbox"
-                    checked={closeToTray}
-                    disabled={traySettingsSaving}
-                    onChange={handleToggleCloseToTray}
-                    className="accent-cyan-400 w-4 h-4 cursor-pointer"
-                  />
-                </label>
-                <label className="flex items-center justify-between gap-3 cursor-pointer">
-                  <span className="text-slate-200">Launch minimized in system tray on login</span>
-                  <input
-                    type="checkbox"
-                    checked={autostartEnabled}
-                    disabled={traySettingsSaving}
-                    onChange={handleToggleAutostart}
-                    className="accent-cyan-400 w-4 h-4 cursor-pointer"
-                  />
-                </label>
-              </div>
-              <div className="pt-2 flex justify-end items-center border-t border-white/[0.08]">
-                <button
-                  onClick={() => {
-                    setShowExportModal(false);
-                    setAuthTab("import");
-                    setUsernameInput(account?.username || "");
-                    setShowAuthModal(true);
-                  }}
-                  className="px-3 py-1.5 rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-300 text-xs cursor-pointer"
-                >
-                  RESTORE / SWITCH KEY SEED
-                </button>
               </div>
             </div>
+            <button
+              type="button"
+              onClick={handleLeaveVoice}
+              className="px-2 py-1 rounded bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-300 text-[10px] uppercase cursor-pointer"
+            >
+              LEAVE
+            </button>
+          </div>
+          {voiceMicError && (
+            <div className="text-[10px] text-amber-300">{voiceMicError}</div>
+          )}
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={handleToggleVoiceMute}
+              className={`flex-1 py-1.5 rounded border text-[10px] font-bold uppercase cursor-pointer ${
+                voiceSession.muted
+                  ? "bg-rose-500/20 border-rose-400/40 text-rose-300"
+                  : "bg-white/[0.05] hover:bg-white/[0.1] border-white/[0.1] text-slate-200"
+              }`}
+            >
+              {voiceSession.muted ? "UNMUTE" : "MUTE"}
+            </button>
+            <button
+              type="button"
+              onClick={handleToggleVoiceDeafen}
+              className={`flex-1 py-1.5 rounded border text-[10px] font-bold uppercase cursor-pointer ${
+                voiceSession.deafened
+                  ? "bg-amber-500/20 border-amber-400/40 text-amber-300"
+                  : "bg-white/[0.05] hover:bg-white/[0.1] border-white/[0.1] text-slate-200"
+              }`}
+            >
+              {voiceSession.deafened ? "UNDEAFEN" : "DEAFEN"}
+            </button>
           </div>
         </div>
       )}
+
+      <SettingsModal
+        open={showExportModal}
+        activeTab={settingsTab}
+        onChangeTab={setSettingsTab}
+        onClose={() => setShowExportModal(false)}
+        logo={<NullPointLogo className="w-full h-full max-w-[32px] max-h-[32px]" />}
+        appVersion={appVersion}
+        account={account}
+        identity={identity}
+        irohEndpointId={irohEndpointId}
+        strictNoDnsIroh={strictNoDnsIroh}
+        privacySaving={privacySaving}
+        onToggleStrictNoDns={handleToggleStrictNoDns}
+        closeToTray={closeToTray}
+        autostartEnabled={autostartEnabled}
+        traySettingsSaving={traySettingsSaving}
+        onToggleCloseToTray={handleToggleCloseToTray}
+        onToggleAutostart={handleToggleAutostart}
+        copiedKey={copiedKey}
+        onCopyInvite={copyMyInvite}
+        onOpenRestoreAuth={() => {
+          setShowExportModal(false);
+          setAuthTab("import");
+          setUsernameInput(account?.username || "");
+          setShowAuthModal(true);
+        }}
+        settings={appPrefs}
+        onUpdateSettings={setAppPrefs}
+        senderLinkUriInput={senderLinkUriInput}
+        onChangeSenderLinkUri={setSenderLinkUriInput}
+        senderLinkSasInfo={senderLinkSasInfo}
+        senderLinkBusy={senderLinkBusy}
+        senderLinkError={senderLinkError}
+        senderLinkDone={senderLinkDone}
+        linkNowMs={linkNowMs}
+        onInitiateSenderLink={handleInitiateSenderLink}
+        onConfirmSenderTransfer={handleConfirmSenderTransfer}
+        onResetSenderLink={() => {
+          setSenderLinkUriInput("");
+          setSenderLinkSasInfo(null);
+          setSenderLinkError("");
+          setSenderLinkDone(false);
+        }}
+      />
 
       {/* INITIAL BOOT / LOADING SPLASH */}
       {!vaultChecked && (
         <div className="fixed inset-0 z-50 bg-[#050608]/95 backdrop-blur-md flex flex-col items-center justify-center gap-4 font-mono">
           <div className="relative">
-            <img
-              src="/nullpoint-icon.png"
-              alt="NullPoint"
-              className="w-20 h-20 rounded-full object-contain drop-shadow-[0_0_25px_rgba(6,182,212,0.55)] animate-pulse"
-            />
+            <NullPointLogo className="w-20 h-20 drop-shadow-[0_0_25px_rgba(6,182,212,0.55)] animate-pulse" />
           </div>
           <div className="text-xs font-bold tracking-widest text-white uppercase">
             NULLPOINT <span className="text-cyan-400">v{appVersion}</span>
@@ -3711,13 +4447,13 @@ export default function App() {
       {/* MODAL: ENCRYPTED VAULT UNLOCK / SIGNUP / RECOVERY */}
       {showAuthModal && (
         <div className="fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="w-full max-w-md p-6 rounded-xl bg-[#0b0e15] border border-cyan-500/30 shadow-2xl space-y-5 font-mono">
+          <div
+            className={`w-full ${
+              authTab === "link" ? "max-w-lg" : "max-w-md"
+            } p-6 rounded-xl bg-[#0b0e15] border border-cyan-500/30 shadow-2xl space-y-5 font-mono`}
+          >
             <div className="flex items-start gap-4">
-              <img
-                src="/nullpoint-icon.png"
-                alt="NullPoint"
-                className="w-14 h-14 rounded-full object-contain drop-shadow-[0_0_18px_rgba(6,182,212,0.5)] flex-shrink-0"
-              />
+              <NullPointLogo className="w-14 h-14 drop-shadow-[0_0_18px_rgba(6,182,212,0.5)] flex-shrink-0" />
               <div>
                 <div className="text-[10px] text-cyan-400 uppercase tracking-widest">
                   // ARGON2ID + CHACHA20-POLY1305 VAULT
@@ -3727,6 +4463,8 @@ export default function App() {
                     ? "UNLOCK NULLPOINT"
                     : authTab === "new"
                     ? "CREATE ACCOUNT"
+                    : authTab === "link"
+                    ? "LINK EXISTING DEVICE (QR)"
                     : "RECOVER ACCOUNT"}
                 </h2>
                 <p className="text-[11px] text-slate-400 mt-1">
@@ -3735,7 +4473,7 @@ export default function App() {
               </div>
             </div>
 
-            <div className="flex gap-2 border-b border-white/[0.08] pb-2">
+            <div className="flex flex-wrap gap-2 border-b border-white/[0.08] pb-2">
               {existingProfile && (
                 <button
                   type="button"
@@ -3779,6 +4517,21 @@ export default function App() {
                 }`}
               >
                 RECOVER
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthError("");
+                  setAuthTab("link");
+                  handleStartLinkReceiver();
+                }}
+                className={`px-3 py-1 rounded text-xs uppercase cursor-pointer ${
+                  authTab === "link"
+                    ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
+                    : "text-slate-400"
+                }`}
+              >
+                LINK DEVICE (QR)
               </button>
             </div>
 
@@ -3975,6 +4728,160 @@ export default function App() {
                   {authBusy ? "RESTORING IDENTITY..." : "RESTORE & LOCK VAULT"}
                 </button>
               </form>
+            )}
+
+            {authTab === "link" && (
+              <div className="space-y-3">
+                {linkReceiverError && (
+                  <div className="p-2.5 rounded bg-rose-500/15 border border-rose-500/40 text-xs text-rose-300">
+                    {linkReceiverError}
+                  </div>
+                )}
+
+                {linkReceiverBundle ? (
+                  <form onSubmit={handleFinalizeLinkedVault} className="space-y-3">
+                    <div className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-400/40 text-xs space-y-1">
+                      <div className="font-bold text-emerald-300 uppercase">
+                        ✓ ENCRYPTED VAULT RECEIVED ({linkReceiverBundle.account_tag})
+                      </div>
+                      <div className="text-[11px] text-slate-300">
+                        {linkReceiverBundle.contacts_count} contacts ·{" "}
+                        {linkReceiverBundle.messages_count} messages ·{" "}
+                        {linkReceiverBundle.decks_count} decks
+                      </div>
+                    </div>
+                    <div>
+                      <label className="text-[10px] text-slate-400 uppercase block mb-1">
+                        SET LOCAL MASTER PASSWORD (MIN 10 CHARS)
+                      </label>
+                      <input
+                        type="password"
+                        value={linkLocalPassword}
+                        onChange={(e) => setLinkLocalPassword(e.target.value)}
+                        placeholder="Encrypt imported vault on this device..."
+                        className="w-full px-3 py-2 rounded bg-black/60 border border-white/[0.12] text-xs text-white"
+                        minLength={10}
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] text-slate-400 uppercase block mb-1">
+                        CONFIRM LOCAL MASTER PASSWORD
+                      </label>
+                      <input
+                        type="password"
+                        value={linkLocalPasswordConfirm}
+                        onChange={(e) => setLinkLocalPasswordConfirm(e.target.value)}
+                        placeholder="Repeat password..."
+                        className="w-full px-3 py-2 rounded bg-black/60 border border-white/[0.12] text-xs text-white"
+                        minLength={10}
+                        required
+                      />
+                    </div>
+                    <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={rememberOnDevice}
+                        onChange={(e) => setRememberOnDevice(e.target.checked)}
+                        className="accent-cyan-400"
+                      />
+                      Keep me signed in on this PC (OS Keyring)
+                    </label>
+                    <button
+                      type="submit"
+                      disabled={linkReceiverBusy}
+                      className="w-full py-2.5 rounded bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-bold text-xs uppercase tracking-wider cursor-pointer"
+                    >
+                      {linkReceiverBusy
+                        ? "ENCRYPTING & UNLOCKING..."
+                        : "ENCRYPT & ENTER NULLPOINT"}
+                    </button>
+                  </form>
+                ) : linkReceiverSas ? (
+                  <div className="p-4 rounded-lg bg-black/60 border border-emerald-400/40 text-center space-y-2">
+                    <div className="text-[10px] text-emerald-400 uppercase tracking-widest">
+                      COMPARE 6-DIGIT SAS CODE
+                    </div>
+                    <div className="text-3xl font-bold tracking-[0.22em] text-cyan-300 select-all">
+                      {linkReceiverSas}
+                    </div>
+                    <p className="text-[11px] text-slate-300">
+                      Confirm this exact code on your existing device (Settings → Link New Device) to authorize transfer.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {linkReceiver ? (
+                      <>
+                        <div className="flex flex-col items-center gap-3 p-4 rounded-lg bg-black/60 border border-white/[0.1]">
+                          <div className="p-2 rounded-lg bg-white">
+                            <QRCodeSVG
+                              value={linkReceiver.link_uri}
+                              size={168}
+                              bgColor="#ffffff"
+                              fgColor="#050608"
+                              level="M"
+                            />
+                          </div>
+                          <div className="flex items-center gap-2 text-[10px] uppercase">
+                            <span className="px-2 py-0.5 rounded bg-violet-500/15 border border-violet-400/40 text-violet-300">
+                              {linkReceiver.transport === "tor"
+                                ? "TOR V3 EPHEMERAL"
+                                : "LOCAL LOOPBACK"}
+                            </span>
+                            <span className="text-slate-400">
+                              Expires in{" "}
+                              {Math.max(
+                                0,
+                                Math.ceil((linkReceiver.expires_at_ms - linkNowMs) / 1000)
+                              )}
+                              s
+                            </span>
+                          </div>
+                        </div>
+                        <div className="space-y-1.5">
+                          <div className="text-[10px] text-slate-400 uppercase">
+                            OR PASTE THIS URI IN SETTINGS → LINK NEW DEVICE
+                          </div>
+                          <div className="flex gap-2">
+                            <input
+                              type="text"
+                              readOnly
+                              value={linkReceiver.link_uri}
+                              className="flex-1 px-2.5 py-1.5 rounded bg-black/60 border border-white/[0.1] text-[10px] text-cyan-300 font-mono"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                navigator.clipboard.writeText(linkReceiver.link_uri);
+                                setLinkReceiverCopied(true);
+                                setTimeout(() => setLinkReceiverCopied(false), 2000);
+                              }}
+                              className="px-2.5 py-1.5 rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-300 text-[10px] uppercase cursor-pointer"
+                            >
+                              {linkReceiverCopied ? "COPIED" : "COPY"}
+                            </button>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={linkReceiverBusy}
+                          onClick={handleStartLinkReceiver}
+                          className="w-full py-2 rounded bg-white/[0.06] hover:bg-white/[0.1] border border-white/[0.1] text-slate-300 text-[11px] uppercase cursor-pointer"
+                        >
+                          {linkReceiverBusy ? "ROTATING KEY..." : "REGENERATE QR / URI"}
+                        </button>
+                      </>
+                    ) : (
+                      <div className="p-6 text-center text-xs text-slate-400">
+                        {linkReceiverBusy
+                          ? "Generating ephemeral X25519 keypair..."
+                          : "Ready to initialize ephemeral pairing session."}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             )}
           </div>
         </div>

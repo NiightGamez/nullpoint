@@ -12,9 +12,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountProfile {
@@ -297,6 +297,230 @@ pub fn decrypt_mailbox_payload(
     cipher
         .decrypt(&Nonce::from(nonce_arr), ciphertext.as_slice())
         .map_err(|e| format!("Mailbox decryption failed: {e}"))
+}
+
+pub const PAIRING_TTL: Duration = Duration::from_secs(90);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairingRole {
+    Receiver,
+    Sender,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairingStatus {
+    AwaitingHello,
+    AwaitingSasConfirm,
+    AwaitingBundle,
+    BundleReady,
+}
+
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct PairingSession {
+    pub session_id: String,
+    #[zeroize(skip)]
+    pub role: PairingRole,
+    #[zeroize(skip)]
+    pub status: PairingStatus,
+    #[zeroize(skip)]
+    secret: Option<X25519StaticSecret>,
+    pub our_pubkey: [u8; 32],
+    pub peer_pubkey: Option<[u8; 32]>,
+    pub pair_token: String,
+    pub sas_code: Option<String>,
+    pub shared_key: Option<[u8; 32]>,
+    pub pending_bundle: Option<Vec<u8>>,
+    #[zeroize(skip)]
+    pub expires_at: Instant,
+    #[zeroize(skip)]
+    pub expires_at_ms: i64,
+}
+
+impl PairingSession {
+    fn random_hex(bytes_len: usize) -> String {
+        let mut buf = vec![0u8; bytes_len];
+        OsRng.fill_bytes(&mut buf);
+        let mut out = String::with_capacity(bytes_len * 2);
+        for b in buf {
+            out.push_str(&format!("{b:02x}"));
+        }
+        out
+    }
+
+    pub fn new_receiver() -> Self {
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        let secret = X25519StaticSecret::from(seed);
+        seed.zeroize();
+        let our_pubkey = X25519PublicKey::from(&secret).to_bytes();
+        let session_id = format!("pair_{}", Self::random_hex(6));
+        let pair_token = Self::random_hex(16);
+        let expires_at = Instant::now() + PAIRING_TTL;
+        let expires_at_ms = now_unix_ms() + PAIRING_TTL.as_millis() as i64;
+        Self {
+            session_id,
+            role: PairingRole::Receiver,
+            status: PairingStatus::AwaitingHello,
+            secret: Some(secret),
+            our_pubkey,
+            peer_pubkey: None,
+            pair_token,
+            sas_code: None,
+            shared_key: None,
+            pending_bundle: None,
+            expires_at,
+            expires_at_ms,
+        }
+    }
+
+    pub fn new_sender(session_id: String, pair_token: String, expires_at_ms: i64) -> Self {
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        let secret = X25519StaticSecret::from(seed);
+        seed.zeroize();
+        let our_pubkey = X25519PublicKey::from(&secret).to_bytes();
+        let remaining_ms = (expires_at_ms - now_unix_ms()).clamp(1_000, PAIRING_TTL.as_millis() as i64);
+        let expires_at = Instant::now() + Duration::from_millis(remaining_ms as u64);
+        Self {
+            session_id,
+            role: PairingRole::Sender,
+            status: PairingStatus::AwaitingSasConfirm,
+            secret: Some(secret),
+            our_pubkey,
+            peer_pubkey: None,
+            pair_token,
+            sas_code: None,
+            shared_key: None,
+            pending_bundle: None,
+            expires_at,
+            expires_at_ms,
+        }
+    }
+
+    pub fn is_expired(&self) -> bool {
+        Instant::now() >= self.expires_at
+    }
+
+    pub fn ensure_active(&self) -> Result<(), String> {
+        if self.is_expired() {
+            Err("Device linking session expired (90s limit). Start a new pairing QR.".to_string())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Consumes the single-use X25519 secret, derives the BLAKE3 shared key + 6-digit SAS (`XXX-XXX`).
+    pub fn derive_session(&mut self, peer_pubkey: [u8; 32]) -> Result<String, String> {
+        self.ensure_active()?;
+        let secret = self
+            .secret
+            .take()
+            .ok_or_else(|| "Pairing ephemeral key has already been used.".to_string())?;
+        let peer_pub = X25519PublicKey::from(peer_pubkey);
+        let shared = secret.diffie_hellman(&peer_pub);
+        // `secret` drops and zeroizes immediately here.
+        let (receiver_pub, sender_pub) = match self.role {
+            PairingRole::Receiver => (&self.our_pubkey, &peer_pubkey),
+            PairingRole::Sender => (&peer_pubkey, &self.our_pubkey),
+        };
+        let (key, sas) = derive_pairing_key_and_sas(
+            shared.as_bytes(),
+            receiver_pub,
+            sender_pub,
+            &self.session_id,
+            &self.pair_token,
+        );
+        self.peer_pubkey = Some(peer_pubkey);
+        self.shared_key = Some(key);
+        self.sas_code = Some(sas.clone());
+        Ok(sas)
+    }
+
+    pub fn clear_shared_key(&mut self) {
+        if let Some(mut k) = self.shared_key.take() {
+            k.zeroize();
+        }
+    }
+}
+
+pub fn derive_pairing_key_and_sas(
+    shared_secret: &[u8; 32],
+    receiver_pub: &[u8; 32],
+    sender_pub: &[u8; 32],
+    session_id: &str,
+    pair_token: &str,
+) -> ([u8; 32], String) {
+    let mut hasher = blake3::Hasher::new_derive_key("nullpoint-device-link-v1");
+    hasher.update(shared_secret);
+    hasher.update(receiver_pub);
+    hasher.update(sender_pub);
+    hasher.update(session_id.as_bytes());
+    hasher.update(b"|");
+    hasher.update(pair_token.as_bytes());
+    let mut out = [0u8; 36];
+    hasher.finalize_xof().fill(&mut out);
+
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&out[..32]);
+    let sas_num = u32::from_be_bytes([out[32], out[33], out[34], out[35]]) % 1_000_000;
+    out.zeroize();
+    let sas = format!("{:03}-{:03}", sas_num / 1000, sas_num % 1000);
+    (key, sas)
+}
+
+pub fn encrypt_pairing_payload(
+    key: &[u8; 32],
+    plaintext: &[u8],
+) -> Result<(String, String), String> {
+    let cipher = ChaCha20Poly1305::new(key.into());
+    let mut nonce_bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let ciphertext = cipher
+        .encrypt(&Nonce::from(nonce_bytes), plaintext)
+        .map_err(|e| format!("Device link encryption error: {e}"))?;
+    Ok((B64.encode(nonce_bytes), B64.encode(ciphertext)))
+}
+
+pub fn decrypt_pairing_payload(
+    key: &[u8; 32],
+    nonce_b64: &str,
+    ciphertext_b64: &str,
+) -> Result<Vec<u8>, String> {
+    let nonce_bytes = B64
+        .decode(nonce_b64.trim())
+        .map_err(|e| format!("Invalid pairing nonce base64: {e}"))?;
+    let nonce_arr: [u8; 12] = nonce_bytes
+        .try_into()
+        .map_err(|_| "Invalid pairing nonce length".to_string())?;
+    let ciphertext = B64
+        .decode(ciphertext_b64.trim())
+        .map_err(|e| format!("Invalid pairing ciphertext base64: {e}"))?;
+    let cipher = ChaCha20Poly1305::new(key.into());
+    cipher
+        .decrypt(&Nonce::from(nonce_arr), ciphertext.as_slice())
+        .map_err(|_| "Device link decryption failed (key mismatch or tampered payload)".to_string())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct VaultTransferBundle {
+    pub version: u8,
+    pub username: String,
+    pub ed_seed: [u8; 32],
+    pub created_at: i64,
+    #[zeroize(skip)]
+    pub contacts: Vec<VaultContact>,
+    #[zeroize(skip)]
+    pub messages: Vec<VaultMessage>,
+    #[zeroize(skip)]
+    pub decks: Vec<VaultDeck>,
+    #[zeroize(skip)]
+    pub deck_messages: Vec<VaultDeckMessage>,
+    #[zeroize(skip)]
+    pub deck_members: Vec<VaultDeckMember>,
+    #[zeroize(skip)]
+    pub deck_reactions: Vec<VaultDeckReaction>,
+    pub strict_no_dns_iroh: bool,
+    pub close_to_tray: bool,
 }
 
 fn table_exists(conn: &Connection, table: &str) -> Result<bool, String> {
@@ -1044,7 +1268,10 @@ impl VaultState {
             .prepare(
                 "SELECT m.id, m.peer_pubkey, m.sender_pubkey, m.content, m.timestamp, m.status, m.reply_to_id, m.embed_json, c.onion_address
                  FROM messages m
-                 LEFT JOIN contacts c ON c.pubkey = m.peer_pubkey
+                 LEFT JOIN contacts c
+                   ON c.pubkey = m.peer_pubkey
+                   OR c.pubkey = 'ed25519_' || m.peer_pubkey
+                   OR m.peer_pubkey = 'ed25519_' || c.pubkey
                  WHERE m.status = 'queued'
                  ORDER BY m.timestamp ASC, m.rowid ASC",
             )
@@ -2311,6 +2538,307 @@ impl VaultState {
         }
         Ok(())
     }
+
+    pub fn export_transfer_bundle(&self) -> Result<VaultTransferBundle, String> {
+        self.require_unlocked()?;
+        let ed_seed = self
+            .unlocked_seed_copy()
+            .ok_or_else(|| "Vault seed unavailable.".to_string())?;
+        let profile = self
+            .active_profile_snapshot()
+            .or_else(|| self.has_account().ok().flatten())
+            .ok_or_else(|| "No active account profile found.".to_string())?;
+
+        let contacts = self.load_contacts()?;
+        let decks = self.load_decks()?;
+        let strict_no_dns_iroh = self.get_privacy_settings()?.strict_no_dns_iroh;
+        let close_to_tray = self.get_close_to_tray()?;
+
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+
+        let mut msg_stmt = conn
+            .prepare(
+                "SELECT id, peer_pubkey, sender_pubkey, content, timestamp, status, reply_to_id, embed_json
+                 FROM messages ORDER BY timestamp ASC, rowid ASC",
+            )
+            .map_err(|e| format!("Export messages prepare error: {e}"))?;
+        let messages = msg_stmt
+            .query_map([], |r| {
+                Ok(VaultMessage {
+                    id: r.get(0)?,
+                    peer_pubkey: r.get(1)?,
+                    sender_pubkey: r.get(2)?,
+                    content: r.get(3)?,
+                    timestamp: r.get(4)?,
+                    status: r.get(5)?,
+                    reply_to_id: r.get(6)?,
+                    embed_json: r.get(7)?,
+                })
+            })
+            .map_err(|e| format!("Export messages query error: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Export messages row error: {e}"))?;
+
+        let mut dm_stmt = conn
+            .prepare(
+                "SELECT id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json
+                 FROM deck_messages ORDER BY timestamp ASC, rowid ASC",
+            )
+            .map_err(|e| format!("Export deck_messages prepare error: {e}"))?;
+        let deck_messages = dm_stmt
+            .query_map([], |r| {
+                Ok(VaultDeckMessage {
+                    id: r.get(0)?,
+                    deck_id: r.get(1)?,
+                    channel: r.get(2)?,
+                    sender_pubkey: r.get(3)?,
+                    sender_alias: r.get(4)?,
+                    content: r.get(5)?,
+                    timestamp: r.get(6)?,
+                    reply_to_id: r.get(7)?,
+                    embed_json: r.get(8)?,
+                })
+            })
+            .map_err(|e| format!("Export deck_messages query error: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Export deck_messages row error: {e}"))?;
+
+        let mut mem_stmt = conn
+            .prepare(
+                "SELECT deck_id, pubkey, alias, role, muted_until, banned, joined_at
+                 FROM deck_members ORDER BY joined_at ASC",
+            )
+            .map_err(|e| format!("Export deck_members prepare error: {e}"))?;
+        let deck_members = mem_stmt
+            .query_map([], |r| {
+                Ok(VaultDeckMember {
+                    deck_id: r.get(0)?,
+                    pubkey: r.get(1)?,
+                    alias: r.get(2)?,
+                    role: r.get(3)?,
+                    muted_until: r.get(4)?,
+                    banned: r.get::<_, i64>(5)? != 0,
+                    joined_at: r.get(6)?,
+                })
+            })
+            .map_err(|e| format!("Export deck_members query error: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Export deck_members row error: {e}"))?;
+
+        let mut rx_stmt = conn
+            .prepare(
+                "SELECT message_id, deck_id, channel, emoji, pubkey FROM deck_reactions",
+            )
+            .map_err(|e| format!("Export deck_reactions prepare error: {e}"))?;
+        let deck_reactions = rx_stmt
+            .query_map([], |r| {
+                Ok(VaultDeckReaction {
+                    message_id: r.get(0)?,
+                    deck_id: r.get(1)?,
+                    channel: r.get(2)?,
+                    emoji: r.get(3)?,
+                    pubkey: r.get(4)?,
+                })
+            })
+            .map_err(|e| format!("Export deck_reactions query error: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Export deck_reactions row error: {e}"))?;
+
+        Ok(VaultTransferBundle {
+            version: 1,
+            username: profile.username,
+            ed_seed,
+            created_at: profile.created_at,
+            contacts,
+            messages,
+            decks,
+            deck_messages,
+            deck_members,
+            deck_reactions,
+            strict_no_dns_iroh,
+            close_to_tray,
+        })
+    }
+
+    pub fn import_transfer_bundle(
+        &self,
+        bundle: &VaultTransferBundle,
+        local_password: &str,
+    ) -> Result<AccountProfile, String> {
+        if local_password.len() < 10 {
+            return Err("Local master password must be at least 10 characters.".to_string());
+        }
+        let clean_user = bundle.username.trim().to_string();
+        if clean_user.len() < 2 || clean_user.len() > 32 {
+            return Err("Transferred username is invalid.".to_string());
+        }
+
+        let signing_key = SigningKey::from_bytes(&bundle.ed_seed);
+        let pubkey_b64 = B64.encode(signing_key.verifying_key().to_bytes());
+        let short_fp: String = pubkey_b64
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .take(4)
+            .collect();
+        let account_tag = format!("@{}#{}", clean_user, short_fp.to_lowercase());
+
+        let mut salt_bytes = [0u8; 16];
+        OsRng.fill_bytes(&mut salt_bytes);
+        let salt_str = B64.encode(salt_bytes);
+        let mut derived_key = Self::derive_key(local_password, &salt_str)?;
+        let (nonce_b64, encrypted_seed) = Self::encrypt_seed(&bundle.ed_seed, &derived_key)?;
+        derived_key.zeroize();
+
+        {
+            let mut conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+            let tx = conn
+                .transaction()
+                .map_err(|e| format!("Import transaction start error: {e}"))?;
+
+            tx.execute(
+                "INSERT OR REPLACE INTO account (id, username, public_key, account_tag, salt, nonce, encrypted_seed, created_at)
+                 VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    clean_user,
+                    pubkey_b64,
+                    account_tag,
+                    salt_str,
+                    nonce_b64,
+                    encrypted_seed,
+                    bundle.created_at
+                ],
+            )
+            .map_err(|e| format!("Import account error: {e}"))?;
+
+            for c in &bundle.contacts {
+                let status = Self::normalize_contact_status(&c.status).unwrap_or("accepted");
+                tx.execute(
+                    "INSERT OR REPLACE INTO contacts (pubkey, onion_address, alias, added_at, last_seen_at, status)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![c.pubkey, c.onion_address, c.alias, c.added_at, c.last_seen_at, status],
+                )
+                .map_err(|e| format!("Import contact error: {e}"))?;
+            }
+
+            for m in &bundle.messages {
+                if !is_valid_message_status(&m.status) {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT OR REPLACE INTO messages (id, peer_pubkey, sender_pubkey, content, timestamp, status, reply_to_id, embed_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        m.id,
+                        m.peer_pubkey,
+                        m.sender_pubkey,
+                        m.content,
+                        m.timestamp,
+                        m.status,
+                        m.reply_to_id,
+                        m.embed_json
+                    ],
+                )
+                .map_err(|e| format!("Import message error: {e}"))?;
+            }
+
+            for d in &bundle.decks {
+                let mode = Self::normalize_transport_mode(&d.transport_mode).unwrap_or("live");
+                let ch_json = serde_json::to_string(&d.channels)
+                    .unwrap_or_else(|_| "[\"general\"]".to_string());
+                tx.execute(
+                    "INSERT OR REPLACE INTO decks (deck_id, name, host_endpoint_id, invite_secret, is_host, channels_json, created_at, transport_mode, host_addr_ticket, description)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    params![
+                        d.deck_id,
+                        d.name,
+                        d.host_endpoint_id,
+                        d.invite_secret,
+                        if d.is_host { 1i64 } else { 0i64 },
+                        ch_json,
+                        d.created_at,
+                        mode,
+                        d.host_addr_ticket,
+                        d.description
+                    ],
+                )
+                .map_err(|e| format!("Import deck error: {e}"))?;
+            }
+
+            for dm in &bundle.deck_messages {
+                tx.execute(
+                    "INSERT OR REPLACE INTO deck_messages (id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        dm.id,
+                        dm.deck_id,
+                        dm.channel,
+                        dm.sender_pubkey,
+                        dm.sender_alias,
+                        dm.content,
+                        dm.timestamp,
+                        dm.reply_to_id,
+                        dm.embed_json
+                    ],
+                )
+                .map_err(|e| format!("Import deck_message error: {e}"))?;
+            }
+
+            for mem in &bundle.deck_members {
+                if !is_valid_deck_role(&mem.role) {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT OR REPLACE INTO deck_members (deck_id, pubkey, alias, role, muted_until, banned, joined_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        mem.deck_id,
+                        mem.pubkey,
+                        mem.alias,
+                        mem.role,
+                        mem.muted_until,
+                        if mem.banned { 1i64 } else { 0i64 },
+                        mem.joined_at
+                    ],
+                )
+                .map_err(|e| format!("Import deck_member error: {e}"))?;
+            }
+
+            for rx in &bundle.deck_reactions {
+                tx.execute(
+                    "INSERT OR IGNORE INTO deck_reactions (message_id, deck_id, channel, emoji, pubkey)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![rx.message_id, rx.deck_id, rx.channel, rx.emoji, rx.pubkey],
+                )
+                .map_err(|e| format!("Import deck_reaction error: {e}"))?;
+            }
+
+            for (key, val) in [
+                ("strict_no_dns_iroh", bundle.strict_no_dns_iroh),
+                ("close_to_tray", bundle.close_to_tray),
+            ] {
+                tx.execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![key, if val { "true" } else { "false" }],
+                )
+                .map_err(|e| format!("Import setting error: {e}"))?;
+            }
+
+            tx.commit()
+                .map_err(|e| format!("Import transaction commit error: {e}"))?;
+        }
+
+        let profile = AccountProfile {
+            username: clean_user,
+            public_key: pubkey_b64,
+            account_tag,
+            created_at: bundle.created_at,
+        };
+
+        *self.unlocked_seed.lock().unwrap() = Some(bundle.ed_seed);
+        *self.active_profile.lock().unwrap() = Some(profile.clone());
+        Ok(profile)
+    }
 }
 
 #[cfg(test)]
@@ -2958,5 +3486,144 @@ mod tests {
         assert!(picked_again.is_empty());
 
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_load_queued_outbox_normalizes_ed25519_prefix() {
+        let path = temp_vault_path("outbox_prefix");
+        let vault = VaultState::new(path.clone()).expect("init vault");
+
+        vault
+            .save_contact("ed25519_peerabc", "peerabc.onion", "PeerABC")
+            .expect("save contact");
+        vault
+            .save_message("m_noprefix", "peerabc", "me", "hello offline", 5000, "queued")
+            .expect("save queued msg without prefix");
+
+        let outbox = vault.load_queued_outbox().expect("load outbox");
+        assert_eq!(outbox.len(), 1);
+        assert_eq!(outbox[0].message.id, "m_noprefix");
+        assert_eq!(outbox[0].onion_address.as_deref(), Some("peerabc.onion"));
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_pairing_session_ecdh_sas_match_and_single_use() {
+        let mut receiver = PairingSession::new_receiver();
+        let mut sender = PairingSession::new_sender(
+            receiver.session_id.clone(),
+            receiver.pair_token.clone(),
+            receiver.expires_at_ms,
+        );
+
+        let rx_pub = receiver.our_pubkey;
+        let tx_pub = sender.our_pubkey;
+
+        let rx_sas = receiver.derive_session(tx_pub).expect("receiver derive");
+        let tx_sas = sender.derive_session(rx_pub).expect("sender derive");
+
+        assert_eq!(rx_sas, tx_sas);
+        assert_eq!(rx_sas.len(), 7);
+        assert_eq!(&rx_sas[3..4], "-");
+        assert!(rx_sas.chars().enumerate().all(|(i, c)| i == 3 || c.is_ascii_digit()));
+        assert_eq!(receiver.shared_key, sender.shared_key);
+
+        // Single-use: second DH call must fail
+        assert!(receiver.derive_session(tx_pub).is_err());
+        assert!(sender.derive_session(rx_pub).is_err());
+    }
+
+    #[test]
+    fn test_pairing_encrypt_decrypt_roundtrip_and_tamper_reject() {
+        let mut receiver = PairingSession::new_receiver();
+        let mut sender = PairingSession::new_sender(
+            receiver.session_id.clone(),
+            receiver.pair_token.clone(),
+            receiver.expires_at_ms,
+        );
+        let rx_pub = receiver.our_pubkey;
+        let tx_pub = sender.our_pubkey;
+        receiver.derive_session(tx_pub).expect("rx dh");
+        sender.derive_session(rx_pub).expect("tx dh");
+
+        let tx_key = sender.shared_key.expect("tx key");
+        let rx_key = receiver.shared_key.expect("rx key");
+        let payload = br#"{"hello":"nullpoint"}"#;
+        let (nonce, ct) = encrypt_pairing_payload(&tx_key, payload).expect("encrypt");
+        let decrypted = decrypt_pairing_payload(&rx_key, &nonce, &ct).expect("decrypt");
+        assert_eq!(decrypted, payload);
+
+        // Wrong key fails
+        let wrong_key = [7u8; 32];
+        assert!(decrypt_pairing_payload(&wrong_key, &nonce, &ct).is_err());
+
+        // Tampered ciphertext fails
+        let mut bad_ct = B64.decode(&ct).expect("decode ct");
+        bad_ct[0] ^= 0xFF;
+        assert!(decrypt_pairing_payload(&rx_key, &nonce, &B64.encode(bad_ct)).is_err());
+    }
+
+    #[test]
+    fn test_vault_transfer_bundle_export_import_roundtrip() {
+        let src_path = temp_vault_path("transfer_src");
+        let dst_path = temp_vault_path("transfer_dst");
+        let src = VaultState::new(src_path.clone()).expect("init src");
+        let dst = VaultState::new(dst_path.clone()).expect("init dst");
+
+        let created = src
+            .create_account("alice".to_string(), "source-password-123".to_string())
+            .expect("create src");
+        src.save_contact("ed25519_bob", "bob.onion", "Bob").expect("save contact");
+        src.save_message("dm_1", "ed25519_bob", &created.profile.public_key, "hi bob", 1234, "sent")
+            .expect("save msg");
+        src.save_deck(
+            "deck_1",
+            "Alpha",
+            "alpha.onion",
+            "sec_1234",
+            true,
+            &["general".to_string()],
+            "ghost",
+        )
+        .expect("save deck");
+        src.upsert_deck_member("deck_1", &created.profile.public_key, "alice", "owner")
+            .expect("upsert owner");
+        src.save_deck_message(&VaultDeckMessage {
+            id: "dmsg_1".to_string(),
+            deck_id: "deck_1".to_string(),
+            channel: "general".to_string(),
+            sender_pubkey: created.profile.public_key.clone(),
+            sender_alias: "alice".to_string(),
+            content: "welcome".to_string(),
+            timestamp: now_unix_ms(),
+            reply_to_id: None,
+            embed_json: None,
+        })
+        .expect("save deck msg");
+        src.set_privacy_settings(false).expect("set privacy");
+
+        let bundle = src.export_transfer_bundle().expect("export");
+        let imported = dst
+            .import_transfer_bundle(&bundle, "new-device-pass-999")
+            .expect("import");
+
+        assert_eq!(imported.public_key, created.profile.public_key);
+        assert_eq!(imported.username, "alice");
+        assert!(dst.is_unlocked());
+        assert_eq!(dst.load_contacts().unwrap().len(), 1);
+        assert_eq!(dst.load_messages("ed25519_bob", 50).unwrap().len(), 1);
+        assert_eq!(dst.load_decks().unwrap().len(), 1);
+        assert_eq!(dst.load_deck_messages("deck_1", "general", 50).unwrap().len(), 1);
+        assert!(!dst.get_privacy_settings().unwrap().strict_no_dns_iroh);
+
+        // New device password unlocks cleanly
+        let unlocked = dst
+            .unlock_account("new-device-pass-999".to_string())
+            .expect("unlock with new pw");
+        assert_eq!(unlocked.public_key, created.profile.public_key);
+
+        let _ = std::fs::remove_file(src_path);
+        let _ = std::fs::remove_file(dst_path);
     }
 }

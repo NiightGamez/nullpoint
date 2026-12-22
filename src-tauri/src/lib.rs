@@ -3,23 +3,29 @@ mod vault;
 use deck::{
     add_channel_to_remote_host, emit_deck_deleted, emit_deck_members, emit_deck_message_deleted,
     emit_deck_moderation, emit_deck_reaction, emit_deck_updated, ensure_deck_subscriber,
-    format_deck_invite_uri, join_and_sync_deck, make_signed_deck_deleted,
-    make_signed_metadata_update, make_signed_moderation_event, post_message_to_remote_host,
-    random_hex_token, send_delete_message_to_host, send_mailbox_drop_to_host,
-    send_mod_action_to_host, send_set_role_to_host, send_toggle_reaction_to_host,
-    start_ghost_deck_service, start_iroh_if_unlocked, sync_mailbox_from_remote_host,
-    CreateDeckResult, DeckBroadcastEvent, DeckState, TorClientHolder,
+    format_deck_invite_uri, join_and_sync_deck, join_voice_channel_inner,
+    leave_voice_channel_inner, make_signed_deck_deleted, make_signed_metadata_update,
+    make_signed_moderation_event, post_message_to_remote_host, random_hex_token,
+    send_delete_message_to_host, send_mailbox_drop_to_host, send_mod_action_to_host,
+    send_set_role_to_host, send_toggle_reaction_to_host, send_voice_audio_frame_inner,
+    set_voice_deafen_inner, set_voice_mute_inner, start_ghost_deck_service,
+    start_iroh_if_unlocked, sync_mailbox_from_remote_host, CreateDeckResult, DeckBroadcastEvent,
+    DeckState, TorClientHolder, VoiceSessionInfo,
 };
 use vault::{
     canonical_ed25519_pubkey, decode_ed25519_pubkey_bytes, decrypt_mailbox_payload,
-    encrypt_mailbox_payload, now_unix_ms, now_unix_secs, AccountProfile, CreatedAccountResult,
-    PrivacySettings, VaultContact, VaultDeck, VaultDeckMember, VaultDeckMessage,
-    VaultDeckReaction, VaultMailboxEnvelope, VaultMessage, VaultState,
+    decrypt_pairing_payload, encrypt_mailbox_payload, encrypt_pairing_payload, now_unix_ms,
+    now_unix_secs, AccountProfile, CreatedAccountResult, PairingRole, PairingSession,
+    PairingStatus, PrivacySettings, VaultContact, VaultDeck, VaultDeckMember, VaultDeckMessage,
+    VaultDeckReaction, VaultMailboxEnvelope, VaultMessage, VaultState, VaultTransferBundle,
 };
 use safelog::DisplayRedacted;
 use arti_client::config::TorClientConfigBuilder;
 use arti_client::{TorClient, TorClientConfig};
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use base64::{
+    engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64URL},
+    Engine,
+};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
@@ -134,13 +140,46 @@ pub struct NodeIdentity {
     pub app_version: String,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct NotificationFilterSettings {
+    #[serde(default)]
     pub user_status: String,
+    #[serde(default)]
     pub blocked_pubkeys: HashSet<String>,
+    #[serde(default)]
     pub muted_dm_pubkeys: HashSet<String>,
+    #[serde(default)]
     pub muted_servers: HashSet<String>,
+    #[serde(default)]
     pub muted_channels: HashSet<String>,
+    #[serde(default = "default_true")]
+    pub desktop_enabled: bool,
+    #[serde(default = "default_true")]
+    pub dm_enabled: bool,
+    #[serde(default = "default_true")]
+    pub friend_request_enabled: bool,
+    #[serde(default = "default_true")]
+    pub deck_mention_enabled: bool,
+}
+
+impl Default for NotificationFilterSettings {
+    fn default() -> Self {
+        Self {
+            user_status: String::new(),
+            blocked_pubkeys: HashSet::new(),
+            muted_dm_pubkeys: HashSet::new(),
+            muted_servers: HashSet::new(),
+            muted_channels: HashSet::new(),
+            desktop_enabled: true,
+            dm_enabled: true,
+            friend_request_enabled: true,
+            deck_mention_enabled: true,
+        }
+    }
 }
 
 pub struct SocketsState {
@@ -413,13 +452,14 @@ async fn trigger_native_notification(
 ) {
     let filters = filters_lock.read().await;
 
-    if filters.user_status == "dnd" {
+    if filters.user_status == "dnd" || !filters.desktop_enabled {
         return;
     }
 
     match pkt {
         Packet::DirectMessage { sender_pubkey, sender_alias, text, .. } => {
-            if filters.blocked_pubkeys.contains(sender_pubkey)
+            if !filters.dm_enabled
+                || filters.blocked_pubkeys.contains(sender_pubkey)
                 || filters.muted_dm_pubkeys.contains(sender_pubkey)
             {
                 return;
@@ -434,7 +474,10 @@ async fn trigger_native_notification(
         }
         Packet::ServerMessage { room_id, channel, sender_alias, text, .. } => {
             let ch_key = format!("{}:{}", room_id, channel);
-            if filters.muted_servers.contains(room_id) || filters.muted_channels.contains(&ch_key) {
+            if !filters.deck_mention_enabled
+                || filters.muted_servers.contains(room_id)
+                || filters.muted_channels.contains(&ch_key)
+            {
                 return;
             }
 
@@ -446,6 +489,9 @@ async fn trigger_native_notification(
                 .show();
         }
         Packet::FriendRequest { sender_alias, .. } => {
+            if !filters.friend_request_enabled {
+                return;
+            }
             let _ = handle
                 .notification()
                 .builder()
@@ -454,6 +500,9 @@ async fn trigger_native_notification(
                 .show();
         }
         Packet::FriendAccept { sender_alias, .. } => {
+            if !filters.friend_request_enabled {
+                return;
+            }
             let _ = handle
                 .notification()
                 .builder()
@@ -953,21 +1002,28 @@ async fn ensure_dm_onion_service_started(
                     format!("{}.onion", full_str)
                 };
                 println!("[TOR/ARTI ONION] Service active at: {}", addr);
-                {
-                    let mut on_guard = sockets.onion_address.write().await;
-                    *on_guard = Some(addr.clone());
-                }
 
                 let h_status = app.clone();
                 let addr_ready = addr.clone();
+                let onion_writer = sockets.onion_address.clone();
                 let notify_status = sockets.outbox_notify.clone();
                 tauri::async_runtime::spawn(async move {
                     use futures::StreamExt;
                     while let Some(status) = status_events.next().await {
                         let status_dbg = format!("{:?}", status);
-                        println!("[TOR/ARTI STATUS] Onion service status: {}", status_dbg);
-                        if !onion_status_is_published(&status_dbg) {
+                        let overall_state = status.state();
+                        println!(
+                            "[TOR/ARTI STATUS] Onion service state={:?} ({})",
+                            overall_state, status_dbg
+                        );
+                        if !overall_state.is_fully_reachable()
+                            || !onion_status_is_published(&status_dbg)
+                        {
                             continue;
+                        }
+                        {
+                            let mut on_guard = onion_writer.write().await;
+                            *on_guard = Some(addr_ready.clone());
                         }
                         let _ = h_status.emit("tor_onion_ready", addr_ready.clone());
                         notify_status.notify_one();
@@ -1267,6 +1323,795 @@ fn set_autostart_enabled(enabled: bool, app: AppHandle) -> Result<bool, String> 
             .map_err(|e| format!("Failed to disable login autostart: {e}"))?;
     }
     Ok(mgr.is_enabled().unwrap_or(enabled))
+}
+
+// =========================================================================
+// EPHEMERAL X25519 ECDH + 6-DIGIT SAS DEVICE LINKING
+// =========================================================================
+
+const MAX_PAIRING_FRAME_BYTES: usize = 32 * 1024 * 1024;
+const PAIRING_VIRTUAL_PORT: u16 = 9876;
+
+trait PairingIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> PairingIo for T {}
+type BoxedPairingStream = Box<dyn PairingIo>;
+
+struct ActivePairing {
+    session: PairingSession,
+    sender_stream: Option<BoxedPairingStream>,
+    listener_abort: Option<tokio::task::AbortHandle>,
+}
+
+impl Drop for ActivePairing {
+    fn drop(&mut self) {
+        if let Some(handle) = self.listener_abort.take() {
+            handle.abort();
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct PairingState(Arc<AsyncMutex<Option<ActivePairing>>>);
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(tag = "kind")]
+enum PairingWireMsg {
+    #[serde(rename = "hello")]
+    Hello {
+        session_id: String,
+        pair_token: String,
+        sender_pubkey_b64: String,
+    },
+    #[serde(rename = "hello_ack")]
+    HelloAck {
+        session_id: String,
+        ok: bool,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    #[serde(rename = "bundle")]
+    Bundle {
+        session_id: String,
+        nonce_b64: String,
+        ciphertext_b64: String,
+    },
+    #[serde(rename = "bundle_ack")]
+    BundleAck {
+        ok: bool,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    #[serde(rename = "cancel")]
+    Cancel { session_id: String },
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct DeviceLinkReceiverInfo {
+    pub session_id: String,
+    pub link_uri: String,
+    pub transport: String,
+    pub expires_at_ms: i64,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct DeviceLinkSasInfo {
+    pub session_id: String,
+    pub sas_code: String,
+    pub peer_endpoint: String,
+    pub transport: String,
+    pub expires_at_ms: i64,
+}
+
+#[derive(Serialize, Clone, Debug)]
+struct DeviceLinkSasEvent {
+    session_id: String,
+    sas_code: String,
+    expires_at_ms: i64,
+}
+
+#[derive(Serialize, Clone, Debug)]
+struct DeviceLinkBundleReceivedEvent {
+    session_id: String,
+    username: String,
+    account_tag: String,
+    contacts_count: usize,
+    messages_count: usize,
+    decks_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedDeviceLinkUri {
+    pub session_id: String,
+    pub endpoint: String,
+    pub transport: String, // "tor" | "loopback"
+    pub receiver_pubkey: [u8; 32],
+    pub pair_token: String,
+    pub expires_at_ms: i64,
+}
+
+pub(crate) fn parse_device_link_uri(raw: &str) -> Result<ParsedDeviceLinkUri, String> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("nullpoint-pair://")
+        .ok_or_else(|| "Invalid link URI: must start with nullpoint-pair://".to_string())?;
+    let (authority, query) = rest
+        .split_once('?')
+        .ok_or_else(|| "Invalid link URI: missing query parameters.".to_string())?;
+    let (session_id, endpoint_raw) = authority
+        .split_once('@')
+        .ok_or_else(|| "Invalid link URI: missing session_id@endpoint.".to_string())?;
+    let session_id = session_id.trim();
+    let endpoint_raw = endpoint_raw.trim();
+    if session_id.is_empty() || endpoint_raw.is_empty() {
+        return Err("Invalid link URI: empty session id or endpoint.".to_string());
+    }
+
+    let (endpoint, transport) = if endpoint_raw.contains(".onion") {
+        let host_only = endpoint_raw
+            .split(':')
+            .next()
+            .unwrap_or(endpoint_raw)
+            .to_ascii_lowercase();
+        if !host_only.ends_with(".onion") || host_only.len() < 20 {
+            return Err("Invalid Tor .onion endpoint in link URI.".to_string());
+        }
+        let target = if endpoint_raw.contains(':') {
+            endpoint_raw.to_ascii_lowercase()
+        } else {
+            format!("{host_only}:{PAIRING_VIRTUAL_PORT}")
+        };
+        (target, "tor".to_string())
+    } else {
+        let sock: std::net::SocketAddr = endpoint_raw.parse().map_err(|_| {
+            "Device link URI must use a Tor .onion address or local loopback (127.0.0.1)."
+                .to_string()
+        })?;
+        if !sock.ip().is_loopback() {
+            return Err(
+                "Blocked non-loopback clearnet host in device link URI (Tor .onion or 127.0.0.1 only)."
+                    .to_string(),
+            );
+        }
+        (sock.to_string(), "loopback".to_string())
+    };
+
+    let mut pk_val = None;
+    let mut tok_val = None;
+    let mut exp_val = None;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k.trim() {
+                "pk" => pk_val = Some(v.trim()),
+                "tok" => tok_val = Some(v.trim()),
+                "exp" => exp_val = Some(v.trim()),
+                _ => {}
+            }
+        }
+    }
+
+    let pk_b64 = pk_val.ok_or_else(|| "Invalid link URI: missing pk parameter.".to_string())?;
+    let pk_bytes = B64URL
+        .decode(pk_b64)
+        .map_err(|e| format!("Invalid link URI public key encoding: {e}"))?;
+    let receiver_pubkey: [u8; 32] = pk_bytes
+        .try_into()
+        .map_err(|_| "Invalid link URI public key length (expected 32 bytes).".to_string())?;
+
+    let pair_token = tok_val
+        .filter(|s| s.len() >= 16)
+        .ok_or_else(|| "Invalid link URI: missing or too-short pairing token.".to_string())?
+        .to_string();
+
+    let expires_at_ms: i64 = exp_val
+        .ok_or_else(|| "Invalid link URI: missing exp parameter.".to_string())?
+        .parse()
+        .map_err(|_| "Invalid link URI: malformed exp timestamp.".to_string())?;
+
+    if now_unix_ms() >= expires_at_ms {
+        return Err("This device linking QR code has expired (90s limit). Generate a new one.".to_string());
+    }
+
+    Ok(ParsedDeviceLinkUri {
+        session_id: session_id.to_string(),
+        endpoint,
+        transport,
+        receiver_pubkey,
+        pair_token,
+        expires_at_ms,
+    })
+}
+
+async fn write_pairing_msg<S: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    msg: &PairingWireMsg,
+) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let bytes = serde_json::to_vec(msg).map_err(|e| format!("Pairing serialize error: {e}"))?;
+    if bytes.len() > MAX_PAIRING_FRAME_BYTES {
+        return Err("Pairing payload exceeds 32 MiB limit.".to_string());
+    }
+    let len_be = (bytes.len() as u32).to_be_bytes();
+    stream
+        .write_all(&len_be)
+        .await
+        .map_err(|e| format!("Pairing write header error: {e}"))?;
+    stream
+        .write_all(&bytes)
+        .await
+        .map_err(|e| format!("Pairing write body error: {e}"))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| format!("Pairing flush error: {e}"))?;
+    Ok(())
+}
+
+async fn read_pairing_msg<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+) -> Result<PairingWireMsg, String> {
+    use tokio::io::AsyncReadExt;
+    let mut len_be = [0u8; 4];
+    stream
+        .read_exact(&mut len_be)
+        .await
+        .map_err(|e| format!("Pairing read header error: {e}"))?;
+    let len = u32::from_be_bytes(len_be) as usize;
+    if len == 0 || len > MAX_PAIRING_FRAME_BYTES {
+        return Err(format!("Invalid pairing frame length: {len}"));
+    }
+    let mut buf = vec![0u8; len];
+    stream
+        .read_exact(&mut buf)
+        .await
+        .map_err(|e| format!("Pairing read body error: {e}"))?;
+    serde_json::from_slice(&buf).map_err(|e| format!("Pairing JSON decode error: {e}"))
+}
+
+async fn handle_receiver_pairing_stream(
+    mut stream: BoxedPairingStream,
+    expected_session_id: String,
+    app: AppHandle,
+    pairing_state: PairingState,
+) {
+    let hello = match tokio::time::timeout(Duration::from_secs(90), read_pairing_msg(&mut stream)).await {
+        Ok(Ok(msg)) => msg,
+        _ => return,
+    };
+
+    let (sender_pub_bytes, sas_code, expires_at_ms) = match hello {
+        PairingWireMsg::Hello {
+            session_id,
+            pair_token,
+            sender_pubkey_b64,
+        } => {
+            if session_id != expected_session_id {
+                let _ = write_pairing_msg(
+                    &mut stream,
+                    &PairingWireMsg::HelloAck {
+                        session_id,
+                        ok: false,
+                        error: Some("Session ID mismatch.".to_string()),
+                    },
+                )
+                .await;
+                return;
+            }
+            let Ok(pk_vec) = B64URL.decode(sender_pubkey_b64.trim()) else {
+                let _ = write_pairing_msg(
+                    &mut stream,
+                    &PairingWireMsg::HelloAck {
+                        session_id,
+                        ok: false,
+                        error: Some("Invalid sender public key.".to_string()),
+                    },
+                )
+                .await;
+                return;
+            };
+            let Ok(sender_pub): Result<[u8; 32], _> = pk_vec.try_into() else {
+                return;
+            };
+
+            let mut guard = pairing_state.0.lock().await;
+            let Some(active) = guard.as_mut() else {
+                return;
+            };
+            if active.session.session_id != expected_session_id
+                || active.session.role != PairingRole::Receiver
+                || active.session.pair_token != pair_token
+            {
+                let _ = write_pairing_msg(
+                    &mut stream,
+                    &PairingWireMsg::HelloAck {
+                        session_id,
+                        ok: false,
+                        error: Some("Invalid pairing token or session state.".to_string()),
+                    },
+                )
+                .await;
+                return;
+            }
+            match active.session.derive_session(sender_pub) {
+                Ok(sas) => {
+                    active.session.status = PairingStatus::AwaitingBundle;
+                    (sender_pub, sas, active.session.expires_at_ms)
+                }
+                Err(err) => {
+                    let _ = write_pairing_msg(
+                        &mut stream,
+                        &PairingWireMsg::HelloAck {
+                            session_id,
+                            ok: false,
+                            error: Some(err),
+                        },
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+        _ => return,
+    };
+    let _ = sender_pub_bytes;
+
+    if write_pairing_msg(
+        &mut stream,
+        &PairingWireMsg::HelloAck {
+            session_id: expected_session_id.clone(),
+            ok: true,
+            error: None,
+        },
+    )
+    .await
+    .is_err()
+    {
+        return;
+    }
+
+    let _ = app.emit(
+        "device_link_sas_ready",
+        DeviceLinkSasEvent {
+            session_id: expected_session_id.clone(),
+            sas_code,
+            expires_at_ms,
+        },
+    );
+
+    // Wait up to 90s for sender to visually verify SAS and transmit encrypted vault bundle
+    let next_msg = match tokio::time::timeout(Duration::from_secs(90), read_pairing_msg(&mut stream)).await {
+        Ok(Ok(m)) => m,
+        _ => return,
+    };
+
+    match next_msg {
+        PairingWireMsg::Bundle {
+            session_id,
+            nonce_b64,
+            ciphertext_b64,
+        } if session_id == expected_session_id => {
+            let mut guard = pairing_state.0.lock().await;
+            let Some(active) = guard.as_mut() else {
+                let _ = write_pairing_msg(
+                    &mut stream,
+                    &PairingWireMsg::BundleAck {
+                        ok: false,
+                        error: Some("Pairing session no longer active.".to_string()),
+                    },
+                )
+                .await;
+                return;
+            };
+            if let Err(err) = active.session.ensure_active() {
+                let _ = write_pairing_msg(
+                    &mut stream,
+                    &PairingWireMsg::BundleAck {
+                        ok: false,
+                        error: Some(err),
+                    },
+                )
+                .await;
+                return;
+            }
+            let Some(shared_key) = active.session.shared_key else {
+                let _ = write_pairing_msg(
+                    &mut stream,
+                    &PairingWireMsg::BundleAck {
+                        ok: false,
+                        error: Some("Missing shared key.".to_string()),
+                    },
+                )
+                .await;
+                return;
+            };
+            let decrypted = match decrypt_pairing_payload(&shared_key, &nonce_b64, &ciphertext_b64) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    let _ = write_pairing_msg(
+                        &mut stream,
+                        &PairingWireMsg::BundleAck {
+                            ok: false,
+                            error: Some(err),
+                        },
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let summary = match serde_json::from_slice::<VaultTransferBundle>(&decrypted) {
+                Ok(bundle) => {
+                    let sk = SigningKey::from_bytes(&bundle.ed_seed);
+                    let pk_b64 = B64.encode(sk.verifying_key().to_bytes());
+                    let fp: String = pk_b64
+                        .chars()
+                        .filter(|c| c.is_alphanumeric())
+                        .take(4)
+                        .collect();
+                    let tag = format!("@{}#{}", bundle.username.trim(), fp.to_lowercase());
+                    DeviceLinkBundleReceivedEvent {
+                        session_id: expected_session_id.clone(),
+                        username: bundle.username.clone(),
+                        account_tag: tag,
+                        contacts_count: bundle.contacts.len(),
+                        messages_count: bundle.messages.len(),
+                        decks_count: bundle.decks.len(),
+                    }
+                }
+                Err(e) => {
+                    let _ = write_pairing_msg(
+                        &mut stream,
+                        &PairingWireMsg::BundleAck {
+                            ok: false,
+                            error: Some(format!("Malformed transfer bundle: {e}")),
+                        },
+                    )
+                    .await;
+                    return;
+                }
+            };
+
+            // Zeroize the transport key now that the encrypted bundle has been received.
+            active.session.clear_shared_key();
+            active.session.pending_bundle = Some(decrypted);
+            active.session.status = PairingStatus::BundleReady;
+            drop(guard);
+
+            let _ = write_pairing_msg(
+                &mut stream,
+                &PairingWireMsg::BundleAck {
+                    ok: true,
+                    error: None,
+                },
+            )
+            .await;
+            let _ = app.emit("device_link_bundle_received", summary);
+        }
+        PairingWireMsg::Cancel { .. } => {
+            let mut guard = pairing_state.0.lock().await;
+            *guard = None;
+        }
+        _ => {}
+    }
+}
+
+#[tauri::command]
+async fn start_device_link_receiver(
+    app: AppHandle,
+    sockets: State<'_, SocketsState>,
+    pairing_state: State<'_, PairingState>,
+) -> Result<DeviceLinkReceiverInfo, String> {
+    // Cancel and zeroize any previous session
+    {
+        let mut guard = pairing_state.0.lock().await;
+        *guard = None;
+    }
+
+    let session = PairingSession::new_receiver();
+    let session_id = session.session_id.clone();
+    let pk_b64 = B64URL.encode(session.our_pubkey);
+    let pair_token = session.pair_token.clone();
+    let expires_at_ms = session.expires_at_ms;
+
+    let tor_client_opt = {
+        let g = sockets.tor_client.read().await;
+        g.clone()
+    };
+
+    let (endpoint, transport, abort_handle) = if let Some(tor_client) = tor_client_opt {
+        let nick_str = format!("nullpoint-pair-{}", random_hex_token(4));
+        let nick = nick_str
+            .parse()
+            .map_err(|e| format!("Invalid pairing onion nickname: {e}"))?;
+        let cfg = tor_hsservice::config::OnionServiceConfigBuilder::default()
+            .nickname(nick)
+            .build()
+            .map_err(|e| format!("Pairing onion config error: {e}"))?;
+        let (service, mut rend_requests) = tor_client
+            .launch_onion_service(cfg)
+            .map_err(|e| format!("Failed to launch ephemeral pairing onion service: {e}"))?
+            .ok_or_else(|| "Ephemeral pairing onion service launched in dormant mode.".to_string())?;
+        let onion_addr = service
+            .onion_address()
+            .map(|a| {
+                let s = format!("{}", a.display_unredacted()).to_ascii_lowercase();
+                if s.ends_with(".onion") {
+                    s
+                } else {
+                    format!("{s}.onion")
+                }
+            })
+            .ok_or_else(|| "Ephemeral pairing onion service has no address.".to_string())?;
+
+        let app_task = app.clone();
+        let ps_task = pairing_state.inner().clone();
+        let sid_task = session_id.clone();
+        let join = tauri::async_runtime::spawn(async move {
+            use futures::StreamExt;
+            use tor_cell::relaycell::msg::Connected;
+            let _service_guard = service;
+            let deadline = tokio::time::sleep(Duration::from_secs(90));
+            tokio::pin!(deadline);
+            tokio::select! {
+                _ = &mut deadline => {}
+                _ = async {
+                    if let Some(rend_req) = rend_requests.next().await {
+                        if let Ok(mut stream_reqs) = rend_req.accept().await {
+                            if let Some(stream_req) = stream_reqs.next().await {
+                                if let Ok(data_stream) = stream_req.accept(Connected::new_empty()).await {
+                                    handle_receiver_pairing_stream(
+                                        Box::new(data_stream),
+                                        sid_task,
+                                        app_task,
+                                        ps_task,
+                                    ).await;
+                                }
+                            }
+                        }
+                    }
+                } => {}
+            }
+        });
+        (
+            format!("{onion_addr}:{PAIRING_VIRTUAL_PORT}"),
+            "tor".to_string(),
+            join.inner().abort_handle(),
+        )
+    } else {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("Failed to bind local loopback pairing socket: {e}"))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| format!("Failed to read local pairing address: {e}"))?;
+        let app_task = app.clone();
+        let ps_task = pairing_state.inner().clone();
+        let sid_task = session_id.clone();
+        let join = tauri::async_runtime::spawn(async move {
+            if let Ok(Ok((tcp, _))) =
+                tokio::time::timeout(Duration::from_secs(90), listener.accept()).await
+            {
+                handle_receiver_pairing_stream(Box::new(tcp), sid_task, app_task, ps_task).await;
+            }
+        });
+        (
+            local_addr.to_string(),
+            "loopback".to_string(),
+            join.inner().abort_handle(),
+        )
+    };
+
+    let link_uri = format!(
+        "nullpoint-pair://{session_id}@{endpoint}?pk={pk_b64}&tok={pair_token}&exp={expires_at_ms}"
+    );
+
+    {
+        let mut guard = pairing_state.0.lock().await;
+        *guard = Some(ActivePairing {
+            session,
+            sender_stream: None,
+            listener_abort: Some(abort_handle),
+        });
+    }
+
+    Ok(DeviceLinkReceiverInfo {
+        session_id,
+        link_uri,
+        transport,
+        expires_at_ms,
+    })
+}
+
+#[tauri::command]
+async fn initiate_device_link_sender(
+    link_uri: String,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    pairing_state: State<'_, PairingState>,
+) -> Result<DeviceLinkSasInfo, String> {
+    vault.require_unlocked()?;
+    let parsed = parse_device_link_uri(&link_uri)?;
+
+    // Cancel any previous pairing session
+    {
+        let mut guard = pairing_state.0.lock().await;
+        *guard = None;
+    }
+
+    let mut session = PairingSession::new_sender(
+        parsed.session_id.clone(),
+        parsed.pair_token.clone(),
+        parsed.expires_at_ms,
+    );
+    let our_pub_b64 = B64URL.encode(session.our_pubkey);
+    let sas_code = session.derive_session(parsed.receiver_pubkey)?;
+
+    let mut stream: BoxedPairingStream = if parsed.transport == "tor" {
+        let client_opt = {
+            let g = sockets.tor_client.read().await;
+            g.clone()
+        };
+        let tor_client = client_opt.ok_or_else(|| {
+            "Tor client is still bootstrapping; wait a moment before linking over .onion."
+                .to_string()
+        })?;
+        let tor_stream = tokio::time::timeout(
+            Duration::from_secs(30),
+            tor_client.connect(&parsed.endpoint),
+        )
+        .await
+        .map_err(|_| "Timed out connecting to new device over Tor (30s).".to_string())?
+        .map_err(|e| format!("Tor pairing connection failed: {e}"))?;
+        Box::new(tor_stream)
+    } else {
+        let tcp = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::net::TcpStream::connect(&parsed.endpoint),
+        )
+        .await
+        .map_err(|_| "Timed out connecting to loopback pairing endpoint.".to_string())?
+        .map_err(|e| format!("Loopback pairing connection failed: {e}"))?;
+        Box::new(tcp)
+    };
+
+    write_pairing_msg(
+        &mut stream,
+        &PairingWireMsg::Hello {
+            session_id: parsed.session_id.clone(),
+            pair_token: parsed.pair_token,
+            sender_pubkey_b64: our_pub_b64,
+        },
+    )
+    .await?;
+
+    let ack = tokio::time::timeout(Duration::from_secs(20), read_pairing_msg(&mut stream))
+        .await
+        .map_err(|_| "Timed out waiting for pairing handshake acknowledgement.".to_string())??;
+
+    match ack {
+        PairingWireMsg::HelloAck { ok: true, .. } => {}
+        PairingWireMsg::HelloAck {
+            ok: false, error, ..
+        } => {
+            return Err(error.unwrap_or_else(|| "Pairing rejected by receiver.".to_string()));
+        }
+        _ => return Err("Unexpected response during device pairing handshake.".to_string()),
+    }
+
+    let info = DeviceLinkSasInfo {
+        session_id: parsed.session_id,
+        sas_code,
+        peer_endpoint: parsed.endpoint,
+        transport: parsed.transport,
+        expires_at_ms: parsed.expires_at_ms,
+    };
+
+    let mut guard = pairing_state.0.lock().await;
+    *guard = Some(ActivePairing {
+        session,
+        sender_stream: Some(stream),
+        listener_abort: None,
+    });
+
+    Ok(info)
+}
+
+#[tauri::command]
+async fn confirm_device_link_transfer(
+    vault: State<'_, Arc<VaultState>>,
+    pairing_state: State<'_, PairingState>,
+) -> Result<(), String> {
+    vault.require_unlocked()?;
+    let mut active = {
+        let mut guard = pairing_state.0.lock().await;
+        guard
+            .take()
+            .ok_or_else(|| "No active device linking session.".to_string())?
+    };
+
+    if active.session.role != PairingRole::Sender {
+        return Err("Active pairing session is not in sender role.".to_string());
+    }
+    active.session.ensure_active()?;
+    let shared_key = active
+        .session
+        .shared_key
+        .ok_or_else(|| "Pairing shared key missing.".to_string())?;
+    let mut stream = active
+        .sender_stream
+        .take()
+        .ok_or_else(|| "Pairing stream already closed.".to_string())?;
+
+    let bundle = vault.export_transfer_bundle()?;
+    let mut bundle_json = serde_json::to_vec(&bundle)
+        .map_err(|e| format!("Failed to serialize transfer bundle: {e}"))?;
+    let (nonce_b64, ciphertext_b64) = encrypt_pairing_payload(&shared_key, &bundle_json)?;
+    bundle_json.zeroize();
+    drop(bundle); // zeroizes ed_seed via ZeroizeOnDrop
+
+    write_pairing_msg(
+        &mut stream,
+        &PairingWireMsg::Bundle {
+            session_id: active.session.session_id.clone(),
+            nonce_b64,
+            ciphertext_b64,
+        },
+    )
+    .await?;
+
+    let ack = tokio::time::timeout(Duration::from_secs(30), read_pairing_msg(&mut stream))
+        .await
+        .map_err(|_| "Timed out waiting for receiver vault confirmation.".to_string())??;
+
+    // `active` drops here, zeroizing session key material.
+    match ack {
+        PairingWireMsg::BundleAck { ok: true, .. } => Ok(()),
+        PairingWireMsg::BundleAck {
+            ok: false, error, ..
+        } => Err(error.unwrap_or_else(|| "Receiver rejected transferred vault.".to_string())),
+        _ => Err("Unexpected response after sending vault bundle.".to_string()),
+    }
+}
+
+#[tauri::command]
+async fn finalize_linked_vault(
+    local_password: String,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
+    pairing_state: State<'_, PairingState>,
+) -> Result<AccountProfile, String> {
+    if local_password.len() < 10 {
+        return Err("Local master password must be at least 10 characters.".to_string());
+    }
+
+    let mut active = {
+        let mut guard = pairing_state.0.lock().await;
+        guard
+            .take()
+            .ok_or_else(|| "No pending linked vault session found.".to_string())?
+    };
+
+    if active.session.role != PairingRole::Receiver {
+        return Err("Active pairing session is not in receiver role.".to_string());
+    }
+    active.session.ensure_active()?;
+    let mut bundle_bytes = active
+        .session
+        .pending_bundle
+        .take()
+        .ok_or_else(|| "Vault bundle has not been received yet.".to_string())?;
+
+    let bundle: VaultTransferBundle = serde_json::from_slice(&bundle_bytes)
+        .map_err(|e| format!("Corrupt transferred vault bundle: {e}"))?;
+    bundle_bytes.zeroize();
+
+    let profile = vault.import_transfer_bundle(&bundle, &local_password)?;
+    drop(bundle); // zeroizes ed_seed
+    drop(active); // zeroizes session
+
+    sockets.outbox_notify.notify_one();
+    spawn_deck_transports_on_unlock(&app, vault.inner(), deck_state.inner(), &sockets.tor_client);
+    Ok(profile)
 }
 
 #[tauri::command]
@@ -2313,6 +3158,65 @@ async fn leave_deck(
     Ok(())
 }
 
+#[tauri::command]
+async fn join_voice_channel(
+    deck_id: String,
+    channel: String,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<VoiceSessionInfo, String> {
+    join_voice_channel_inner(
+        &deck_id,
+        &channel,
+        vault.inner(),
+        deck_state.inner(),
+        Some(&sockets.tor_client),
+        Some(app),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn leave_voice_channel(
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<(), String> {
+    leave_voice_channel_inner(vault.inner(), deck_state.inner(), Some(app)).await
+}
+
+#[tauri::command]
+async fn set_voice_mute(
+    muted: bool,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<VoiceSessionInfo, String> {
+    set_voice_mute_inner(muted, vault.inner(), deck_state.inner(), Some(app)).await
+}
+
+#[tauri::command]
+async fn set_voice_deafen(
+    deafened: bool,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<VoiceSessionInfo, String> {
+    set_voice_deafen_inner(deafened, vault.inner(), deck_state.inner(), Some(app)).await
+}
+
+#[tauri::command]
+async fn send_voice_audio_frame(
+    pcm_b64: String,
+    level: u8,
+    vault: State<'_, Arc<VaultState>>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<(), String> {
+    send_voice_audio_frame_inner(&pcm_b64, level, vault.inner(), deck_state.inner()).await
+}
+
 pub fn is_disallowed_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -2726,12 +3630,27 @@ fn build_tor_client_config(
 }
 
 pub(crate) fn onion_status_is_published(status_debug: &str) -> bool {
-    !status_debug.contains("Shutdown")
-        && !status_debug.contains("Recovering")
-        && !status_debug.contains("Bootstrapping")
-        && !status_debug.contains("DegradedUnreachable")
-        && !status_debug.contains("Broken")
-        && (status_debug.contains("Running") || status_debug.contains("DegradedReachable"))
+    let Some(pub_idx) = status_debug.find("publisher:") else {
+        return false;
+    };
+    let pub_slice = &status_debug[pub_idx..];
+    let end_idx = pub_slice.find('}').map(|i| i + 1).unwrap_or(pub_slice.len());
+    let publisher = &pub_slice[..end_idx];
+
+    let publisher_ok = (publisher.contains("Running") || publisher.contains("DegradedReachable"))
+        && !publisher.contains("Shutdown")
+        && !publisher.contains("Bootstrapping")
+        && !publisher.contains("Recovering")
+        && !publisher.contains("DegradedUnreachable")
+        && !publisher.contains("Broken");
+
+    let ipt_not_down = !status_debug.contains("ipt_mgr: ComponentStatus { state: Shutdown")
+        && !status_debug.contains("ipt_mgr: ComponentStatus { state: Bootstrapping")
+        && !status_debug.contains("ipt_mgr: ComponentStatus { state: Recovering")
+        && !status_debug.contains("ipt_mgr: ComponentStatus { state: DegradedUnreachable")
+        && !status_debug.contains("ipt_mgr: ComponentStatus { state: Broken");
+
+    publisher_ok && ipt_not_down
 }
 
 async fn bind_udp_with_fallback(preferred_port: u16) -> Result<UdpSocket, std::io::Error> {
@@ -2829,9 +3748,11 @@ pub fn run() {
             let close_to_tray_init = vault_state.get_close_to_tray().unwrap_or(true);
             let close_flag = Arc::new(AtomicBool::new(close_to_tray_init));
             let deck_state = Arc::new(DeckState::new());
+            let pairing_state = PairingState::default();
 
             app.manage(vault_state.clone());
             app.manage(deck_state.clone());
+            app.manage(pairing_state);
             app.manage(close_flag);
 
             // Build system tray icon & menu ("Open NullPoint", "Quit NullPoint")
@@ -3006,18 +3927,30 @@ pub fn run() {
                                     embed_json: item.message.embed_json.clone(),
                                 };
 
-                                attempt_outbox_delivery(
-                                    &h_flush,
-                                    &tor_flush,
-                                    &main_flush,
-                                    &peer_flush,
-                                    &in_flight_flush,
-                                    "main",
-                                    &target_addr,
-                                    &item.message.peer_pubkey,
-                                    &packet,
+                                let msg_id_timeout = item.message.id.clone();
+                                let delivery_res = tokio::time::timeout(
+                                    Duration::from_secs(20),
+                                    attempt_outbox_delivery(
+                                        &h_flush,
+                                        &tor_flush,
+                                        &main_flush,
+                                        &peer_flush,
+                                        &in_flight_flush,
+                                        "main",
+                                        &target_addr,
+                                        &item.message.peer_pubkey,
+                                        &packet,
+                                    ),
                                 )
                                 .await;
+                                if delivery_res.is_err() {
+                                    eprintln!(
+                                        "[OUTBOX TIMEOUT] {} timed out after 20s; continuing queue",
+                                        msg_id_timeout
+                                    );
+                                    let mut guard = in_flight_flush.lock().await;
+                                    guard.remove(&msg_id_timeout);
+                                }
                             }
                         }
                     });
@@ -3080,6 +4013,10 @@ pub fn run() {
             get_app_settings,
             set_close_to_tray,
             set_autostart_enabled,
+            start_device_link_receiver,
+            initiate_device_link_sender,
+            confirm_device_link_transfer,
+            finalize_linked_vault,
             send_friend_request,
             accept_friend_request,
             deny_friend_request,
@@ -3102,6 +4039,11 @@ pub fn run() {
             update_deck_metadata,
             delete_deck,
             leave_deck,
+            join_voice_channel,
+            leave_voice_channel,
+            set_voice_mute,
+            set_voice_deafen,
+            send_voice_audio_frame,
             load_decks,
             load_deck_messages,
             load_deck_members,
@@ -3410,10 +4352,16 @@ mod tests {
             "OnionServiceStatus { ipt_mgr: ComponentStatus { state: Running }, publisher: ComponentStatus { state: Shutdown } }"
         ));
         assert!(!onion_status_is_published(
+            "OnionServiceStatus { ipt_mgr: ComponentStatus { state: Running }, publisher: ComponentStatus { state: Bootstrapping } }"
+        ));
+        assert!(!onion_status_is_published(
             "OnionServiceStatus { ipt_mgr: ComponentStatus { state: Running }, publisher: ComponentStatus { state: Recovering } }"
         ));
         assert!(!onion_status_is_published(
             "OnionServiceStatus { ipt_mgr: ComponentStatus { state: Bootstrapping }, publisher: ComponentStatus { state: Shutdown } }"
+        ));
+        assert!(!onion_status_is_published(
+            "OnionServiceStatus { ipt_mgr: ComponentStatus { state: Running } }"
         ));
         assert!(onion_status_is_published(
             "OnionServiceStatus { ipt_mgr: ComponentStatus { state: Running }, publisher: ComponentStatus { state: Running } }"
@@ -3421,6 +4369,58 @@ mod tests {
         assert!(onion_status_is_published(
             "OnionServiceStatus { ipt_mgr: ComponentStatus { state: DegradedReachable }, publisher: ComponentStatus { state: Running } }"
         ));
+    }
+
+    #[test]
+    fn test_parse_device_link_uri_allows_onion_and_loopback_only() {
+        let pk = B64URL.encode([9u8; 32]);
+        let tok = "0123456789abcdef0123456789abcdef";
+        let future_exp = now_unix_ms() + 60_000;
+
+        let onion_uri = format!(
+            "nullpoint-pair://pair_abc@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion:9876?pk={pk}&tok={tok}&exp={future_exp}"
+        );
+        let parsed = parse_device_link_uri(&onion_uri).expect("valid onion uri");
+        assert_eq!(parsed.transport, "tor");
+        assert_eq!(parsed.session_id, "pair_abc");
+        assert_eq!(parsed.receiver_pubkey, [9u8; 32]);
+
+        let loop_uri = format!(
+            "nullpoint-pair://pair_loop@127.0.0.1:45123?pk={pk}&tok={tok}&exp={future_exp}"
+        );
+        let parsed_loop = parse_device_link_uri(&loop_uri).expect("valid loopback uri");
+        assert_eq!(parsed_loop.transport, "loopback");
+        assert_eq!(parsed_loop.endpoint, "127.0.0.1:45123");
+
+        // Reject clearnet IP
+        let clearnet_uri = format!(
+            "nullpoint-pair://pair_bad@93.184.216.34:9876?pk={pk}&tok={tok}&exp={future_exp}"
+        );
+        assert!(parse_device_link_uri(&clearnet_uri).is_err());
+
+        // Reject expired URI
+        let past_exp = now_unix_ms() - 1_000;
+        let expired_uri = format!(
+            "nullpoint-pair://pair_exp@127.0.0.1:45123?pk={pk}&tok={tok}&exp={past_exp}"
+        );
+        assert!(parse_device_link_uri(&expired_uri).is_err());
+    }
+
+    #[test]
+    fn test_notification_filter_settings_defaults() {
+        let minimal = serde_json::json!({
+            "user_status": "online",
+            "blocked_pubkeys": [],
+            "muted_dm_pubkeys": [],
+            "muted_servers": [],
+            "muted_channels": []
+        });
+        let parsed: NotificationFilterSettings =
+            serde_json::from_value(minimal).expect("deserialize legacy filter payload");
+        assert!(parsed.desktop_enabled);
+        assert!(parsed.dm_enabled);
+        assert!(parsed.friend_request_enabled);
+        assert!(parsed.deck_mention_enabled);
     }
 
     #[test]

@@ -4542,12 +4542,14 @@ dependencies = [
 
 [[package]]
 name = "nullpoint"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "argon2",
  "arti-client",
  "base64 0.22.1",
  "bip39",
+ "blake3",
+ "bytes",
  "chacha20poly1305",
  "ed25519-dalek 2.2.0",
  "futures",

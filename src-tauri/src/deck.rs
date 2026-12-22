@@ -3,7 +3,12 @@ use crate::vault::{
     VaultDeckMember, VaultDeckMessage, VaultDeckReaction, VaultMailboxEnvelope, VaultState,
 };
 use arti_client::{DataStream, TorClient};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use base64::{engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD}, Engine as _};
+use bytes::Bytes;
+use chacha20poly1305::{
+    aead::{Aead, KeyInit},
+    ChaCha20Poly1305, Nonce,
+};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use futures::StreamExt;
 use iroh::endpoint::{default_relay_mode, presets, RecvStream, SendStream};
@@ -22,10 +27,12 @@ use tor_cell::relaycell::msg::Connected;
 use tor_hsservice::config::OnionServiceConfigBuilder;
 use tor_hsservice::{HsNickname, RunningOnionService};
 use tor_rtcompat::PreferredRuntime;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const DECK_ALPN: &[u8] = b"nullpoint/deck/1";
 pub const GHOST_DECK_PORT: u16 = 9877;
+pub const VOICE_DATAGRAM_MAGIC: u8 = 0x56; // 'V'
+const MAX_VOICE_DATAGRAM_BYTES: usize = 1200;
 const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
 const GHOST_JOIN_TIMEOUT: Duration = Duration::from_secs(60);
 const GHOST_DIAL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(25);
@@ -232,10 +239,180 @@ pub enum DeckFrame {
     MailboxSync {
         envelopes: Vec<VaultMailboxEnvelope>,
     },
+    MailboxReady {
+        deck_id: String,
+        recipient_pubkey: String,
+    },
+    VoiceStateUpdate {
+        deck_id: String,
+        invite_secret: String,
+        channel: String,
+        pubkey: String,
+        alias: String,
+        joined: bool,
+        muted: bool,
+        deafened: bool,
+        #[serde(default)]
+        auth_ts: i64,
+        #[serde(default)]
+        sig: String,
+    },
+    VoiceRosterSync {
+        deck_id: String,
+        participants: Vec<VoiceParticipant>,
+    },
     Ack,
     Error {
         reason: String,
     },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VoiceParticipant {
+    pub pubkey: String,
+    pub alias: String,
+    pub channel: String,
+    pub muted: bool,
+    pub deafened: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceSessionInfo {
+    pub deck_id: String,
+    pub channel: String,
+    pub muted: bool,
+    pub deafened: bool,
+    pub participants: Vec<VoiceParticipant>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VoiceRosterEvent {
+    pub deck_id: String,
+    pub participants: Vec<VoiceParticipant>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VoiceAudioFrameEvent {
+    pub deck_id: String,
+    pub channel: String,
+    pub sender_pubkey: String,
+    pub pcm_b64: String,
+    pub level: u8,
+}
+
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct ActiveVoiceSession {
+    pub deck_id: String,
+    pub channel: String,
+    pub muted: bool,
+    pub deafened: bool,
+    pub is_host: bool,
+    pub key: [u8; 32],
+}
+
+pub fn derive_voice_key(invite_secret: &str, deck_id: &str, channel: &str) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_derive_key("nullpoint-live-voice-v1");
+    hasher.update(invite_secret.trim().as_bytes());
+    hasher.update(b"|");
+    hasher.update(deck_id.trim().as_bytes());
+    hasher.update(b"|");
+    hasher.update(channel.trim().to_ascii_lowercase().as_bytes());
+    let mut key = [0u8; 32];
+    hasher.finalize_xof().fill(&mut key);
+    key
+}
+
+/// Wire layout:
+/// `[0x56][deck_id_len:u8][deck_id][channel_len:u8][channel][nonce:12][chacha20poly1305 ciphertext]`
+/// Plaintext:
+/// `[pubkey_len:u8][sender_pubkey][level:u8][pcm_i16_le_bytes...]`
+pub fn pack_voice_datagram(
+    key: &[u8; 32],
+    deck_id: &str,
+    channel: &str,
+    sender_pubkey: &str,
+    level: u8,
+    pcm_bytes: &[u8],
+) -> Result<Vec<u8>, String> {
+    let deck_b = deck_id.trim().as_bytes();
+    let ch_b = channel.trim().as_bytes();
+    let pk_b = sender_pubkey.trim().as_bytes();
+    if deck_b.is_empty() || deck_b.len() > 120 || ch_b.is_empty() || ch_b.len() > 80 || pk_b.len() > 120 {
+        return Err("Voice datagram header exceeds size limits.".to_string());
+    }
+    let mut plaintext = Vec::with_capacity(2 + pk_b.len() + pcm_bytes.len());
+    plaintext.push(pk_b.len() as u8);
+    plaintext.extend_from_slice(pk_b);
+    plaintext.push(level);
+    plaintext.extend_from_slice(pcm_bytes);
+
+    let mut nonce_bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let cipher = ChaCha20Poly1305::new(key.into());
+    let ciphertext = cipher
+        .encrypt(&Nonce::from(nonce_bytes), plaintext.as_slice())
+        .map_err(|e| format!("Voice encryption error: {e}"))?;
+
+    let total = 1 + 1 + deck_b.len() + 1 + ch_b.len() + 12 + ciphertext.len();
+    if total > MAX_VOICE_DATAGRAM_BYTES {
+        return Err(format!("Voice datagram too large ({total} > {MAX_VOICE_DATAGRAM_BYTES} bytes)."));
+    }
+
+    let mut out = Vec::with_capacity(total);
+    out.push(VOICE_DATAGRAM_MAGIC);
+    out.push(deck_b.len() as u8);
+    out.extend_from_slice(deck_b);
+    out.push(ch_b.len() as u8);
+    out.extend_from_slice(ch_b);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+pub fn unpack_voice_datagram_header(raw: &[u8]) -> Option<(&str, &str, &[u8; 12], &[u8])> {
+    if raw.len() < 16 || raw[0] != VOICE_DATAGRAM_MAGIC {
+        return None;
+    }
+    let mut pos = 1usize;
+    let dlen = *raw.get(pos)? as usize;
+    pos += 1;
+    let deck_id = std::str::from_utf8(raw.get(pos..pos + dlen)?).ok()?;
+    pos += dlen;
+    let clen = *raw.get(pos)? as usize;
+    pos += 1;
+    let channel = std::str::from_utf8(raw.get(pos..pos + clen)?).ok()?;
+    pos += clen;
+    let nonce: &[u8; 12] = raw.get(pos..pos + 12)?.try_into().ok()?;
+    pos += 12;
+    let ct = raw.get(pos..)?;
+    if ct.len() < 16 {
+        return None;
+    }
+    Some((deck_id, channel, nonce, ct))
+}
+
+pub fn decrypt_voice_datagram(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    ciphertext: &[u8],
+) -> Result<(String, u8, Vec<u8>), String> {
+    let cipher = ChaCha20Poly1305::new(key.into());
+    let plain = cipher
+        .decrypt(&Nonce::from(*nonce), ciphertext)
+        .map_err(|_| "Voice datagram decryption failed".to_string())?;
+    if plain.len() < 2 {
+        return Err("Malformed voice frame payload".to_string());
+    }
+    let pk_len = plain[0] as usize;
+    if plain.len() < 2 + pk_len {
+        return Err("Truncated voice sender pubkey".to_string());
+    }
+    let sender_pubkey = std::str::from_utf8(&plain[1..1 + pk_len])
+        .map_err(|_| "Invalid voice sender UTF-8".to_string())?
+        .to_string();
+    let level = plain[1 + pk_len];
+    let pcm = plain[2 + pk_len..].to_vec();
+    Ok((sender_pubkey, level, pcm))
 }
 
 #[derive(Debug, Clone)]
@@ -281,6 +458,14 @@ pub enum DeckBroadcastEvent {
         message_id: String,
         reactions: Vec<VaultDeckReaction>,
     },
+    MailboxReady {
+        deck_id: String,
+        recipient_pubkey: String,
+    },
+    VoiceRosterSync {
+        deck_id: String,
+        participants: Vec<VoiceParticipant>,
+    },
 }
 
 pub struct DeckState {
@@ -292,6 +477,10 @@ pub struct DeckState {
     pub ghost_tasks: AsyncMutex<HashMap<String, Vec<tokio::task::AbortHandle>>>,
     pub kicked_pubkeys: RwLock<HashMap<String, HashSet<String>>>,
     pub mailbox_sink: RwLock<Option<mpsc::UnboundedSender<Vec<VaultMailboxEnvelope>>>>,
+    pub live_host_conns: RwLock<HashMap<String, Vec<(String, iroh::endpoint::Connection)>>>,
+    pub live_client_conns: RwLock<HashMap<String, iroh::endpoint::Connection>>,
+    pub voice_session: RwLock<Option<ActiveVoiceSession>>,
+    pub voice_rosters: RwLock<HashMap<String, HashMap<String, VoiceParticipant>>>,
     pub started: AsyncMutex<bool>,
 }
 
@@ -306,8 +495,89 @@ impl DeckState {
             ghost_tasks: AsyncMutex::new(HashMap::new()),
             kicked_pubkeys: RwLock::new(HashMap::new()),
             mailbox_sink: RwLock::new(None),
+            live_host_conns: RwLock::new(HashMap::new()),
+            live_client_conns: RwLock::new(HashMap::new()),
+            voice_session: RwLock::new(None),
+            voice_rosters: RwLock::new(HashMap::new()),
             started: AsyncMutex::new(false),
         }
+    }
+
+    pub async fn register_live_host_conn(
+        &self,
+        deck_id: &str,
+        peer_pubkey: &str,
+        conn: iroh::endpoint::Connection,
+    ) {
+        let canon = canonical_ed25519_pubkey(peer_pubkey);
+        let stable_id = conn.stable_id();
+        let mut guard = self.live_host_conns.write().await;
+        let list = guard.entry(deck_id.to_string()).or_default();
+        list.retain(|(_, c)| c.stable_id() != stable_id && c.close_reason().is_none());
+        list.push((canon, conn));
+    }
+
+    pub async fn unregister_live_host_conn_id(&self, stable_id: usize) {
+        let mut guard = self.live_host_conns.write().await;
+        for list in guard.values_mut() {
+            list.retain(|(_, c)| c.stable_id() != stable_id && c.close_reason().is_none());
+        }
+    }
+
+    pub async fn set_live_client_conn(&self, deck_id: &str, conn: iroh::endpoint::Connection) {
+        let mut guard = self.live_client_conns.write().await;
+        guard.insert(deck_id.to_string(), conn);
+    }
+
+    pub async fn get_voice_roster(&self, deck_id: &str) -> Vec<VoiceParticipant> {
+        let guard = self.voice_rosters.read().await;
+        let mut list: Vec<VoiceParticipant> = guard
+            .get(deck_id)
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default();
+        list.sort_by(|a, b| a.alias.to_lowercase().cmp(&b.alias.to_lowercase()));
+        list
+    }
+
+    pub async fn update_voice_participant(
+        &self,
+        deck_id: &str,
+        participant: VoiceParticipant,
+        joined: bool,
+    ) -> Vec<VoiceParticipant> {
+        let canon = canonical_ed25519_pubkey(&participant.pubkey);
+        let mut guard = self.voice_rosters.write().await;
+        let map = guard.entry(deck_id.to_string()).or_default();
+        if joined {
+            map.insert(
+                canon.clone(),
+                VoiceParticipant {
+                    pubkey: canon,
+                    ..participant
+                },
+            );
+        } else {
+            map.remove(&canon);
+        }
+        let mut list: Vec<VoiceParticipant> = map.values().cloned().collect();
+        list.sort_by(|a, b| a.alias.to_lowercase().cmp(&b.alias.to_lowercase()));
+        list
+    }
+
+    pub async fn replace_voice_roster(&self, deck_id: &str, participants: &[VoiceParticipant]) {
+        let mut guard = self.voice_rosters.write().await;
+        let mut map = HashMap::new();
+        for p in participants {
+            let canon = canonical_ed25519_pubkey(&p.pubkey);
+            map.insert(
+                canon.clone(),
+                VoiceParticipant {
+                    pubkey: canon,
+                    ..p.clone()
+                },
+            );
+        }
+        guard.insert(deck_id.to_string(), map);
     }
 
     pub async fn mark_kicked(&self, deck_id: &str, pubkey: &str) {
@@ -363,6 +633,24 @@ impl DeckState {
         {
             let mut guard = self.active_subscribers.lock().await;
             guard.remove(deck_id);
+        }
+        {
+            let mut guard = self.live_host_conns.write().await;
+            guard.remove(deck_id);
+        }
+        {
+            let mut guard = self.live_client_conns.write().await;
+            guard.remove(deck_id);
+        }
+        {
+            let mut guard = self.voice_rosters.write().await;
+            guard.remove(deck_id);
+        }
+        {
+            let mut guard = self.voice_session.write().await;
+            if guard.as_ref().map(|s| s.deck_id == deck_id).unwrap_or(false) {
+                *guard = None;
+            }
         }
     }
 
@@ -1077,6 +1365,7 @@ pub async fn start_ghost_deck_service(
                                             DeckSend::Tor(send_half),
                                             "ghost",
                                             Some(&did_inner),
+                                            None,
                                             v_inner,
                                             ds_inner,
                                             a_inner,
@@ -1241,24 +1530,104 @@ fn authorize_host_deck(
     }
 }
 
+fn spawn_live_datagram_reader(
+    conn: iroh::endpoint::Connection,
+    is_host_conn: bool,
+    vault: Arc<VaultState>,
+    deck_state: Arc<DeckState>,
+    app: Option<AppHandle>,
+) {
+    let stable_id = conn.stable_id();
+    tokio::spawn(async move {
+        while let Ok(data) = conn.read_datagram().await {
+            let Some((deck_id, channel, nonce, ciphertext)) = unpack_voice_datagram_header(&data) else {
+                continue;
+            };
+            let Ok(Some(deck)) = vault.get_deck(deck_id) else {
+                continue;
+            };
+            if deck.transport_mode != "live" {
+                continue;
+            }
+            if is_host_conn {
+                // Relay opaque encrypted datagram to all other connected peers on this Live Deck.
+                let targets: Vec<iroh::endpoint::Connection> = {
+                    let guard = deck_state.live_host_conns.read().await;
+                    guard
+                        .get(deck_id)
+                        .map(|list| {
+                            list.iter()
+                                .filter(|(_, c)| c.stable_id() != stable_id && c.close_reason().is_none())
+                                .map(|(_, c)| c.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                for target in targets {
+                    let _ = target.send_datagram(data.clone());
+                }
+            }
+            // If local user is joined to this exact (deck_id, channel) and not deafened, decrypt & emit.
+            let local_key_opt = {
+                let guard = deck_state.voice_session.read().await;
+                guard.as_ref().and_then(|s| {
+                    if s.deck_id == deck_id && s.channel == channel && !s.deafened {
+                        Some(s.key)
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(key) = local_key_opt {
+                if let Ok((sender_pubkey, level, pcm)) = decrypt_voice_datagram(&key, nonce, ciphertext) {
+                    if let Some(ref handle) = app {
+                        let _ = handle.emit(
+                            "voice_audio_frame",
+                            VoiceAudioFrameEvent {
+                                deck_id: deck_id.to_string(),
+                                channel: channel.to_string(),
+                                sender_pubkey,
+                                pcm_b64: B64.encode(&pcm),
+                                level,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        if is_host_conn {
+            deck_state.unregister_live_host_conn_id(stable_id).await;
+        }
+    });
+}
+
 async fn handle_incoming_connection(
     conn: iroh::endpoint::Connection,
     vault: Arc<VaultState>,
     deck_state: Arc<DeckState>,
     app: Option<AppHandle>,
 ) {
+    spawn_live_datagram_reader(
+        conn.clone(),
+        true,
+        vault.clone(),
+        deck_state.clone(),
+        app.clone(),
+    );
     loop {
         match conn.accept_bi().await {
             Ok((send, recv)) => {
                 let v = vault.clone();
                 let ds = deck_state.clone();
                 let a = app.clone();
+                let c = conn.clone();
                 tokio::spawn(async move {
                     handle_deck_stream(
                         DeckRecv::Quic(recv),
                         DeckSend::Quic(send),
                         "live",
                         None,
+                        Some(c),
                         v,
                         ds,
                         a,
@@ -1269,6 +1638,7 @@ async fn handle_incoming_connection(
             Err(_) => break,
         }
     }
+    deck_state.unregister_live_host_conn_id(conn.stable_id()).await;
 }
 
 async fn handle_deck_stream(
@@ -1276,6 +1646,7 @@ async fn handle_deck_stream(
     mut send: DeckSend,
     transport_tag: &str,
     pinned_deck_id: Option<&str>,
+    live_conn: Option<iroh::endpoint::Connection>,
     vault: Arc<VaultState>,
     deck_state: Arc<DeckState>,
     app: Option<AppHandle>,
@@ -1391,6 +1762,25 @@ async fn handle_deck_stream(
                 return;
             }
 
+            if deck.transport_mode == "live" {
+                if let Some(conn) = live_conn.clone() {
+                    deck_state
+                        .register_live_host_conn(&deck.deck_id, &canon_sender, conn)
+                        .await;
+                }
+                let roster = deck_state.get_voice_roster(&deck.deck_id).await;
+                if !roster.is_empty() {
+                    let _ = write_frame(
+                        &mut send,
+                        &DeckFrame::VoiceRosterSync {
+                            deck_id: deck.deck_id.clone(),
+                            participants: roster,
+                        },
+                    )
+                    .await;
+                }
+            }
+
             deck_state
                 .broadcast_event(
                     &deck.deck_id,
@@ -1499,6 +1889,31 @@ async fn handle_deck_stream(
                                     channel,
                                     message_id,
                                     reactions,
+                                },
+                                false,
+                            ),
+                            DeckBroadcastEvent::MailboxReady {
+                                deck_id,
+                                recipient_pubkey,
+                            } => {
+                                if canonical_ed25519_pubkey(&recipient_pubkey) != canon_sender {
+                                    continue;
+                                }
+                                (
+                                    DeckFrame::MailboxReady {
+                                        deck_id,
+                                        recipient_pubkey,
+                                    },
+                                    false,
+                                )
+                            }
+                            DeckBroadcastEvent::VoiceRosterSync {
+                                deck_id,
+                                participants,
+                            } => (
+                                DeckFrame::VoiceRosterSync {
+                                    deck_id,
+                                    participants,
                                 },
                                 false,
                             ),
@@ -2021,18 +2436,120 @@ async fn handle_deck_stream(
                     let _ = write_frame(&mut send, &DeckFrame::Ack).await;
                     send.finish_stream().await;
                     let (host_pubkey, _) = current_identity_pair(&vault);
-                    if !host_pubkey.is_empty()
-                        && canonical_ed25519_pubkey(&envelope.recipient_pubkey) == host_pubkey
-                    {
+                    if !host_pubkey.is_empty() && canon_recipient == host_pubkey {
                         if let Ok(picked) =
                             vault.pickup_mailbox_envelopes(&deck.deck_id, &host_pubkey)
                         {
                             deck_state.notify_mailbox(picked).await;
                         }
+                    } else {
+                        deck_state
+                            .broadcast_event(
+                                &deck.deck_id,
+                                DeckBroadcastEvent::MailboxReady {
+                                    deck_id: deck.deck_id.clone(),
+                                    recipient_pubkey: canon_recipient,
+                                },
+                            )
+                            .await;
                     }
                 }
                 Err(e) => send_error_and_finish(&mut send, e).await,
             }
+        }
+        DeckFrame::VoiceStateUpdate {
+            deck_id,
+            invite_secret,
+            channel,
+            pubkey,
+            alias,
+            joined,
+            muted,
+            deafened,
+            auth_ts,
+            sig,
+        } => {
+            let deck = match authorize_host_deck(
+                &vault,
+                &deck_id,
+                &invite_secret,
+                transport_tag,
+                pinned_deck_id,
+            ) {
+                Ok(d) => d,
+                Err(reason) => {
+                    send_error_and_finish(&mut send, reason).await;
+                    return;
+                }
+            };
+            if deck.transport_mode != "live" {
+                send_error_and_finish(
+                    &mut send,
+                    "Voice channels are disabled on Ghost Decks to preserve Tor IP anonymity.",
+                )
+                .await;
+                return;
+            }
+            let canon_pk = canonical_ed25519_pubkey(&pubkey);
+            let ts_str = auth_ts.to_string();
+            let joined_str = if joined { "1" } else { "0" };
+            let muted_str = if muted { "1" } else { "0" };
+            let deaf_str = if deafened { "1" } else { "0" };
+            if let Err(reason) = verify_deck_action(
+                &canon_pk,
+                "voice_state",
+                &[
+                    &deck.deck_id,
+                    &invite_secret,
+                    &channel,
+                    &canon_pk,
+                    joined_str,
+                    muted_str,
+                    deaf_str,
+                    &ts_str,
+                ],
+                &sig,
+            ) {
+                send_error_and_finish(&mut send, reason).await;
+                return;
+            }
+            if vault
+                .is_pubkey_banned(&deck.deck_id, &canon_pk)
+                .unwrap_or(false)
+            {
+                send_error_and_finish(&mut send, "DECK_BANNED: Banned from this Deck.").await;
+                return;
+            }
+            if let Some(conn) = live_conn.clone() {
+                deck_state
+                    .register_live_host_conn(&deck.deck_id, &canon_pk, conn)
+                    .await;
+            }
+            let participants = deck_state
+                .update_voice_participant(
+                    &deck.deck_id,
+                    VoiceParticipant {
+                        pubkey: canon_pk,
+                        alias,
+                        channel,
+                        muted,
+                        deafened,
+                    },
+                    joined,
+                )
+                .await;
+            emit_voice_roster(&app, &deck.deck_id, &participants);
+            deck_state
+                .broadcast_event(
+                    &deck.deck_id,
+                    DeckBroadcastEvent::VoiceRosterSync {
+                        deck_id: deck.deck_id.clone(),
+                        participants,
+                    },
+                )
+                .await;
+            let _ = write_frame(&mut send, &DeckFrame::Ack).await;
+            send.finish_stream().await;
         }
         DeckFrame::MailboxFetch {
             deck_id,
@@ -2150,12 +2667,27 @@ async fn connect_ghost_stream_once(
     }
 }
 
-async fn open_deck_bi_stream(
+fn emit_voice_roster(app: &Option<AppHandle>, deck_id: &str, participants: &[VoiceParticipant]) {
+    if let Some(handle) = app {
+        let _ = handle.emit(
+            "voice_roster_updated",
+            VoiceRosterEvent {
+                deck_id: deck_id.to_string(),
+                participants: participants.to_vec(),
+            },
+        );
+    }
+}
+
+async fn open_deck_bi_stream_with_opt_conn(
     transport_mode: &str,
     host_endpoint_id: &str,
     host_addr_ticket: Option<&str>,
+    deck_id_for_live_cache: Option<&str>,
+    vault: Option<&Arc<VaultState>>,
     deck_state: &Arc<DeckState>,
     tor_client_holder: Option<&TorClientHolder>,
+    app: Option<&AppHandle>,
 ) -> Result<(DeckSend, DeckRecv), String> {
     if transport_mode.eq_ignore_ascii_case("ghost") {
         let holder = tor_client_holder.ok_or_else(|| {
@@ -2193,11 +2725,49 @@ async fn open_deck_bi_stream(
         .connect(target_addr, DECK_ALPN)
         .await
         .map_err(|e| format!("Failed connecting to Live Deck over iroh: {e}"))?;
+
+    if let (Some(did), Some(v)) = (deck_id_for_live_cache, vault) {
+        let prev_id = {
+            let guard = deck_state.live_client_conns.read().await;
+            guard.get(did).map(|c| c.stable_id())
+        };
+        if prev_id != Some(conn.stable_id()) {
+            deck_state.set_live_client_conn(did, conn.clone()).await;
+            spawn_live_datagram_reader(
+                conn.clone(),
+                false,
+                v.clone(),
+                deck_state.clone(),
+                app.cloned(),
+            );
+        }
+    }
+
     let (send, recv) = conn
         .open_bi()
         .await
         .map_err(|e| format!("Failed opening iroh stream: {e}"))?;
     Ok((DeckSend::Quic(send), DeckRecv::Quic(recv)))
+}
+
+async fn open_deck_bi_stream(
+    transport_mode: &str,
+    host_endpoint_id: &str,
+    host_addr_ticket: Option<&str>,
+    deck_state: &Arc<DeckState>,
+    tor_client_holder: Option<&TorClientHolder>,
+) -> Result<(DeckSend, DeckRecv), String> {
+    open_deck_bi_stream_with_opt_conn(
+        transport_mode,
+        host_endpoint_id,
+        host_addr_ticket,
+        None,
+        None,
+        deck_state,
+        tor_client_holder,
+        None,
+    )
+    .await
 }
 
 async fn ensure_live_endpoint_ready(
@@ -2547,8 +3117,9 @@ async fn apply_sync_and_stream(
     deck_id: &str,
     mut recv: DeckRecv,
     expect_snapshot: bool,
-    vault: &VaultState,
-    deck_state: &DeckState,
+    vault: &Arc<VaultState>,
+    deck_state: &Arc<DeckState>,
+    tor_client_holder: Option<&TorClientHolder>,
     app: &Option<AppHandle>,
 ) -> StreamExit {
     let (my_pubkey, _) = current_identity_pair(vault);
@@ -2746,6 +3317,62 @@ async fn apply_sync_and_stream(
             DeckFrame::MailboxSync { envelopes } => {
                 deck_state.notify_mailbox(envelopes).await;
             }
+            DeckFrame::MailboxReady {
+                deck_id: did,
+                recipient_pubkey,
+            } => {
+                if canonical_ed25519_pubkey(&recipient_pubkey) == canon_my {
+                    if let Ok(Some(d)) = vault.get_deck(&did) {
+                        let v_mb = vault.clone();
+                        let ds_mb = deck_state.clone();
+                        let tor_mb = tor_client_holder.cloned();
+                        let my_pk_mb = canon_my.clone();
+                        tokio::spawn(async move {
+                            let auth_ts = now_unix_secs();
+                            let ts_str = auth_ts.to_string();
+                            let Ok(sig) = sign_with_vault(
+                                &v_mb,
+                                "mailbox_fetch",
+                                &[&d.deck_id, &d.invite_secret, &my_pk_mb, &ts_str],
+                            ) else {
+                                return;
+                            };
+                            if let Ok((mut send, mut recv)) = open_deck_bi_stream(
+                                &d.transport_mode,
+                                &d.host_endpoint_id,
+                                d.host_addr_ticket.as_deref(),
+                                &ds_mb,
+                                tor_mb.as_ref(),
+                            )
+                            .await
+                            {
+                                let req = DeckFrame::MailboxFetch {
+                                    deck_id: d.deck_id.clone(),
+                                    invite_secret: d.invite_secret.clone(),
+                                    recipient_pubkey: my_pk_mb,
+                                    auth_ts,
+                                    sig,
+                                };
+                                if write_frame(&mut send, &req).await.is_ok() {
+                                    send.finish_stream().await;
+                                    if let Ok(Some(DeckFrame::MailboxSync { envelopes })) =
+                                        read_frame(&mut recv).await
+                                    {
+                                        ds_mb.notify_mailbox(envelopes).await;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            DeckFrame::VoiceRosterSync {
+                deck_id: did,
+                participants,
+            } => {
+                deck_state.replace_voice_roster(&did, &participants).await;
+                emit_voice_roster(app, &did, &participants);
+            }
             _ => {}
         }
     }
@@ -2782,7 +3409,15 @@ async fn spawn_deck_subscriber(
 
         loop {
             if let Some(recv) = pending_recv.take() {
-                if apply_sync_and_stream(&deck.deck_id, recv, false, &vault, &deck_state, &app)
+                if apply_sync_and_stream(
+                    &deck.deck_id,
+                    recv,
+                    false,
+                    &vault,
+                    &deck_state,
+                    tor_client_holder.as_ref(),
+                    &app,
+                )
                     .await
                     == StreamExit::RevokedOrDeleted
                 {
@@ -2808,12 +3443,19 @@ async fn spawn_deck_subscriber(
                 break;
             }
 
-            if let Ok((mut send, recv)) = open_deck_bi_stream(
+            if let Ok((mut send, recv)) = open_deck_bi_stream_with_opt_conn(
                 &latest_deck.transport_mode,
                 &latest_deck.host_endpoint_id,
                 latest_deck.host_addr_ticket.as_deref(),
+                if latest_deck.transport_mode == "live" {
+                    Some(&latest_deck.deck_id)
+                } else {
+                    None
+                },
+                Some(&vault),
                 &deck_state,
                 tor_client_holder.as_ref(),
+                app.as_ref(),
             )
             .await
             {
@@ -2825,6 +3467,7 @@ async fn spawn_deck_subscriber(
                         true,
                         &vault,
                         &deck_state,
+                        tor_client_holder.as_ref(),
                         &app,
                     )
                     .await
@@ -3232,6 +3875,419 @@ pub async fn sync_mailbox_from_remote_host(
     }
 }
 
+async fn send_voice_state_to_host(
+    deck: &VaultDeck,
+    channel: &str,
+    joined: bool,
+    muted: bool,
+    deafened: bool,
+    vault: &Arc<VaultState>,
+    deck_state: &Arc<DeckState>,
+) -> Result<(), String> {
+    let (raw_pk, alias) = current_identity_pair(vault);
+    let canon_pk = canonical_ed25519_pubkey(&raw_pk);
+    let auth_ts = now_unix_secs();
+    let ts_str = auth_ts.to_string();
+    let joined_str = if joined { "1" } else { "0" };
+    let muted_str = if muted { "1" } else { "0" };
+    let deaf_str = if deafened { "1" } else { "0" };
+    let sig = sign_with_vault(
+        vault,
+        "voice_state",
+        &[
+            &deck.deck_id,
+            &deck.invite_secret,
+            channel,
+            &canon_pk,
+            joined_str,
+            muted_str,
+            deaf_str,
+            &ts_str,
+        ],
+    )?;
+    let _ = send_frame_to_host(
+        deck,
+        DeckFrame::VoiceStateUpdate {
+            deck_id: deck.deck_id.clone(),
+            invite_secret: deck.invite_secret.clone(),
+            channel: channel.to_string(),
+            pubkey: canon_pk,
+            alias,
+            joined,
+            muted,
+            deafened,
+            auth_ts,
+            sig,
+        },
+        vault,
+        deck_state,
+        None,
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn join_voice_channel_inner(
+    deck_id: &str,
+    channel: &str,
+    vault: &Arc<VaultState>,
+    deck_state: &Arc<DeckState>,
+    tor_client_holder: Option<&TorClientHolder>,
+    app: Option<AppHandle>,
+) -> Result<VoiceSessionInfo, String> {
+    vault.require_unlocked()?;
+    let clean_channel = channel.trim().to_ascii_lowercase();
+    if clean_channel.is_empty() {
+        return Err("Voice channel name cannot be empty.".to_string());
+    }
+    let deck = vault
+        .get_deck(deck_id)?
+        .ok_or_else(|| format!("Deck not found: {deck_id}"))?;
+    if deck.transport_mode != "live" {
+        return Err(
+            "Voice channels are strictly disabled on Ghost Decks to preserve Tor IP anonymity."
+                .to_string(),
+        );
+    }
+
+    ensure_live_endpoint_ready(
+        &deck.transport_mode,
+        vault,
+        deck_state,
+        tor_client_holder,
+        app.clone(),
+    )
+    .await?;
+
+    // Leave any previous voice session cleanly
+    let prev = {
+        let mut guard = deck_state.voice_session.write().await;
+        guard.take()
+    };
+    if let Some(old) = prev {
+        if let Ok(Some(old_deck)) = vault.get_deck(&old.deck_id) {
+            let (raw_pk, alias) = current_identity_pair(vault);
+            let participants = deck_state
+                .update_voice_participant(
+                    &old_deck.deck_id,
+                    VoiceParticipant {
+                        pubkey: raw_pk,
+                        alias,
+                        channel: old.channel.clone(),
+                        muted: true,
+                        deafened: true,
+                    },
+                    false,
+                )
+                .await;
+            emit_voice_roster(&app, &old_deck.deck_id, &participants);
+            if old_deck.is_host {
+                deck_state
+                    .broadcast_event(
+                        &old_deck.deck_id,
+                        DeckBroadcastEvent::VoiceRosterSync {
+                            deck_id: old_deck.deck_id.clone(),
+                            participants,
+                        },
+                    )
+                    .await;
+            } else {
+                let _ = send_voice_state_to_host(
+                    &old_deck,
+                    &old.channel,
+                    false,
+                    true,
+                    true,
+                    vault,
+                    deck_state,
+                )
+                .await;
+            }
+        }
+    }
+
+    let key = derive_voice_key(&deck.invite_secret, &deck.deck_id, &clean_channel);
+    {
+        let mut guard = deck_state.voice_session.write().await;
+        *guard = Some(ActiveVoiceSession {
+            deck_id: deck.deck_id.clone(),
+            channel: clean_channel.clone(),
+            muted: false,
+            deafened: false,
+            is_host: deck.is_host,
+            key,
+        });
+    }
+
+    let (raw_pk, alias) = current_identity_pair(vault);
+    let participants = deck_state
+        .update_voice_participant(
+            &deck.deck_id,
+            VoiceParticipant {
+                pubkey: raw_pk,
+                alias,
+                channel: clean_channel.clone(),
+                muted: false,
+                deafened: false,
+            },
+            true,
+        )
+        .await;
+    emit_voice_roster(&app, &deck.deck_id, &participants);
+
+    if deck.is_host {
+        deck_state
+            .broadcast_event(
+                &deck.deck_id,
+                DeckBroadcastEvent::VoiceRosterSync {
+                    deck_id: deck.deck_id.clone(),
+                    participants: participants.clone(),
+                },
+            )
+            .await;
+    } else {
+        // Ensure client has an active Live QUIC connection cached for datagrams
+        if let Ok((mut send, recv)) = open_deck_bi_stream_with_opt_conn(
+            &deck.transport_mode,
+            &deck.host_endpoint_id,
+            deck.host_addr_ticket.as_deref(),
+            Some(&deck.deck_id),
+            Some(vault),
+            deck_state,
+            tor_client_holder,
+            app.as_ref(),
+        )
+        .await
+        {
+            let auth = build_auth_subscribe(vault, &deck);
+            let _ = write_frame(&mut send, &auth).await;
+            drop(recv);
+        }
+        send_voice_state_to_host(&deck, &clean_channel, true, false, false, vault, deck_state)
+            .await?;
+    }
+
+    Ok(VoiceSessionInfo {
+        deck_id: deck.deck_id,
+        channel: clean_channel,
+        muted: false,
+        deafened: false,
+        participants,
+    })
+}
+
+pub async fn leave_voice_channel_inner(
+    vault: &Arc<VaultState>,
+    deck_state: &Arc<DeckState>,
+    app: Option<AppHandle>,
+) -> Result<(), String> {
+    let Some(session) = ({
+        let mut guard = deck_state.voice_session.write().await;
+        guard.take()
+    }) else {
+        return Ok(());
+    };
+    let (raw_pk, alias) = current_identity_pair(vault);
+    let participants = deck_state
+        .update_voice_participant(
+            &session.deck_id,
+            VoiceParticipant {
+                pubkey: raw_pk,
+                alias,
+                channel: session.channel.clone(),
+                muted: session.muted,
+                deafened: session.deafened,
+            },
+            false,
+        )
+        .await;
+    emit_voice_roster(&app, &session.deck_id, &participants);
+
+    if let Ok(Some(deck)) = vault.get_deck(&session.deck_id) {
+        if deck.is_host {
+            deck_state
+                .broadcast_event(
+                    &deck.deck_id,
+                    DeckBroadcastEvent::VoiceRosterSync {
+                        deck_id: deck.deck_id.clone(),
+                        participants,
+                    },
+                )
+                .await;
+        } else {
+            let _ = send_voice_state_to_host(
+                &deck,
+                &session.channel,
+                false,
+                session.muted,
+                session.deafened,
+                vault,
+                deck_state,
+            )
+            .await;
+        }
+    }
+    Ok(())
+}
+
+async fn update_voice_flags_inner(
+    new_muted: Option<bool>,
+    new_deafened: Option<bool>,
+    vault: &Arc<VaultState>,
+    deck_state: &Arc<DeckState>,
+    app: Option<AppHandle>,
+) -> Result<VoiceSessionInfo, String> {
+    let (deck_id, channel, muted, deafened, is_host) = {
+        let mut guard = deck_state.voice_session.write().await;
+        let session = guard
+            .as_mut()
+            .ok_or_else(|| "Not currently connected to a voice channel.".to_string())?;
+        if let Some(m) = new_muted {
+            session.muted = m;
+        }
+        if let Some(d) = new_deafened {
+            session.deafened = d;
+            if d {
+                session.muted = true;
+            }
+        }
+        (
+            session.deck_id.clone(),
+            session.channel.clone(),
+            session.muted,
+            session.deafened,
+            session.is_host,
+        )
+    };
+
+    let (raw_pk, alias) = current_identity_pair(vault);
+    let participants = deck_state
+        .update_voice_participant(
+            &deck_id,
+            VoiceParticipant {
+                pubkey: raw_pk,
+                alias,
+                channel: channel.clone(),
+                muted,
+                deafened,
+            },
+            true,
+        )
+        .await;
+    emit_voice_roster(&app, &deck_id, &participants);
+
+    if let Ok(Some(deck)) = vault.get_deck(&deck_id) {
+        if is_host {
+            deck_state
+                .broadcast_event(
+                    &deck.deck_id,
+                    DeckBroadcastEvent::VoiceRosterSync {
+                        deck_id: deck.deck_id.clone(),
+                        participants: participants.clone(),
+                    },
+                )
+                .await;
+        } else {
+            let _ =
+                send_voice_state_to_host(&deck, &channel, true, muted, deafened, vault, deck_state)
+                    .await;
+        }
+    }
+
+    Ok(VoiceSessionInfo {
+        deck_id,
+        channel,
+        muted,
+        deafened,
+        participants,
+    })
+}
+
+pub async fn set_voice_mute_inner(
+    muted: bool,
+    vault: &Arc<VaultState>,
+    deck_state: &Arc<DeckState>,
+    app: Option<AppHandle>,
+) -> Result<VoiceSessionInfo, String> {
+    update_voice_flags_inner(Some(muted), None, vault, deck_state, app).await
+}
+
+pub async fn set_voice_deafen_inner(
+    deafened: bool,
+    vault: &Arc<VaultState>,
+    deck_state: &Arc<DeckState>,
+    app: Option<AppHandle>,
+) -> Result<VoiceSessionInfo, String> {
+    update_voice_flags_inner(None, Some(deafened), vault, deck_state, app).await
+}
+
+pub async fn send_voice_audio_frame_inner(
+    pcm_b64: &str,
+    level: u8,
+    vault: &Arc<VaultState>,
+    deck_state: &Arc<DeckState>,
+) -> Result<(), String> {
+    let (deck_id, channel, key, is_host, muted, deafened) = {
+        let guard = deck_state.voice_session.read().await;
+        let Some(session) = guard.as_ref() else {
+            return Ok(());
+        };
+        (
+            session.deck_id.clone(),
+            session.channel.clone(),
+            session.key,
+            session.is_host,
+            session.muted,
+            session.deafened,
+        )
+    };
+    if muted || deafened {
+        return Ok(());
+    }
+    let pcm_bytes = B64
+        .decode(pcm_b64.trim())
+        .map_err(|e| format!("Invalid PCM base64 frame: {e}"))?;
+    let (raw_pk, _) = current_identity_pair(vault);
+    let canon_pk = canonical_ed25519_pubkey(&raw_pk);
+    let datagram = Bytes::from(pack_voice_datagram(
+        &key,
+        &deck_id,
+        &channel,
+        &canon_pk,
+        level,
+        &pcm_bytes,
+    )?);
+
+    if is_host {
+        let targets: Vec<iroh::endpoint::Connection> = {
+            let guard = deck_state.live_host_conns.read().await;
+            guard
+                .get(&deck_id)
+                .map(|list| {
+                    list.iter()
+                        .filter(|(_, c)| c.close_reason().is_none())
+                        .map(|(_, c)| c.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        for target in targets {
+            let _ = target.send_datagram(datagram.clone());
+        }
+    } else {
+        let conn_opt = {
+            let guard = deck_state.live_client_conns.read().await;
+            guard.get(&deck_id).cloned()
+        };
+        if let Some(conn) = conn_opt {
+            if conn.close_reason().is_none() {
+                let _ = conn.send_datagram(datagram);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3360,5 +4416,111 @@ mod tests {
             "DECK_BANNED: You are permanently banned from this Deck."
         ));
         assert!(!is_transient_tor_hs_error("Invalid Deck invite secret"));
+    }
+
+    #[test]
+    fn test_deck_frame_roundtrip_mailbox_variants() {
+        let ready = DeckFrame::MailboxReady {
+            deck_id: "deck_mb".to_string(),
+            recipient_pubkey: "ed25519_bob".to_string(),
+        };
+        let bytes = serde_json::to_vec(&ready).expect("serialize ready");
+        let parsed: DeckFrame = serde_json::from_slice(&bytes).expect("deserialize ready");
+        match parsed {
+            DeckFrame::MailboxReady {
+                deck_id,
+                recipient_pubkey,
+            } => {
+                assert_eq!(deck_id, "deck_mb");
+                assert_eq!(recipient_pubkey, "ed25519_bob");
+            }
+            _ => panic!("unexpected variant"),
+        }
+
+        let drop_frame = DeckFrame::MailboxDrop {
+            deck_id: "deck_mb".to_string(),
+            invite_secret: "sec".to_string(),
+            envelope: VaultMailboxEnvelope {
+                id: "env_1".to_string(),
+                deck_id: "deck_mb".to_string(),
+                recipient_pubkey: "ed25519_bob".to_string(),
+                ephemeral_pubkey: "eph".to_string(),
+                nonce_b64: "nonce".to_string(),
+                ciphertext_b64: "ct".to_string(),
+                created_at: 1_800_000_000,
+            },
+            actor_pubkey: "ed25519_alice".to_string(),
+            auth_ts: 1_800_000_000,
+            sig: "sig".to_string(),
+        };
+        let dbytes = serde_json::to_vec(&drop_frame).expect("serialize drop");
+        let dparsed: DeckFrame = serde_json::from_slice(&dbytes).expect("deserialize drop");
+        assert!(matches!(dparsed, DeckFrame::MailboxDrop { .. }));
+    }
+
+    #[test]
+    fn test_voice_datagram_encrypt_decrypt_roundtrip_and_tamper_reject() {
+        let key = derive_voice_key("invite_secret_xyz", "deck_live_1", "general");
+        let wrong_key = derive_voice_key("other_secret", "deck_live_1", "general");
+        let pcm = vec![42u8; 640]; // 20ms @ 16kHz mono PCM16
+
+        let dg = pack_voice_datagram(&key, "deck_live_1", "general", "ed25519_alice", 77, &pcm)
+            .expect("pack datagram");
+        assert!(dg.len() <= MAX_VOICE_DATAGRAM_BYTES);
+
+        let (did, ch, nonce, ct) = unpack_voice_datagram_header(&dg).expect("unpack header");
+        assert_eq!(did, "deck_live_1");
+        assert_eq!(ch, "general");
+
+        let (sender, level, out_pcm) = decrypt_voice_datagram(&key, nonce, ct).expect("decrypt");
+        assert_eq!(sender, "ed25519_alice");
+        assert_eq!(level, 77);
+        assert_eq!(out_pcm, pcm);
+
+        assert!(decrypt_voice_datagram(&wrong_key, nonce, ct).is_err());
+
+        let mut tampered = dg.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xAA;
+        let (_, _, t_nonce, t_ct) = unpack_voice_datagram_header(&tampered).expect("unpack tampered");
+        assert!(decrypt_voice_datagram(&key, t_nonce, t_ct).is_err());
+    }
+
+    #[test]
+    fn test_voice_channel_rejects_ghost_deck() {
+        let path = std::env::temp_dir().join(format!(
+            "nullpoint_voice_ghost_test_{}.db",
+            rand::random::<u64>()
+        ));
+        let vault = Arc::new(VaultState::new(path.clone()).expect("init vault"));
+        vault
+            .create_account("alice".to_string(), "strong-password-123".to_string())
+            .expect("create account");
+        vault
+            .save_deck(
+                "deck_ghost_v",
+                "Secret Ghost",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion",
+                "sec_ghost",
+                true,
+                &["general".to_string()],
+                "ghost",
+            )
+            .expect("save ghost deck");
+
+        let ds = Arc::new(DeckState::new());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let err = rt
+            .block_on(join_voice_channel_inner(
+                "deck_ghost_v",
+                "general",
+                &vault,
+                &ds,
+                None,
+                None,
+            ))
+            .expect_err("ghost deck must reject voice");
+        assert!(err.contains("Ghost Decks"));
+        let _ = std::fs::remove_file(path);
     }
 }
