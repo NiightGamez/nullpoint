@@ -1,10 +1,14 @@
 import React, { useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   formatKeyCode,
   type NullPointSettings,
   type SoundPreset,
 } from "../settings";
 import { playNotificationSound, SOUND_PRESETS } from "../audio/sounds";
+
+const isTauriEnv = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 export type SettingsTabId =
   | "account"
@@ -108,8 +112,9 @@ export default function SettingsModal(props: SettingsModalProps) {
     onResetSenderLink,
   } = props;
 
-  const [audioInputs, setAudioInputs] = useState<MediaDeviceInfo[]>([]);
-  const [audioOutputs, setAudioOutputs] = useState<MediaDeviceInfo[]>([]);
+  const [audioInputs, setAudioInputs] = useState<Array<{ id: string; label: string }>>([]);
+  const [audioOutputs, setAudioOutputs] = useState<Array<{ id: string; label: string }>>([]);
+  const [audioBackendLabel, setAudioBackendLabel] = useState<"native" | "browser">("native");
   const [micTesting, setMicTesting] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
   const [micTestError, setMicTestError] = useState("");
@@ -119,19 +124,45 @@ export default function SettingsModal(props: SettingsModalProps) {
   const micStreamRef = useRef<MediaStream | null>(null);
   const micCtxRef = useRef<AudioContext | null>(null);
   const micRafRef = useRef<number | null>(null);
+  const nativeMicActiveRef = useRef<boolean>(false);
 
   const refreshDevices = async () => {
+    // 1. Prefer native Rust `cpal` enumeration (works reliably with PipeWire / ALSA / WASAPI).
+    if (isTauriEnv) {
+      try {
+        const res = await invoke<{ inputs: string[]; outputs: string[] }>("list_audio_devices");
+        setAudioInputs(res.inputs.map((name) => ({ id: name, label: name })));
+        setAudioOutputs(res.outputs.map((name) => ({ id: name, label: name })));
+        setAudioBackendLabel("native");
+        return;
+      } catch {
+        // fall through to browser fallback
+      }
+    }
     try {
       if (!navigator.mediaDevices?.enumerateDevices) return;
       const list = await navigator.mediaDevices.enumerateDevices();
-      setAudioInputs(list.filter((d) => d.kind === "audioinput"));
-      setAudioOutputs(list.filter((d) => d.kind === "audiooutput"));
+      setAudioInputs(
+        list
+          .filter((d) => d.kind === "audioinput")
+          .map((d, i) => ({ id: d.deviceId, label: d.label || `Microphone ${i + 1}` }))
+      );
+      setAudioOutputs(
+        list
+          .filter((d) => d.kind === "audiooutput")
+          .map((d, i) => ({ id: d.deviceId, label: d.label || `Speaker ${i + 1}` }))
+      );
+      setAudioBackendLabel("browser");
     } catch {
       // ignore permission/device errors
     }
   };
 
   const stopMicTest = () => {
+    if (nativeMicActiveRef.current && isTauriEnv) {
+      nativeMicActiveRef.current = false;
+      invoke("stop_mic_test").catch(() => {});
+    }
     if (micRafRef.current !== null) {
       cancelAnimationFrame(micRafRef.current);
       micRafRef.current = null;
@@ -151,6 +182,21 @@ export default function SettingsModal(props: SettingsModalProps) {
   const startMicTest = async () => {
     setMicTestError("");
     stopMicTest();
+    // 1. Try native Rust `cpal` mic test first.
+    if (isTauriEnv) {
+      try {
+        await invoke("start_mic_test", {
+          deviceName: settings.audio.inputDeviceId || null,
+          inputVolume: settings.audio.inputVolume,
+        });
+        nativeMicActiveRef.current = true;
+        setMicTesting(true);
+        return;
+      } catch (nativeErr: any) {
+        setMicTestError(`Native mic fallback: ${nativeErr}`);
+      }
+    }
+    // 2. Fallback to Web Audio `AnalyserNode` only if native `cpal` returned an error.
     try {
       const audioConstraint: MediaTrackConstraints = {
         noiseSuppression: settings.audio.noiseSuppression,
@@ -173,6 +219,7 @@ export default function SettingsModal(props: SettingsModalProps) {
       gain.connect(analyser);
       const data = new Uint8Array(analyser.frequencyBinCount);
       setMicTesting(true);
+      setMicTestError("");
       refreshDevices();
 
       const tick = () => {
@@ -193,6 +240,22 @@ export default function SettingsModal(props: SettingsModalProps) {
       setMicTesting(false);
     }
   };
+
+  useEffect(() => {
+    if (!isTauriEnv) return;
+    let active = true;
+    let unsub: (() => void) | undefined;
+    listen<{ level: number; peak: number }>("mic_level", (ev) => {
+      if (!active || !nativeMicActiveRef.current) return;
+      setMicLevel(ev.payload.level);
+    }).then((fn) => {
+      unsub = fn;
+    });
+    return () => {
+      active = false;
+      unsub?.();
+    };
+  }, []);
 
   useEffect(() => {
     if (open && activeTab === "audio") {
@@ -290,14 +353,14 @@ export default function SettingsModal(props: SettingsModalProps) {
         }
       }}
     >
-      <div className="w-full max-w-4xl h-[min(86vh,720px)] rounded-2xl bg-[#090c12] border border-white/[0.1] shadow-[0_24px_80px_rgba(0,0,0,0.85)] overflow-hidden flex font-sans">
+      <div className="w-[min(94vw,56rem)] h-[min(86vh,720px)] max-w-full rounded-2xl bg-[#090c12] border border-white/[0.1] shadow-[0_24px_80px_rgba(0,0,0,0.85)] overflow-hidden flex font-sans">
         {/* Left Navigation Sidebar */}
-        <nav className="w-56 flex-shrink-0 bg-[#07090e] border-r border-white/[0.07] p-4 flex flex-col justify-between">
+        <nav className="w-40 md:w-48 lg:w-52 flex-shrink-0 min-h-0 overflow-y-auto bg-[#07090e] border-r border-white/[0.07] p-3 md:p-4 flex flex-col justify-between gap-3">
           <div className="space-y-4">
             <div className="flex items-center gap-2.5 px-2 pt-1">
               {logo}
-              <div>
-                <div className="text-xs font-mono font-bold tracking-widest text-white uppercase">
+              <div className="min-w-0">
+                <div className="text-xs font-mono font-bold tracking-widest text-white uppercase truncate">
                   SETTINGS
                 </div>
                 <div className="text-[10px] font-mono text-cyan-400/80">v{appVersion}</div>
@@ -312,7 +375,7 @@ export default function SettingsModal(props: SettingsModalProps) {
                     key={t.id}
                     type="button"
                     onClick={() => onChangeTab(t.id)}
-                    className={`w-full px-3 py-2 rounded-lg text-left text-xs font-mono transition-all cursor-pointer border ${
+                    className={`w-full px-2.5 md:px-3 py-2 rounded-lg text-left text-xs font-mono transition-all cursor-pointer border leading-tight truncate ${
                       active
                         ? "bg-cyan-500/15 border-cyan-500/35 text-cyan-200 font-semibold"
                         : "bg-transparent border-transparent text-slate-400 hover:text-slate-200 hover:bg-white/[0.04]"
@@ -331,16 +394,16 @@ export default function SettingsModal(props: SettingsModalProps) {
               stopMicTest();
               onClose();
             }}
-            className="w-full py-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] text-[11px] font-mono text-slate-300 uppercase tracking-wider cursor-pointer"
+            className="w-full py-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] text-[11px] font-mono text-slate-300 uppercase tracking-wider cursor-pointer flex-shrink-0"
           >
             Close [Esc]
           </button>
         </nav>
 
         {/* Right Content Panel */}
-        <div className="flex-1 flex flex-col min-w-0">
-          <header className="h-14 px-6 border-b border-white/[0.07] flex items-center justify-between flex-shrink-0">
-            <h2 className="text-sm font-mono font-bold uppercase tracking-wider text-white">
+        <div className="flex-1 flex flex-col min-w-0 min-h-0">
+          <header className="min-h-14 py-2 px-4 sm:px-6 border-b border-white/[0.07] flex items-center justify-between gap-2 flex-shrink-0">
+            <h2 className="text-sm font-mono font-bold uppercase tracking-wider text-white truncate">
               {TABS.find((t) => t.id === activeTab)?.label}
             </h2>
             <button
@@ -349,13 +412,13 @@ export default function SettingsModal(props: SettingsModalProps) {
                 stopMicTest();
                 onClose();
               }}
-              className="text-xs font-mono text-slate-400 hover:text-white cursor-pointer"
+              className="text-xs font-mono text-slate-400 hover:text-white cursor-pointer flex-shrink-0"
             >
               [CLOSE]
             </button>
           </header>
 
-          <div className="flex-1 overflow-y-auto p-6 space-y-5">
+          <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-5 min-w-0">
             {/* ACCOUNT & SECURITY */}
             {activeTab === "account" && (
               <div className="space-y-4">
@@ -459,7 +522,7 @@ export default function SettingsModal(props: SettingsModalProps) {
                 <div className="p-4 rounded-xl bg-white/[0.02] border border-white/[0.07] space-y-3">
                   <div className="flex items-center justify-between">
                     <span className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
-                      Audio Devices
+                      Audio Devices ({audioBackendLabel === "native" ? "Native cpal" : "Browser fallback"})
                     </span>
                     <button
                       type="button"
@@ -481,8 +544,8 @@ export default function SettingsModal(props: SettingsModalProps) {
                       >
                         <option value="">System Default</option>
                         {audioInputs.map((d, i) => (
-                          <option key={d.deviceId || i} value={d.deviceId}>
-                            {d.label || `Microphone ${i + 1}`}
+                          <option key={d.id || i} value={d.id}>
+                            {d.label}
                           </option>
                         ))}
                       </select>
@@ -498,8 +561,8 @@ export default function SettingsModal(props: SettingsModalProps) {
                       >
                         <option value="">System Default</option>
                         {audioOutputs.map((d, i) => (
-                          <option key={d.deviceId || i} value={d.deviceId}>
-                            {d.label || `Speaker ${i + 1}`}
+                          <option key={d.id || i} value={d.id}>
+                            {d.label}
                           </option>
                         ))}
                       </select>

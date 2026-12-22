@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useId } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
 import { QRCodeSVG } from "qrcode.react";
@@ -149,6 +149,146 @@ interface VoiceSessionInfo {
   muted: boolean;
   deafened: boolean;
   participants: VoiceParticipant[];
+  native_capture_active?: boolean;
+}
+
+interface MessageAttachment {
+  transfer_id: string;
+  file_name: string;
+  size_bytes: number;
+  mime_type: string;
+  sha256_hex: string;
+  local_path?: string | null;
+}
+
+function inferMimeType(fileName: string, provided?: string): string {
+  if (provided && provided.trim().includes("/")) {
+    return provided.trim().toLowerCase();
+  }
+  const ext = fileName.includes(".") ? fileName.split(".").pop()!.toLowerCase() : "";
+  switch (ext) {
+    case "png":
+      return "image/png";
+    case "jpg":
+    case "jpeg":
+      return "image/jpeg";
+    case "gif":
+      return "image/gif";
+    case "webp":
+      return "image/webp";
+    case "svg":
+      return "image/svg+xml";
+    case "bmp":
+      return "image/bmp";
+    case "avif":
+      return "image/avif";
+    case "mp4":
+    case "m4v":
+      return "video/mp4";
+    case "webm":
+      return "video/webm";
+    case "mov":
+      return "video/quicktime";
+    case "mkv":
+      return "video/x-matroska";
+    case "mp3":
+      return "audio/mpeg";
+    case "wav":
+      return "audio/wav";
+    case "ogg":
+    case "oga":
+      return "audio/ogg";
+    case "flac":
+      return "audio/flac";
+    case "pdf":
+      return "application/pdf";
+    case "txt":
+    case "md":
+    case "log":
+    case "csv":
+      return "text/plain";
+    case "json":
+      return "application/json";
+    case "zip":
+      return "application/zip";
+    default:
+      return "application/octet-stream";
+  }
+}
+
+interface FileTransferProgressEvent {
+  transfer_id: string;
+  message_id?: string | null;
+  direction: "tx" | "rx";
+  file_name: string;
+  transferred_bytes: number;
+  total_bytes: number;
+  status: "active" | "completed" | "error";
+  saved_path?: string | null;
+  sha256_verified: boolean;
+  sha256_hex?: string | null;
+  error?: string | null;
+  target_id: string;
+}
+
+const MAX_FILE_TRANSFER_BYTES = 524_288_000; // 500 MB
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function extractDirectMediaUrl(text: string): { url: string; kind: "video" | "image" } | null {
+  const match = text.match(/https?:\/\/[^\s<>()]+/gi);
+  if (!match) return null;
+  for (const raw of match) {
+    const cleanPath = raw.split("?")[0].split("#")[0].toLowerCase();
+    if (cleanPath.endsWith(".mp4")) return { url: raw, kind: "video" };
+    if (cleanPath.endsWith(".gif") || cleanPath.endsWith(".webp")) {
+      return { url: raw, kind: "image" };
+    }
+  }
+  return null;
+}
+
+function expandSlashCommand(raw: string, username: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("/")) return raw;
+  const sp = trimmed.indexOf(" ");
+  const cmd = (sp === -1 ? trimmed : trimmed.slice(0, sp)).toLowerCase();
+  const arg = sp === -1 ? "" : trimmed.slice(sp + 1).trim();
+
+  switch (cmd) {
+    case "/shrug":
+      return arg ? `${arg} ¯\\_(ツ)_/¯` : "¯\\_(ツ)_/¯";
+    case "/tableflip":
+      return arg ? `${arg} (╯°□°)╯︵ ┻━┻` : "(╯°□°)╯︵ ┻━┻";
+    case "/coinflip": {
+      const side = Math.random() < 0.5 ? "HEADS" : "TAILS";
+      return `*${username} flipped a coin: **${side}***`;
+    }
+    case "/roll": {
+      const m = arg.match(/^(\d{1,3})d(\d{1,4})$/i);
+      if (!m) return raw;
+      const count = Math.min(100, Math.max(1, Number(m[1])));
+      const sides = Math.min(1000, Math.max(2, Number(m[2])));
+      const rolls: number[] = [];
+      let total = 0;
+      for (let i = 0; i < count; i++) {
+        const r = Math.floor(Math.random() * sides) + 1;
+        rolls.push(r);
+        total += r;
+      }
+      const detail = count <= 10 ? `[${rolls.join(", ")}] = ` : "";
+      return `*${username} rolled ${count}d${sides}: ${detail}**${total}***`;
+    }
+    case "/me":
+      return arg ? `*${username} ${arg}*` : raw;
+    default:
+      return raw;
+  }
 }
 
 interface VoiceRosterEvent {
@@ -163,6 +303,33 @@ interface VoiceAudioFrameEvent {
   pcm_b64: string;
   level: number;
 }
+
+interface VoiceSpeakingEvent {
+  deck_id: string;
+  channel: string;
+  pubkey: string;
+  speaking: boolean;
+}
+
+interface TypingUpdateEvent {
+  scope: "dm" | "deck";
+  target_id: string;
+  channel: string | null;
+  sender_pubkey: string;
+  sender_alias: string;
+  is_typing: boolean;
+}
+
+interface TypingPeerEntry {
+  alias: string;
+  expiresAt: number;
+}
+
+const canonPubkey = (raw?: string | null): string => {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return "";
+  return trimmed.startsWith("ed25519_") ? trimmed : `ed25519_${trimmed}`;
+};
 
 export type UserStatus = "online" | "idle" | "dnd" | "invisible";
 
@@ -198,6 +365,7 @@ type Packet =
       status?: MessageStatus;
       reply_to_id?: string | null;
       embed_json?: string | null;
+      attachments?: MessageAttachment[];
     }
   | {
       kind: "server";
@@ -210,6 +378,7 @@ type Packet =
       timestamp: string;
       reply_to_id?: string | null;
       embed_json?: string | null;
+      attachments?: MessageAttachment[];
     };
 
 export type ContactStatus = "pending_outgoing" | "incoming_request" | "accepted";
@@ -237,6 +406,7 @@ interface VaultMessage {
   status: MessageStatus;
   reply_to_id?: string | null;
   embed_json?: string | null;
+  attachments?: MessageAttachment[];
 }
 
 interface MessageStatusEvent {
@@ -333,6 +503,181 @@ interface CreatedVaultResult {
   recovery_kit_uri: string;
 }
 
+interface DeckPermissions {
+  send_messages: boolean;
+  upload_files: boolean;
+  manage_messages: boolean;
+  kick_members: boolean;
+  ban_members: boolean;
+  timeout_members: boolean;
+  manage_channels: boolean;
+  manage_roles: boolean;
+  connect_voice: boolean;
+  speak_voice: boolean;
+}
+
+interface VaultDeckRole {
+  deck_id: string;
+  role_id: string;
+  name: string;
+  color: string;
+  position: number;
+  permissions: DeckPermissions;
+}
+
+interface VaultDeckMemberRole {
+  deck_id: string;
+  pubkey: string;
+  role_id: string;
+}
+
+interface VaultDeckMemberOverride {
+  deck_id: string;
+  pubkey: string;
+  allow: DeckPermissions;
+  deny: DeckPermissions;
+}
+
+interface DeckPermissionsSnapshot {
+  deck_id: string;
+  roles: VaultDeckRole[];
+  member_roles: VaultDeckMemberRole[];
+  overrides: VaultDeckMemberOverride[];
+  allow_file_uploads: boolean;
+  voice_channels: string[];
+}
+
+const PERMISSION_KEYS: Array<{ key: keyof DeckPermissions; label: string }> = [
+  { key: "send_messages", label: "Send Messages" },
+  { key: "upload_files", label: "Upload Files" },
+  { key: "manage_messages", label: "Manage Messages" },
+  { key: "kick_members", label: "Kick" },
+  { key: "ban_members", label: "Ban" },
+  { key: "timeout_members", label: "Timeout" },
+  { key: "manage_channels", label: "Manage Channels" },
+  { key: "manage_roles", label: "Manage Roles" },
+  { key: "connect_voice", label: "Connect Voice" },
+  { key: "speak_voice", label: "Speak" },
+];
+
+const EMPTY_DECK_PERMS: DeckPermissions = {
+  send_messages: false,
+  upload_files: false,
+  manage_messages: false,
+  kick_members: false,
+  ban_members: false,
+  timeout_members: false,
+  manage_channels: false,
+  manage_roles: false,
+  connect_voice: false,
+  speak_voice: false,
+};
+
+const ALL_DECK_PERMS: DeckPermissions = {
+  send_messages: true,
+  upload_files: true,
+  manage_messages: true,
+  kick_members: true,
+  ban_members: true,
+  timeout_members: true,
+  manage_channels: true,
+  manage_roles: true,
+  connect_voice: true,
+  speak_voice: true,
+};
+
+const DEFAULT_MEMBER_PERMS: DeckPermissions = {
+  send_messages: true,
+  upload_files: true,
+  manage_messages: false,
+  kick_members: false,
+  ban_members: false,
+  timeout_members: false,
+  manage_channels: false,
+  manage_roles: false,
+  connect_voice: true,
+  speak_voice: true,
+};
+
+const BUILTIN_ROLE_IDS = new Set(["owner", "admin", "mod", "member"]);
+
+function resolveEffectivePermissions(
+  deck: VaultDeck | undefined,
+  snapshot: DeckPermissionsSnapshot | undefined,
+  members: VaultDeckMember[],
+  pubkey: string
+): DeckPermissions {
+  if (!deck) return EMPTY_DECK_PERMS;
+  const cp = canonPubkey(pubkey);
+  const member = members.find((m) => canonPubkey(m.pubkey) === cp);
+  if (deck.is_host && !member) return ALL_DECK_PERMS;
+  if (member?.role === "owner") return ALL_DECK_PERMS;
+  if (member?.banned) return EMPTY_DECK_PERMS;
+
+  const roleMap = new Map<string, VaultDeckRole>();
+  if (snapshot) {
+    for (const r of snapshot.roles) roleMap.set(r.role_id, r);
+  }
+  const base = roleMap.get("member")?.permissions || DEFAULT_MEMBER_PERMS;
+  const perms: DeckPermissions = { ...base };
+  const mergeOr = (src?: DeckPermissions) => {
+    if (!src) return;
+    for (const { key } of PERMISSION_KEYS) {
+      if (src[key]) perms[key] = true;
+    }
+  };
+
+  if (member && member.role !== "member") {
+    if (member.role === "admin") mergeOr(roleMap.get("admin")?.permissions || ALL_DECK_PERMS);
+    else if (member.role === "mod") {
+      mergeOr(
+        roleMap.get("mod")?.permissions || {
+          ...DEFAULT_MEMBER_PERMS,
+          manage_messages: true,
+          kick_members: true,
+          timeout_members: true,
+        }
+      );
+    }
+  }
+  if (snapshot) {
+    for (const mr of snapshot.member_roles) {
+      if (canonPubkey(mr.pubkey) === cp) {
+        mergeOr(roleMap.get(mr.role_id)?.permissions);
+      }
+    }
+    const ov = snapshot.overrides.find((o) => canonPubkey(o.pubkey) === cp);
+    if (ov) {
+      mergeOr(ov.allow);
+      for (const { key } of PERMISSION_KEYS) {
+        if (ov.deny[key]) perms[key] = false;
+      }
+    }
+  }
+
+  const allowUploads = snapshot?.allow_file_uploads ?? deck.allow_file_uploads ?? true;
+  if (!allowUploads) {
+    perms.upload_files = false;
+  }
+  return perms;
+}
+
+function getAssignedRolesForMember(
+  snapshot: DeckPermissionsSnapshot | undefined,
+  pubkey: string
+): VaultDeckRole[] {
+  if (!snapshot) return [];
+  const cp = canonPubkey(pubkey);
+  const ids = new Set(
+    snapshot.member_roles
+      .filter((mr) => canonPubkey(mr.pubkey) === cp)
+      .map((mr) => mr.role_id)
+  );
+  return snapshot.roles
+    .filter((r) => ids.has(r.role_id))
+    .sort((a, b) => b.position - a.position);
+}
+
 interface VaultDeck {
   deck_id: string;
   name: string;
@@ -344,6 +689,8 @@ interface VaultDeck {
   created_at: number;
   transport_mode: "ghost" | "live";
   host_addr_ticket?: string | null;
+  allow_file_uploads?: boolean;
+  voice_channels?: string[];
 }
 
 interface PrivacySettings {
@@ -394,6 +741,7 @@ interface VaultDeckMessage {
   timestamp: number;
   reply_to_id?: string | null;
   embed_json?: string | null;
+  attachments?: MessageAttachment[];
 }
 
 const QUICK_EMOJIS = ["👍", "🔥", "⚡", "👀", "✅", "💀"];
@@ -520,12 +868,22 @@ export default function App() {
   const [senderLinkDone, setSenderLinkDone] = useState(false);
   const [voiceSession, setVoiceSession] = useState<VoiceSessionInfo | null>(null);
   const [voiceRosters, setVoiceRosters] = useState<Record<string, VoiceParticipant[]>>({});
-  const [speakingPeers, setSpeakingPeers] = useState<Record<string, number>>({});
+  const [speakingPubkeys, setSpeakingPubkeys] = useState<Set<string>>(() => new Set());
+  const [typingPeers, setTypingPeers] = useState<Record<string, TypingPeerEntry>>({});
   const [voiceMicError, setVoiceMicError] = useState("");
   const voiceAudioCtxRef = useRef<AudioContext | null>(null);
   const voiceNextPlayTimeRef = useRef<number>(0);
   const voiceMutedRef = useRef<boolean>(false);
   const voiceDeafenedRef = useRef<boolean>(false);
+  const voiceSessionRef = useRef<VoiceSessionInfo | null>(null);
+  const fallbackSpeakingTimerRef = useRef<number | null>(null);
+  const lastTypingSentRef = useRef<{
+    targetMode: "dm" | "deck" | null;
+    targetId: string;
+    channel: string | null;
+    sentAt: number;
+    isTyping: boolean;
+  }>({ targetMode: null, targetId: "", channel: null, sentAt: 0, isTyping: false });
   const [existingProfile, setExistingProfile] = useState<VaultProfile | null>(null);
   const [usernameInput, setUsernameInput] = useState("");
   const [passwordInput, setPasswordInput] = useState("");
@@ -547,6 +905,27 @@ export default function App() {
   const appPrefsRef = useRef<NullPointSettings>(appPrefs);
   const pttHeldRef = useRef<boolean>(false);
   const voiceRostersRef = useRef<Record<string, VoiceParticipant[]>>({});
+  const [pendingAttachment, setPendingAttachment] = useState<{
+    file: File;
+    name: string;
+    size: number;
+    mimeType: string;
+    previewUrl?: string;
+  } | null>(null);
+  const [localPreviewUrls, setLocalPreviewUrls] = useState<Record<string, string>>({});
+  const [lightboxAttachment, setLightboxAttachment] = useState<{
+    src: string;
+    fileName: string;
+    sizeBytes: number;
+    localPath?: string | null;
+  } | null>(null);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [fileTransferBusy, setFileTransferBusy] = useState(false);
+  const [fileTransfers, setFileTransfers] = useState<Record<string, FileTransferProgressEvent>>({});
+  const [unlockedMediaUrls, setUnlockedMediaUrls] = useState<Record<string, boolean>>({});
+  const [showQuickSwitcher, setShowQuickSwitcher] = useState(false);
+  const [quickSwitcherQuery, setQuickSwitcherQuery] = useState("");
+  const [quickSwitcherIndex, setQuickSwitcherIndex] = useState(0);
 
   // Navigation: "deck" (home telemetry dashboard), "dm" (direct peer stream), "server" (iroh Deck channel)
   const [navMode, setNavMode] = useState<"deck" | "dm" | "server">("deck");
@@ -599,6 +978,17 @@ export default function App() {
   const [editDeckName, setEditDeckName] = useState("");
   const [editDeckDescription, setEditDeckDescription] = useState("");
   const [editDeckChannels, setEditDeckChannels] = useState<string[]>([]);
+  const [editDeckVoiceChannels, setEditDeckVoiceChannels] = useState<string[]>([]);
+  const [editNewVoiceChannelName, setEditNewVoiceChannelName] = useState("");
+  const [editDeckAllowUploads, setEditDeckAllowUploads] = useState(true);
+  const [editDeckTab, setEditDeckTab] = useState<"general" | "roles" | "channels">("general");
+  const [deckPermissionsByDeck, setDeckPermissionsByDeck] = useState<Record<string, DeckPermissionsSnapshot>>({});
+  const [roleDraftId, setRoleDraftId] = useState<string | null>(null);
+  const [roleDraftName, setRoleDraftName] = useState("");
+  const [roleDraftColor, setRoleDraftColor] = useState("#38bdf8");
+  const [roleDraftPosition, setRoleDraftPosition] = useState(10);
+  const [roleDraftPerms, setRoleDraftPerms] = useState<DeckPermissions>({ ...DEFAULT_MEMBER_PERMS });
+  const [expandedOverridePubkey, setExpandedOverridePubkey] = useState<string | null>(null);
   const [editNewChannelName, setEditNewChannelName] = useState("");
   const [confirmDeleteDeck, setConfirmDeleteDeck] = useState(false);
   const [deckMgmtBusy, setDeckMgmtBusy] = useState(false);
@@ -607,7 +997,14 @@ export default function App() {
   const activeContactRef = useRef(activeContact);
   const activeDeckIdRef = useRef(activeDeckId);
   const activeChannelRef = useRef(activeChannel);
+  const accountRef = useRef(account);
+  const identityRef = useRef(identity);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    accountRef.current = account;
+    identityRef.current = identity;
+  }, [account, identity]);
 
   useEffect(() => {
     navModeRef.current = navMode;
@@ -615,6 +1012,28 @@ export default function App() {
     activeDeckIdRef.current = activeDeckId;
     activeChannelRef.current = activeChannel;
   }, [navMode, activeContact, activeDeckId, activeChannel]);
+
+  // Clear outgoing typing indicator when switching conversations or channels
+  useEffect(() => {
+    return () => {
+      const prev = lastTypingSentRef.current;
+      if (isTauri && prev.isTyping && prev.targetMode && prev.targetId) {
+        invoke("send_typing_indicator", {
+          targetMode: prev.targetMode,
+          targetId: prev.targetId,
+          channel: prev.channel,
+          isTyping: false,
+        }).catch(() => {});
+        lastTypingSentRef.current = {
+          targetMode: null,
+          targetId: "",
+          channel: null,
+          sentAt: 0,
+          isTyping: false,
+        };
+      }
+    };
+  }, [navMode, activeContact?.pubkey, activeDeckId, activeChannel]);
 
   useEffect(() => {
     statusRef.current = userStatus;
@@ -718,26 +1137,27 @@ export default function App() {
     return () => clearInterval(id);
   }, [authTab, linkReceiver, linkReceiverBundle, showExportModal, settingsTab, senderLinkSasInfo, senderLinkDone]);
 
-  // Clear expired speaking ring indicators smoothly
+  // Clear expired ephemeral typing indicators (5s auto-expiry per peer)
   useEffect(() => {
-    if (Object.keys(speakingPeers).length === 0) return;
+    if (Object.keys(typingPeers).length === 0) return;
     const id = setInterval(() => {
       const now = Date.now();
-      setSpeakingPeers((prev) => {
+      setTypingPeers((prev) => {
         let changed = false;
-        const next: Record<string, number> = {};
-        for (const [k, exp] of Object.entries(prev)) {
-          if (exp > now) next[k] = exp;
+        const next: Record<string, TypingPeerEntry> = {};
+        for (const [k, entry] of Object.entries(prev)) {
+          if (entry.expiresAt > now) next[k] = entry;
           else changed = true;
         }
         return changed ? next : prev;
       });
-    }, 200);
+    }, 500);
     return () => clearInterval(id);
-  }, [Object.keys(speakingPeers).length]);
+  }, [Object.keys(typingPeers).length]);
 
   // Keep refs synced for Web Audio capture callback & persist nullpoint_settings
   useEffect(() => {
+    voiceSessionRef.current = voiceSession;
     voiceMutedRef.current = Boolean(voiceSession?.muted);
     voiceDeafenedRef.current = Boolean(voiceSession?.deafened);
   }, [voiceSession]);
@@ -789,13 +1209,20 @@ export default function App() {
     };
     const onDown = (e: KeyboardEvent) => {
       if (isTypingTarget(e.target)) return;
-      if (e.code === targetCode) pttHeldRef.current = true;
+      if (e.code === targetCode && !pttHeldRef.current) {
+        pttHeldRef.current = true;
+        if (isTauri) invoke("set_voice_ptt_active", { active: true }).catch(() => {});
+      }
     };
     const onUp = (e: KeyboardEvent) => {
-      if (e.code === targetCode) pttHeldRef.current = false;
+      if (e.code === targetCode) {
+        pttHeldRef.current = false;
+        if (isTauri) invoke("set_voice_ptt_active", { active: false }).catch(() => {});
+      }
     };
     const onBlur = () => {
       pttHeldRef.current = false;
+      if (isTauri) invoke("set_voice_ptt_active", { active: false }).catch(() => {});
     };
     window.addEventListener("keydown", onDown);
     window.addEventListener("keyup", onUp);
@@ -832,16 +1259,27 @@ export default function App() {
             ? { ...prev, participants: ev.payload.participants }
             : prev
         );
+        if (voiceSessionRef.current?.deck_id === ev.payload.deck_id) {
+          const activeSpeakersAllowed = new Set(
+            ev.payload.participants
+              .filter((p) => !p.muted && !p.deafened)
+              .map((p) => canonPubkey(p.pubkey))
+          );
+          setSpeakingPubkeys((prev) => {
+            if (prev.size === 0) return prev;
+            let changed = false;
+            const next = new Set<string>();
+            for (const pk of prev) {
+              if (activeSpeakersAllowed.has(pk)) next.add(pk);
+              else changed = true;
+            }
+            return changed ? next : prev;
+          });
+        }
       });
       const u2 = await listen<VoiceAudioFrameEvent>("voice_audio_frame", (ev) => {
         if (!active || voiceDeafenedRef.current) return;
-        const { sender_pubkey, pcm_b64, level } = ev.payload;
-        if (level >= 8) {
-          setSpeakingPeers((prev) => ({
-            ...prev,
-            [sender_pubkey]: Date.now() + 450,
-          }));
-        }
+        const { pcm_b64 } = ev.payload;
         try {
           let ctx = voiceAudioCtxRef.current;
           if (!ctx) {
@@ -880,7 +1318,53 @@ export default function App() {
           // ignore malformed audio frame
         }
       });
-      unsubs.push(u1, u2);
+      const u3 = await listen<VoiceSpeakingEvent>("voice_speaking_update", (ev) => {
+        if (!active) return;
+        const { deck_id, channel, pubkey, speaking } = ev.payload;
+        const session = voiceSessionRef.current;
+        if (session && (session.deck_id !== deck_id || session.channel !== channel)) {
+          return;
+        }
+        const cp = canonPubkey(pubkey);
+        if (!cp) return;
+        setSpeakingPubkeys((prev) => {
+          const has = prev.has(cp);
+          if (speaking && has) return prev;
+          if (!speaking && !has) return prev;
+          const next = new Set(prev);
+          if (speaking) next.add(cp);
+          else next.delete(cp);
+          return next;
+        });
+      });
+      const u4 = await listen<TypingUpdateEvent>("typing_update", (ev) => {
+        if (!active) return;
+        const { scope, target_id, channel, sender_pubkey, sender_alias, is_typing } = ev.payload;
+        const cp = canonPubkey(sender_pubkey);
+        if (!cp) return;
+        const myCp = canonPubkey(accountRef.current?.pubkey || identityRef.current?.pubkey);
+        if (myCp && cp === myCp) return;
+        const key =
+          scope === "dm"
+            ? `dm:${canonPubkey(target_id || cp)}`
+            : `deck:${target_id}:${(channel || "general").toLowerCase()}:${cp}`;
+        setTypingPeers((prev) => {
+          if (is_typing) {
+            return {
+              ...prev,
+              [key]: {
+                alias: sender_alias || "peer",
+                expiresAt: Date.now() + 5000,
+              },
+            };
+          }
+          if (!(key in prev)) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      });
+      unsubs.push(u1, u2, u3, u4);
     })();
     return () => {
       active = false;
@@ -888,9 +1372,115 @@ export default function App() {
     };
   }, []);
 
-  // Capture microphone PCM16 (16kHz mono, 20ms / 320 samples) while joined to a Live Deck voice channel
+  // Keep native cpal capture controls synced live while in voice
   useEffect(() => {
-    if (!isTauri || !voiceSession) return;
+    if (!isTauri || !voiceSession?.native_capture_active) return;
+    invoke("update_voice_capture_config", {
+      inputVolume: appPrefs.audio.inputVolume,
+      inputMode: appPrefs.audio.inputMode,
+      vadThreshold: appPrefs.audio.vadThreshold,
+    }).catch(() => {});
+  }, [
+    voiceSession?.native_capture_active,
+    appPrefs.audio.inputVolume,
+    appPrefs.audio.inputMode,
+    appPrefs.audio.vadThreshold,
+  ]);
+
+  // Listen for chunked P2P file transfer progress & completion events
+  useEffect(() => {
+    if (!isTauri) return;
+    let active = true;
+    const unsubs: Array<() => void> = [];
+    const applyAttachmentPatch = (p: FileTransferProgressEvent) => {
+      if (!p.saved_path && !p.sha256_hex) return;
+      const patchAtts = (atts?: MessageAttachment[]): MessageAttachment[] | undefined => {
+        if (!atts || atts.length === 0) return atts;
+        let touched = false;
+        const next = atts.map((a) => {
+          if (a.transfer_id !== p.transfer_id) return a;
+          touched = true;
+          return {
+            ...a,
+            sha256_hex: p.sha256_hex || a.sha256_hex,
+            local_path: p.saved_path || a.local_path,
+          };
+        });
+        return touched ? next : atts;
+      };
+      setMessages((prev) => {
+        let anyChanged = false;
+        const next = prev.map((m) => {
+          if (p.message_id && m.id !== p.message_id) return m;
+          const patched = patchAtts(m.attachments);
+          if (patched === m.attachments) return m;
+          anyChanged = true;
+          return { ...m, attachments: patched };
+        });
+        return anyChanged ? next : prev;
+      });
+      setDeckMessages((prev) => {
+        let anyChanged = false;
+        const next = prev.map((m) => {
+          if (p.message_id && m.id !== p.message_id) return m;
+          const patched = patchAtts(m.attachments);
+          if (patched === m.attachments) return m;
+          anyChanged = true;
+          return { ...m, attachments: patched };
+        });
+        return anyChanged ? next : prev;
+      });
+    };
+    listen<FileTransferProgressEvent>("file_transfer_progress", (ev) => {
+      if (!active) return;
+      const p = ev.payload;
+      setFileTransfers((prev) => ({ ...prev, [p.transfer_id]: p }));
+      if (p.status === "completed") {
+        applyAttachmentPatch(p);
+        pushToast({
+          title: p.direction === "rx" ? "FILE RECEIVED (SHA-256 ✓)" : "FILE SENT (SHA-256 ✓)",
+          body: `${p.file_name} (${formatBytes(p.total_bytes)})${p.saved_path ? ` → ${p.saved_path}` : ""}`,
+          kind: "dm",
+        });
+      } else if (p.status === "error" && p.direction === "rx") {
+        pushToast({
+          title: "FILE RECEIVE ERROR",
+          body: `${p.file_name}: ${p.error || "Transfer failed"}`,
+          kind: "dm",
+        });
+      }
+    }).then((fn) => unsubs.push(fn));
+    listen<FileTransferProgressEvent>("file_transfer_complete", (ev) => {
+      if (!active) return;
+      applyAttachmentPatch(ev.payload);
+    }).then((fn) => unsubs.push(fn));
+    return () => {
+      active = false;
+      unsubs.forEach((u) => u());
+    };
+  }, []);
+
+  // Global Ctrl+K / Cmd+K Quick Switcher shortcut
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setShowQuickSwitcher((prev) => !prev);
+        setQuickSwitcherQuery("");
+        setQuickSwitcherIndex(0);
+      } else if (e.key === "Escape" && lightboxAttachment) {
+        setLightboxAttachment(null);
+      } else if (e.key === "Escape" && showQuickSwitcher) {
+        setShowQuickSwitcher(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [showQuickSwitcher, lightboxAttachment]);
+
+  // Capture microphone PCM16 (16kHz mono, 20ms / 320 samples) — FALLBACK ONLY if native cpal failed
+  useEffect(() => {
+    if (!isTauri || !voiceSession || voiceSession.native_capture_active) return;
     let cancelled = false;
     let stream: MediaStream | null = null;
     let captureCtx: AudioContext | null = null;
@@ -943,10 +1533,25 @@ export default function App() {
             const level = Math.min(100, Math.round(rms * 350));
             if (prefs.inputMode === "vad" && level < prefs.vadThreshold) continue;
             if (myPub && level >= 8) {
-              setSpeakingPeers((prev) => ({
-                ...prev,
-                [myPub]: Date.now() + 450,
-              }));
+              const myCp = canonPubkey(myPub);
+              setSpeakingPubkeys((prev) => {
+                if (prev.has(myCp)) return prev;
+                const next = new Set(prev);
+                next.add(myCp);
+                return next;
+              });
+              if (fallbackSpeakingTimerRef.current !== null) {
+                window.clearTimeout(fallbackSpeakingTimerRef.current);
+              }
+              fallbackSpeakingTimerRef.current = window.setTimeout(() => {
+                fallbackSpeakingTimerRef.current = null;
+                setSpeakingPubkeys((prev) => {
+                  if (!prev.has(myCp)) return prev;
+                  const next = new Set(prev);
+                  next.delete(myCp);
+                  return next;
+                });
+              }, 300);
             }
             const bytes = new Uint8Array(pcmBuf);
             let bin = "";
@@ -1039,6 +1644,7 @@ export default function App() {
           status: vm.status,
           reply_to_id: vm.reply_to_id ?? null,
           embed_json: vm.embed_json ?? null,
+          attachments: vm.attachments ?? [],
         };
       });
     };
@@ -1087,10 +1693,15 @@ export default function App() {
             setActiveChannel((prev) => prev || vaultDecks[0].channels[0] || "general");
             const memberEntries = await Promise.all(
               vaultDecks.map(async (vd) => {
-                const mems = await invoke<VaultDeckMember[]>("load_deck_members", {
-                  deckId: vd.deck_id,
-                }).catch(() => []);
-                return [vd.deck_id, mems] as const;
+                const [mems, snap] = await Promise.all([
+                  invoke<VaultDeckMember[]>("load_deck_members", {
+                    deckId: vd.deck_id,
+                  }).catch(() => []),
+                  invoke<DeckPermissionsSnapshot>("load_deck_permissions_snapshot", {
+                    deckId: vd.deck_id,
+                  }).catch(() => null),
+                ]);
+                return [vd.deck_id, mems, snap] as const;
               })
             );
             if (!cancelled) {
@@ -1098,6 +1709,13 @@ export default function App() {
                 const next = { ...prev };
                 for (const [did, mems] of memberEntries) {
                   next[did] = mems;
+                }
+                return next;
+              });
+              setDeckPermissionsByDeck((prev) => {
+                const next = { ...prev };
+                for (const [did, , snap] of memberEntries) {
+                  if (snap) next[did] = snap;
                 }
                 return next;
               });
@@ -1202,6 +1820,14 @@ export default function App() {
             if (prev.some((m) => m.id === msg.id)) return prev;
             return [...prev, msg];
           });
+          const senderCp = canonPubkey(msg.sender_pubkey);
+          const deckTypingKey = `deck:${msg.deck_id}:${msg.channel.toLowerCase()}:${senderCp}`;
+          setTypingPeers((prev) => {
+            if (!(deckTypingKey in prev)) return prev;
+            const next = { ...prev };
+            delete next[deckTypingKey];
+            return next;
+          });
 
           const isViewing =
             navModeRef.current === "server" &&
@@ -1241,6 +1867,29 @@ export default function App() {
           }
         );
         cleanupFns.push(unlistenDeckMembers);
+
+        const unlistenDeckPerms = await listen<DeckPermissionsSnapshot>(
+          "deck_permissions_updated",
+          (event) => {
+            const snap = event.payload;
+            setDeckPermissionsByDeck((prev) => ({
+              ...prev,
+              [snap.deck_id]: snap,
+            }));
+            setDecks((prev) =>
+              prev.map((d) =>
+                d.deck_id === snap.deck_id
+                  ? {
+                      ...d,
+                      allow_file_uploads: snap.allow_file_uploads,
+                      voice_channels: d.transport_mode === "ghost" ? [] : snap.voice_channels,
+                    }
+                  : d
+              )
+            );
+          }
+        );
+        cleanupFns.push(unlistenDeckPerms);
 
         const unlistenDeckReaction = await listen<DeckReactionEvent>(
           "deck_reaction_updated",
@@ -1498,6 +2147,14 @@ export default function App() {
                 alias: inboundContact.alias,
               }).catch(console.error);
               return [...prev, inboundContact];
+            });
+
+            const dmTypingKey = `dm:${canonPubkey(packet.sender_pubkey)}`;
+            setTypingPeers((prev) => {
+              if (!(dmTypingKey in prev)) return prev;
+              const next = { ...prev };
+              delete next[dmTypingKey];
+              return next;
             });
 
             const isViewing =
@@ -1783,11 +2440,16 @@ export default function App() {
       const info = await invoke<VoiceSessionInfo>("join_voice_channel", {
         deckId,
         channel,
+        deviceName: appPrefs.audio.inputDeviceId || null,
+        inputVolume: appPrefs.audio.inputVolume,
+        inputMode: appPrefs.audio.inputMode,
+        vadThreshold: appPrefs.audio.vadThreshold,
       });
+      setSpeakingPubkeys(new Set());
       setVoiceSession(info);
       setVoiceRosters((prev) => ({ ...prev, [deckId]: info.participants }));
       pushToast({
-        title: "VOICE CONNECTED (E2EE)",
+        title: info.native_capture_active ? "VOICE CONNECTED (NATIVE CPAL)" : "VOICE CONNECTED (E2EE)",
         body: `Joined #${channel} over iroh QUIC datagrams.`,
         kind: "server",
         roomId: deckId,
@@ -1809,6 +2471,11 @@ export default function App() {
     } catch {
       // ignore
     }
+    if (fallbackSpeakingTimerRef.current !== null) {
+      window.clearTimeout(fallbackSpeakingTimerRef.current);
+      fallbackSpeakingTimerRef.current = null;
+    }
+    setSpeakingPubkeys(new Set());
     setVoiceSession(null);
     setVoiceMicError("");
   };
@@ -1820,6 +2487,15 @@ export default function App() {
         muted: !voiceSession.muted,
       });
       setVoiceSession(info);
+      if (info.muted) {
+        const myCp = canonPubkey(account?.pubkey || identity?.pubkey);
+        setSpeakingPubkeys((prev) => {
+          if (!prev.has(myCp)) return prev;
+          const next = new Set(prev);
+          next.delete(myCp);
+          return next;
+        });
+      }
     } catch {
       // ignore
     }
@@ -1832,6 +2508,9 @@ export default function App() {
         deafened: !voiceSession.deafened,
       });
       setVoiceSession(info);
+      if (info.deafened) {
+        setSpeakingPubkeys(new Set());
+      }
     } catch {
       // ignore
     }
@@ -2060,20 +2739,219 @@ export default function App() {
     }
   };
 
+  const clearPendingAttachment = () => {
+    setPendingAttachment((prev) => {
+      if (prev?.previewUrl) URL.revokeObjectURL(prev.previewUrl);
+      return null;
+    });
+  };
+
+  const stageAttachmentFile = (file: File) => {
+    if (navMode === "server" && activeDeck) {
+      const snap = deckPermissionsByDeck[activeDeck.deck_id];
+      const mems = deckMembers[activeDeck.deck_id] || [];
+      const perms = resolveEffectivePermissions(activeDeck, snap, mems, myPubkeyNormalized);
+      if (!perms.upload_files) {
+        const allowGlobal = snap?.allow_file_uploads ?? activeDeck.allow_file_uploads ?? true;
+        pushToast({
+          title: "UPLOAD DISABLED",
+          body: !allowGlobal
+            ? "File uploads are disabled in this Deck"
+            : "Missing Upload Files permission in this Deck.",
+          kind: "server",
+        });
+        return;
+      }
+    }
+    if (file.size > MAX_FILE_TRANSFER_BYTES) {
+      pushToast({
+        title: "FILE TOO LARGE",
+        body: `${file.name} (${formatBytes(file.size)}) exceeds the 500 MB limit.`,
+        kind: "dm",
+      });
+      return;
+    }
+    setPendingAttachment((prev) => {
+      if (prev?.previewUrl) URL.revokeObjectURL(prev.previewUrl);
+      const name = file.name || `paste_${Date.now()}.png`;
+      const mimeType = inferMimeType(name, file.type);
+      const previewUrl = mimeType.startsWith("image/") || mimeType.startsWith("video/")
+        ? URL.createObjectURL(file)
+        : undefined;
+      return { file, name, size: file.size, mimeType, previewUrl };
+    });
+  };
+
+  const handleComposerPaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (item.kind === "file") {
+        const f = item.getAsFile();
+        if (f) {
+          e.preventDefault();
+          stageAttachmentFile(f);
+          return;
+        }
+      }
+    }
+  };
+
+  const handleComposerDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDraggingFile(false);
+    const f = e.dataTransfer?.files?.[0];
+    if (f) stageAttachmentFile(f);
+  };
+
+  const openAttachment = async (localPath?: string | null) => {
+    if (!localPath || !isTauri) return;
+    try {
+      await invoke("open_attachment_file", { path: localPath });
+    } catch (err: any) {
+      pushToast({ title: "OPEN FILE ERROR", body: String(err), kind: "dm" });
+    }
+  };
+
+  const revealAttachment = async (localPath?: string | null) => {
+    if (!localPath || !isTauri) return;
+    try {
+      await invoke("reveal_attachment_in_folder", { path: localPath });
+    } catch (err: any) {
+      pushToast({ title: "REVEAL FILE ERROR", body: String(err), kind: "dm" });
+    }
+  };
+
+  const uploadStagedAttachment = async (
+    targetMode: "dm" | "deck",
+    targetId: string,
+    channel: string | null,
+    messageId: string,
+    transferId: string,
+    staged: { file: File; name: string; size: number; mimeType: string; previewUrl?: string }
+  ) => {
+    if (!isTauri) return;
+    setFileTransferBusy(true);
+    try {
+      const buf = new Uint8Array(await staged.file.arrayBuffer());
+      let bin = "";
+      const step = 0x8000;
+      for (let i = 0; i < buf.length; i += step) {
+        bin += String.fromCharCode(...buf.subarray(i, i + step));
+      }
+      await invoke("send_file_bytes_transfer", {
+        targetMode,
+        targetId,
+        channel,
+        fileName: staged.name,
+        bytesB64: btoa(bin),
+        messageId,
+        transferId,
+        mimeType: staged.mimeType,
+      });
+    } catch (err: any) {
+      const msg = String(err);
+      const lower = msg.toLowerCase();
+      const title =
+        lower.includes("disabled in this deck") ||
+        lower.includes("upload files permission") ||
+        lower.includes("deck_forbidden") ||
+        lower.includes("allow_file_uploads")
+          ? "UPLOAD BLOCKED"
+          : lower.includes("500 mb")
+            ? "FILE TOO LARGE"
+            : lower.includes("connect") ||
+                lower.includes("tor") ||
+                lower.includes("onion") ||
+                lower.includes("endpoint") ||
+                lower.includes("stream")
+              ? "FILE CONNECTION ERROR"
+              : "FILE SEND ERROR";
+      pushToast({ title, body: msg, kind: targetMode === "deck" ? "server" : "dm" });
+    } finally {
+      setFileTransferBusy(false);
+    }
+  };
+
+  const emitTyping = (isTyping: boolean) => {
+    if (!isTauri) return;
+    let targetMode: "dm" | "deck" | null = null;
+    let targetId = "";
+    let channel: string | null = null;
+    if (navMode === "dm" && activeContact?.pubkey) {
+      targetMode = "dm";
+      targetId = activeContact.pubkey;
+    } else if (navMode === "server" && activeDeckId && !revokedDecks[activeDeckId]) {
+      targetMode = "deck";
+      targetId = activeDeckId;
+      channel = activeChannel;
+    }
+    if (!targetMode || !targetId) return;
+
+    const now = Date.now();
+    const prev = lastTypingSentRef.current;
+    const sameTarget =
+      prev.targetMode === targetMode &&
+      prev.targetId === targetId &&
+      prev.channel === channel;
+
+    if (isTyping) {
+      if (sameTarget && prev.isTyping && now - prev.sentAt < 3000) {
+        return;
+      }
+      lastTypingSentRef.current = { targetMode, targetId, channel, sentAt: now, isTyping: true };
+      invoke("send_typing_indicator", { targetMode, targetId, channel, isTyping: true }).catch(() => {});
+    } else if (sameTarget && prev.isTyping) {
+      lastTypingSentRef.current = { targetMode, targetId, channel, sentAt: now, isTyping: false };
+      invoke("send_typing_indicator", { targetMode, targetId, channel, isTyping: false }).catch(() => {});
+    }
+  };
+
   const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!inputText.trim() || !identity) return;
+    const hasText = inputText.trim().length > 0;
+    const staged = pendingAttachment;
+    if ((!hasText && !staged) || !identity) return;
+    if (staged && fileTransferBusy) return;
+
+    emitTyping(false);
 
     const nowMs = Date.now();
-    const messageId = generateId();
-    const textToSend = inputText;
+    const messageId =
+      navMode === "server"
+        ? `dmsg_${nowMs}_${Math.random().toString(16).slice(2, 10)}`
+        : generateId();
+    const textToSend = hasText
+      ? expandSlashCommand(inputText, account?.username || identity.alias || "operator")
+      : "";
     const replyId = replyingTo?.id ?? null;
+
+    let transferId: string | null = null;
+    const attachments: MessageAttachment[] = [];
+    if (staged) {
+      transferId = `ft_${nowMs}_${Math.random().toString(16).slice(2, 10)}`;
+      attachments.push({
+        transfer_id: transferId,
+        file_name: staged.name,
+        size_bytes: staged.size,
+        mime_type: staged.mimeType,
+        sha256_hex: "",
+        local_path: null,
+      });
+      if (staged.previewUrl) {
+        const previewCopy = staged.previewUrl;
+        setLocalPreviewUrls((prev) => ({ ...prev, [transferId!]: previewCopy }));
+      }
+      // Clear staged chip without revoking previewUrl since it's now owned by localPreviewUrls
+      setPendingAttachment(null);
+    }
 
     setInputText("");
     setReplyingTo(null);
 
     let embedJson: string | null = null;
-    if (isTauri) {
+    if (isTauri && textToSend) {
       const detectedUrl = extractFirstHttpUrl(textToSend);
       if (detectedUrl) {
         const preview = await invoke<LinkPreview>("fetch_link_preview", {
@@ -2101,12 +2979,13 @@ export default function App() {
         status: "queued",
         reply_to_id: replyId,
         embed_json: embedJson,
+        attachments,
       };
 
       setMessages((prev) => [...prev, optimisticPacket]);
 
       if (isTauri) {
-        await invoke("send_message", {
+        const savedOk = await invoke("send_message", {
           id: messageId,
           peerPubkey: activeContact.pubkey || "pending",
           targetAddr,
@@ -2116,13 +2995,27 @@ export default function App() {
           timestamp: nowMs,
           replyToId: replyId,
           embedJson,
-        }).catch((err) => {
-          pushToast({
-            title: "VAULT OUTBOX ERROR",
-            body: String(err),
-            kind: "dm",
+          attachments: attachments.length > 0 ? attachments : null,
+        })
+          .then(() => true)
+          .catch((err) => {
+            pushToast({
+              title: "VAULT OUTBOX ERROR",
+              body: String(err),
+              kind: "dm",
+            });
+            return false;
           });
-        });
+        if (savedOk && staged && transferId) {
+          void uploadStagedAttachment(
+            "dm",
+            activeContact.pubkey || "pending",
+            null,
+            messageId,
+            transferId,
+            staged
+          );
+        }
       }
     } else if (navMode === "server") {
       const deck = decks.find((d) => d.deck_id === activeDeckId);
@@ -2140,16 +3033,28 @@ export default function App() {
       if (isTauri) {
         try {
           const saved = await invoke<VaultDeckMessage>("send_deck_message", {
+            id: messageId,
             deckId: deck.deck_id,
             channel: activeChannel,
             content: textToSend,
             replyToId: replyId,
             embedJson,
+            attachments: attachments.length > 0 ? attachments : null,
           });
           setDeckMessages((prev) => {
             if (prev.some((m) => m.id === saved.id)) return prev;
             return [...prev, saved];
           });
+          if (staged && transferId) {
+            void uploadStagedAttachment(
+              "deck",
+              deck.deck_id,
+              activeChannel,
+              saved.id,
+              transferId,
+              staged
+            );
+          }
         } catch (err) {
           const errStr = String(err);
           const upper = errStr.toUpperCase();
@@ -2272,14 +3177,170 @@ export default function App() {
     }
   };
 
-  const openEditDeckModal = (deck: VaultDeck) => {
+  const openEditDeckModal = (deck: VaultDeck, initialTab: "general" | "roles" | "channels" = "general") => {
+    const snap = deckPermissionsByDeck[deck.deck_id];
     setEditDeckId(deck.deck_id);
     setEditDeckName(deck.name);
     setEditDeckDescription(deck.description || "");
     setEditDeckChannels(deck.channels.length > 0 ? [...deck.channels] : ["general"]);
+    setEditDeckVoiceChannels(
+      deck.transport_mode === "ghost"
+        ? []
+        : (snap?.voice_channels || deck.voice_channels || ["voice-1"]).slice()
+    );
+    setEditDeckAllowUploads(snap?.allow_file_uploads ?? deck.allow_file_uploads ?? true);
     setEditNewChannelName("");
+    setEditNewVoiceChannelName("");
+    setRoleDraftId(null);
+    setRoleDraftName("");
+    setRoleDraftColor("#38bdf8");
+    setRoleDraftPosition(10);
+    setRoleDraftPerms({ ...DEFAULT_MEMBER_PERMS });
+    setEditDeckTab(initialTab);
     setConfirmDeleteDeck(false);
     setShowEditDeckModal(true);
+    if (isTauri) {
+      invoke<DeckPermissionsSnapshot>("load_deck_permissions_snapshot", { deckId: deck.deck_id })
+        .then((s) => {
+          setDeckPermissionsByDeck((prev) => ({ ...prev, [deck.deck_id]: s }));
+          setEditDeckAllowUploads(s.allow_file_uploads);
+          if (deck.transport_mode !== "ghost") {
+            setEditDeckVoiceChannels(s.voice_channels.length > 0 ? [...s.voice_channels] : ["voice-1"]);
+          }
+        })
+        .catch(() => {});
+    }
+  };
+
+  const handleSaveRoleDraft = async () => {
+    if (!editDeckId || !roleDraftName.trim() || !isTauri) return;
+    setDeckMgmtBusy(true);
+    try {
+      const snap = roleDraftId
+        ? await invoke<DeckPermissionsSnapshot>("update_deck_role", {
+            deckId: editDeckId,
+            roleId: roleDraftId,
+            name: roleDraftName.trim(),
+            color: roleDraftColor,
+            position: roleDraftPosition,
+            permissions: roleDraftPerms,
+          })
+        : await invoke<DeckPermissionsSnapshot>("create_deck_role", {
+            deckId: editDeckId,
+            name: roleDraftName.trim(),
+            color: roleDraftColor,
+            position: roleDraftPosition,
+            permissions: roleDraftPerms,
+          });
+      setDeckPermissionsByDeck((prev) => ({ ...prev, [editDeckId]: snap }));
+      setRoleDraftId(null);
+      setRoleDraftName("");
+      setRoleDraftColor("#38bdf8");
+      setRoleDraftPosition(10);
+      setRoleDraftPerms({ ...DEFAULT_MEMBER_PERMS });
+    } catch (err) {
+      pushToast({ title: "ROLE ERROR", body: String(err), kind: "server" });
+    } finally {
+      setDeckMgmtBusy(false);
+    }
+  };
+
+  const handleDeleteRole = async (deckId: string, roleId: string) => {
+    if (!isTauri) return;
+    setDeckMgmtBusy(true);
+    try {
+      const snap = await invoke<DeckPermissionsSnapshot>("delete_deck_role", { deckId, roleId });
+      setDeckPermissionsByDeck((prev) => ({ ...prev, [deckId]: snap }));
+      if (roleDraftId === roleId) {
+        setRoleDraftId(null);
+        setRoleDraftName("");
+      }
+    } catch (err) {
+      pushToast({ title: "DELETE ROLE ERROR", body: String(err), kind: "server" });
+    } finally {
+      setDeckMgmtBusy(false);
+    }
+  };
+
+  const handleToggleMemberCustomRole = async (
+    deckId: string,
+    targetPubkey: string,
+    roleId: string,
+    assigned: boolean
+  ) => {
+    if (!isTauri) return;
+    try {
+      const snap = await invoke<DeckPermissionsSnapshot>("assign_deck_member_role", {
+        deckId,
+        targetPubkey,
+        roleId,
+        assigned,
+      });
+      setDeckPermissionsByDeck((prev) => ({ ...prev, [deckId]: snap }));
+    } catch (err) {
+      pushToast({ title: "ROLE ASSIGN ERROR", body: String(err), kind: "server" });
+    }
+  };
+
+  const handleSetMemberPermOverride = async (
+    deckId: string,
+    targetPubkey: string,
+    key: keyof DeckPermissions,
+    mode: "inherit" | "allow" | "deny"
+  ) => {
+    if (!isTauri) return;
+    const snap = deckPermissionsByDeck[deckId];
+    const cp = canonPubkey(targetPubkey);
+    const existing = snap?.overrides.find((o) => canonPubkey(o.pubkey) === cp);
+    const nextAllow: DeckPermissions = { ...(existing?.allow || EMPTY_DECK_PERMS) };
+    const nextDeny: DeckPermissions = { ...(existing?.deny || EMPTY_DECK_PERMS) };
+    nextAllow[key] = mode === "allow";
+    nextDeny[key] = mode === "deny";
+    try {
+      const updated = await invoke<DeckPermissionsSnapshot>("set_deck_member_override", {
+        deckId,
+        targetPubkey: cp,
+        allow: nextAllow,
+        deny: nextDeny,
+      });
+      setDeckPermissionsByDeck((prev) => ({ ...prev, [deckId]: updated }));
+    } catch (err) {
+      pushToast({ title: "OVERRIDE ERROR", body: String(err), kind: "server" });
+    }
+  };
+
+  const handleAddVoiceChannel = async (deckId: string, channelName: string) => {
+    const clean = channelName.trim().toLowerCase().replace(/\s+/g, "-");
+    if (!clean || !isTauri) return;
+    try {
+      const updated = await invoke<VaultDeck>("add_deck_voice_channel", {
+        deckId,
+        channel: clean,
+      });
+      setDecks((prev) => prev.map((d) => (d.deck_id === updated.deck_id ? updated : d)));
+      if (editDeckId === deckId) {
+        setEditDeckVoiceChannels(updated.voice_channels || []);
+      }
+      setEditNewVoiceChannelName("");
+    } catch (err) {
+      pushToast({ title: "VOICE CHANNEL ERROR", body: String(err), kind: "server" });
+    }
+  };
+
+  const handleDeleteVoiceChannel = async (deckId: string, channelName: string) => {
+    if (!isTauri) return;
+    try {
+      const updated = await invoke<VaultDeck>("delete_deck_voice_channel", {
+        deckId,
+        channel: channelName,
+      });
+      setDecks((prev) => prev.map((d) => (d.deck_id === updated.deck_id ? updated : d)));
+      if (editDeckId === deckId) {
+        setEditDeckVoiceChannels(updated.voice_channels || []);
+      }
+    } catch (err) {
+      pushToast({ title: "VOICE CHANNEL ERROR", body: String(err), kind: "server" });
+    }
   };
 
   const handleSaveEditDeck = async (e: React.FormEvent) => {
@@ -2290,10 +3351,16 @@ export default function App() {
       const cleanedChannels = editDeckChannels
         .map((c) => c.trim().toLowerCase().replace(/\s+/g, "-"))
         .filter(Boolean);
-      const updated = await invoke<VaultDeck>("update_deck_metadata", {
+      const updatedSettings = await invoke<VaultDeck>("update_deck_settings", {
         deckId: editDeckId,
         name: editDeckName.trim(),
         description: editDeckDescription.trim(),
+        allowFileUploads: editDeckAllowUploads,
+      });
+      const updated = await invoke<VaultDeck>("update_deck_metadata", {
+        deckId: editDeckId,
+        name: updatedSettings.name,
+        description: updatedSettings.description || "",
         channels: cleanedChannels.length > 0 ? cleanedChannels : ["general"],
       });
       setDecks((prev) => prev.map((d) => (d.deck_id === updated.deck_id ? updated : d)));
@@ -2533,17 +3600,32 @@ export default function App() {
             timestamp: String(dm.timestamp),
             reply_to_id: dm.reply_to_id ?? null,
             embed_json: dm.embed_json ?? null,
+            attachments: dm.attachments ?? [],
           }))
       : [];
 
   const isTorOnline = Boolean(identity?.onion_address);
   const activeDeck = decks.find((d) => d.deck_id === activeDeckId);
   const currentDeckMembers = activeDeckId ? deckMembers[activeDeckId] || [] : [];
+  const activeDeckPermSnap = activeDeckId ? deckPermissionsByDeck[activeDeckId] : undefined;
   const myPubkeyNormalized = identity?.pubkey || account?.pubkey || "";
-  const myDeckMember = currentDeckMembers.find((m) => m.pubkey === myPubkeyNormalized);
+  const myDeckMember = currentDeckMembers.find((m) => canonPubkey(m.pubkey) === canonPubkey(myPubkeyNormalized));
   const myDeckRole = myDeckMember?.role || (activeDeck?.is_host ? "owner" : "member");
+  const myDeckPerms = resolveEffectivePermissions(
+    activeDeck,
+    activeDeckPermSnap,
+    currentDeckMembers,
+    myPubkeyNormalized
+  );
   const canModerateDeck =
-    navMode === "server" && ["owner", "admin", "mod"].includes(myDeckRole);
+    navMode === "server" &&
+    (myDeckPerms.kick_members || myDeckPerms.ban_members || myDeckPerms.timeout_members);
+  const deckUploadAllowed =
+    navMode !== "server" || !activeDeck ? true : myDeckPerms.upload_files;
+  const deckUploadDisabledReason =
+    activeDeck && !(activeDeckPermSnap?.allow_file_uploads ?? activeDeck.allow_file_uploads ?? true)
+      ? "File uploads are disabled in this Deck"
+      : "Missing Upload Files permission in this Deck";
   const activeDeckRevocation =
     navMode === "server" && activeDeck ? revokedDecks[activeDeck.deck_id] : undefined;
   const activeDeckBannedPubkeys = activeDeck
@@ -2561,7 +3643,7 @@ export default function App() {
       onContextMenu={(e) => e.preventDefault()}
     >
       {/* Toast Notification Stack */}
-      <div className="absolute top-14 right-4 z-50 flex flex-col gap-2 max-w-sm pointer-events-none">
+      <div className="absolute top-14 right-4 z-50 flex flex-col gap-2 max-w-[min(92vw,24rem)] pointer-events-none">
         {toasts.map((toast) => (
           <div
             key={toast.id}
@@ -2590,9 +3672,9 @@ export default function App() {
       </div>
 
       {/* TOP MINIMAL HEADER */}
-      <header className="relative h-12 flex-shrink-0 px-4 flex items-center justify-between border-b border-white/[0.07] bg-[#080a0f]/85 backdrop-blur-md z-20">
+      <header className="relative h-12 flex-shrink-0 px-3 sm:px-4 flex items-center justify-between gap-2 border-b border-white/[0.07] bg-[#080a0f]/85 backdrop-blur-md z-20">
         {/* Left: Brand & Compact Clickable Tor Status Pill */}
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
           <button
             onClick={() => setNavMode("deck")}
             className="flex items-center gap-2.5 group cursor-pointer"
@@ -2703,9 +3785,9 @@ export default function App() {
       </header>
 
       {/* MAIN WORKSPACE */}
-      <div className="flex flex-1 min-h-0 overflow-hidden">
+      <div className="flex flex-1 min-h-0 min-w-0 overflow-hidden">
         {/* LEFT RAIL: UNIFIED CIRCUIT & SWARM DECK */}
-        <aside className="w-72 flex-shrink-0 flex flex-col justify-between border-r border-white/[0.07] bg-[#090c12]/75 backdrop-blur-xl">
+        <aside className="w-56 md:w-60 lg:w-64 xl:w-72 flex-shrink-0 min-w-0 flex flex-col justify-between border-r border-white/[0.07] bg-[#090c12]/75 backdrop-blur-xl">
           <div className="p-3 space-y-5 overflow-y-auto flex-1">
             {/* Command Deck Home Button */}
             <div>
@@ -2894,6 +3976,16 @@ export default function App() {
                 <div className="space-y-3">
                   {decks.map((d) => {
                     const isGhost = d.transport_mode === "ghost";
+                    const dSnap = deckPermissionsByDeck[d.deck_id];
+                    const dMems = deckMembers[d.deck_id] || [];
+                    const dPerms = resolveEffectivePermissions(d, dSnap, dMems, myPubkeyNormalized);
+                    const dVoiceChannels = isGhost
+                      ? []
+                      : (dSnap?.voice_channels && dSnap.voice_channels.length > 0
+                          ? dSnap.voice_channels
+                          : d.voice_channels && d.voice_channels.length > 0
+                          ? d.voice_channels
+                          : ["voice-1"]);
                     return (
                     <div
                       key={d.deck_id}
@@ -2935,27 +4027,29 @@ export default function App() {
                           >
                             {copiedDeckId === d.deck_id ? "✓" : "URI"}
                           </button>
-                          {d.is_host && (
+                          {(d.is_host || dPerms.manage_roles || dPerms.manage_channels) && (
                             <button
                               type="button"
-                              onClick={() => openEditDeckModal(d)}
+                              onClick={() => openEditDeckModal(d, "general")}
                               className="text-[10px] font-mono text-amber-300 hover:text-amber-200 cursor-pointer"
-                              title="Edit or Delete Deck"
+                              title="Deck Settings, Roles & Channels"
                             >
                               ✎
                             </button>
                           )}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setActiveDeckId(d.deck_id);
-                              setShowAddChannelModal(true);
-                            }}
-                            className="text-[10px] font-mono text-slate-400 hover:text-white cursor-pointer"
-                            title="Add Deck Channel"
-                          >
-                            + CH
-                          </button>
+                          {dPerms.manage_channels && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setActiveDeckId(d.deck_id);
+                                setShowAddChannelModal(true);
+                              }}
+                              className="text-[10px] font-mono text-slate-400 hover:text-white cursor-pointer"
+                              title="Add Deck Text Channel"
+                            >
+                              + CH
+                            </button>
+                          )}
                         </div>
                       </div>
 
@@ -2989,33 +4083,113 @@ export default function App() {
                         );
                       })}
 
-                      {!isGhost && (voiceRosters[d.deck_id] || []).length > 0 && (
-                        <div className="mt-1 pl-2 space-y-1 border-l border-emerald-500/25">
-                          <div className="text-[9px] font-mono text-emerald-400/80 uppercase px-1">
-                            Voice Active ({(voiceRosters[d.deck_id] || []).length})
-                          </div>
-                          {(voiceRosters[d.deck_id] || []).map((vp) => {
-                            const isSpeaking = (speakingPeers[vp.pubkey] || 0) > Date.now();
-                            return (
-                              <div
-                                key={`${vp.pubkey}:${vp.channel}`}
-                                className="flex items-center justify-between gap-1 px-1.5 py-0.5 rounded bg-white/[0.02] text-[10px] font-mono"
+                      {!isGhost && (
+                        <div className="mt-2 pt-1.5 border-t border-white/[0.05] space-y-1">
+                          <div className="flex items-center justify-between px-1">
+                            <span className="text-[9px] font-mono text-emerald-400/80 uppercase tracking-wider">
+                              Voice Channels
+                            </span>
+                            {dPerms.manage_channels && (
+                              <button
+                                type="button"
+                                onClick={() => openEditDeckModal(d, "channels")}
+                                className="text-[9px] font-mono text-emerald-300/80 hover:text-emerald-200 cursor-pointer"
+                                title="Add Voice Channel"
                               >
-                                <span className="flex items-center gap-1.5 min-w-0">
-                                  <span
-                                    className={`w-2 h-2 rounded-full flex-shrink-0 transition-all ${
-                                      isSpeaking
-                                        ? "bg-emerald-400 ring-2 ring-emerald-400/60 shadow-[0_0_8px_#34d399]"
-                                        : vp.muted || vp.deafened
-                                        ? "bg-rose-400/70"
-                                        : "bg-cyan-400/60"
-                                    }`}
-                                  />
-                                  <span className="text-slate-200 truncate">{vp.alias}</span>
-                                </span>
-                                <span className="text-[8px] uppercase text-slate-500 flex-shrink-0">
-                                  {vp.deafened ? "DEAF" : vp.muted ? "MUTED" : `#${vp.channel}`}
-                                </span>
+                                + Add Voice Channel
+                              </button>
+                            )}
+                          </div>
+                          {dVoiceChannels.map((vc) => {
+                            const vcPeers = (voiceRosters[d.deck_id] || []).filter(
+                              (vp) => vp.channel === vc
+                            );
+                            const isJoinedHere =
+                              voiceSession?.deck_id === d.deck_id && voiceSession?.channel === vc;
+                            const canConnect = dPerms.connect_voice;
+                            return (
+                              <div key={vc} className="space-y-0.5">
+                                <button
+                                  type="button"
+                                  disabled={!canConnect}
+                                  onClick={() => {
+                                    if (!canConnect) return;
+                                    handleJoinVoice(d.deck_id, vc);
+                                  }}
+                                  title={
+                                    !canConnect
+                                      ? "Locked: Missing Connect Voice permission"
+                                      : isJoinedHere
+                                      ? `Connected to voice channel #${vc}`
+                                      : `Join voice channel #${vc}`
+                                  }
+                                  className={`w-full px-2 py-1 rounded text-left font-mono text-[11px] flex items-center justify-between transition-all ${
+                                    !canConnect
+                                      ? "text-slate-600 bg-white/[0.01] border border-transparent cursor-not-allowed opacity-70"
+                                      : isJoinedHere
+                                      ? "bg-emerald-500/20 text-emerald-200 border border-emerald-400/40 cursor-pointer"
+                                      : "text-slate-400 hover:bg-emerald-500/10 hover:text-emerald-200 border border-transparent cursor-pointer"
+                                  }`}
+                                >
+                                  <span className="truncate flex items-center gap-1.5">
+                                    <span>{!canConnect ? "🔒" : isJoinedHere ? "●" : "🔊"}</span>
+                                    <span>{vc}</span>
+                                  </span>
+                                  {vcPeers.length > 0 && (
+                                    <span className="text-[9px] text-emerald-400/90">
+                                      {vcPeers.length}
+                                    </span>
+                                  )}
+                                </button>
+                                {vcPeers.length > 0 && (
+                                  <div className="pl-3 space-y-0.5 border-l border-emerald-500/25 ml-2">
+                                    {vcPeers.map((vp) => {
+                                      const isMuted = vp.muted || vp.deafened;
+                                      const isSpeaking =
+                                        !isMuted &&
+                                        (!voiceSession ||
+                                          (voiceSession.deck_id === d.deck_id &&
+                                            voiceSession.channel === vc)) &&
+                                        speakingPubkeys.has(canonPubkey(vp.pubkey));
+                                      return (
+                                        <div
+                                          key={`${vp.pubkey}:${vp.channel}`}
+                                          className={`flex items-center justify-between gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono transition-all ${
+                                            isSpeaking
+                                              ? "bg-emerald-500/[0.08] ring-1 ring-emerald-400/50"
+                                              : "bg-white/[0.02]"
+                                          }`}
+                                        >
+                                          <span className="flex items-center gap-1.5 min-w-0">
+                                            <span
+                                              className={`w-2 h-2 rounded-full flex-shrink-0 transition-all ${
+                                                isSpeaking
+                                                  ? "bg-emerald-400 ring-2 ring-emerald-400 shadow-[0_0_8px_#34d399] animate-pulse"
+                                                  : isMuted
+                                                  ? "bg-rose-400/75"
+                                                  : "bg-cyan-400/60"
+                                              }`}
+                                            />
+                                            <span
+                                              className={`truncate ${
+                                                isSpeaking
+                                                  ? "text-emerald-200 font-semibold"
+                                                  : "text-slate-200"
+                                              }`}
+                                            >
+                                              {vp.alias}
+                                            </span>
+                                          </span>
+                                          {isMuted && (
+                                            <span className="text-[8px] uppercase text-rose-400/90 font-semibold flex-shrink-0">
+                                              {vp.deafened ? "DEAF" : "MUTED"}
+                                            </span>
+                                          )}
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                )}
                               </div>
                             );
                           })}
@@ -3057,15 +4231,15 @@ export default function App() {
         </aside>
 
         {/* CENTER VIEWPORT: COMMAND DECK OR SIGNED PACKET STREAM */}
-        <main className="flex-1 flex flex-col min-w-0 bg-[#050608]/60">
+        <main className="flex-1 flex flex-col min-w-0 min-h-0 bg-[#050608]/60">
           {navMode === "deck" ? (
             /* CLEAN DECLUTTERED HOME SCREEN */
-            <div className="flex-1 overflow-y-auto px-6 py-10 md:py-14 flex flex-col max-w-3xl mx-auto w-full gap-8">
+            <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-8 md:py-12 flex flex-col max-w-3xl mx-auto w-full min-w-0 gap-8">
               {/* Calm Greeting + Primary Actions */}
-              <div className="flex flex-col items-center text-center gap-5 py-4">
-                <NullPointLogo className="w-16 h-16 drop-shadow-[0_0_18px_rgba(6,182,212,0.4)]" />
-                <div className="space-y-1.5">
-                  <h1 className="text-2xl font-mono font-bold text-white tracking-tight inline-flex items-center justify-center">
+              <div className="flex flex-col items-center text-center gap-5 py-4 min-w-0">
+                <NullPointLogo className="w-16 h-16 drop-shadow-[0_0_18px_rgba(6,182,212,0.4)] flex-shrink-0" />
+                <div className="space-y-1.5 min-w-0 max-w-full">
+                  <h1 className="text-xl sm:text-2xl font-mono font-bold text-white tracking-tight inline-flex flex-wrap items-center justify-center break-words">
                     Welcome, {account?.username || identity?.alias || "operator"}
                     {renderDevBadge(identity?.pubkey || account?.pubkey)}
                   </h1>
@@ -3197,13 +4371,13 @@ export default function App() {
             /* ACTIVE STREAM VIEW (DIRECT PEER OR MESH SWARM) */
             <>
               {/* Stream Header */}
-              <div className="relative h-12 px-5 flex items-center justify-between border-b border-white/[0.07] bg-[#090c12]/60 backdrop-blur-md z-10">
+              <div className="relative min-h-12 px-3 sm:px-5 py-2 flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] bg-[#090c12]/60 backdrop-blur-md z-10 flex-shrink-0">
                 {navMode === "dm" && activeContact ? (
-                  <div className="flex items-center gap-3 min-w-0">
-                    <span className="px-2 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/30 font-mono text-[10px] font-bold text-cyan-300 uppercase">
+                  <div className="flex flex-wrap items-center gap-2 sm:gap-3 min-w-0 flex-1">
+                    <span className="px-2 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/30 font-mono text-[10px] font-bold text-cyan-300 uppercase flex-shrink-0">
                       P2P CIRCUIT
                     </span>
-                    <span className="font-bold text-sm text-white truncate flex items-center">
+                    <span className="font-bold text-sm text-white truncate flex items-center min-w-0">
                       {activeContact.alias}
                       {renderDevBadge(activeContact.pubkey)}
                     </span>
@@ -3212,12 +4386,12 @@ export default function App() {
                         PENDING ACCEPTANCE
                       </span>
                     )}
-                    <span className="text-xs font-mono text-slate-500 truncate hidden sm:inline">
+                    <span className="text-xs font-mono text-slate-500 truncate hidden md:inline min-w-0">
                       [{activeContact.addr}]
                     </span>
                   </div>
                 ) : (
-                  <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
                     {activeDeck?.transport_mode === "ghost" ? (
                       <span
                         title="IP-hidden Tor v3 Onion Deck. Host and all members stay behind Arti onion circuits with zero DNS leaks. Text, roles, replies & reactions only."
@@ -3242,33 +4416,45 @@ export default function App() {
                     </span>
                     {activeDeck && (
                       <>
-                        {activeDeck.transport_mode === "live" ? (
+                        {activeDeck.transport_mode === "live" ? (() => {
+                          const defaultVoiceCh =
+                            activeDeckPermSnap?.voice_channels?.[0] ||
+                            activeDeck.voice_channels?.[0] ||
+                            "voice-1";
+                          const inThisVoice =
+                            voiceSession?.deck_id === activeDeck.deck_id;
+                          return (
                           <button
                             type="button"
+                            disabled={!inThisVoice && !myDeckPerms.connect_voice}
                             onClick={() => {
-                              const inThisVoice =
-                                voiceSession?.deck_id === activeDeck.deck_id &&
-                                voiceSession?.channel === activeChannel;
                               if (inThisVoice) {
                                 handleLeaveVoice();
-                              } else {
-                                handleJoinVoice(activeDeck.deck_id, activeChannel);
+                              } else if (myDeckPerms.connect_voice) {
+                                handleJoinVoice(activeDeck.deck_id, defaultVoiceCh);
                               }
                             }}
-                            className={`px-2 py-0.5 rounded border text-[10px] font-mono font-bold uppercase cursor-pointer flex-shrink-0 ${
-                              voiceSession?.deck_id === activeDeck.deck_id &&
-                              voiceSession?.channel === activeChannel
-                                ? "bg-emerald-500/20 border-emerald-400/50 text-emerald-300"
-                                : "bg-violet-500/15 hover:bg-violet-500/25 border-violet-400/40 text-violet-300"
+                            className={`px-2 py-0.5 rounded border text-[10px] font-mono font-bold uppercase flex-shrink-0 ${
+                              !inThisVoice && !myDeckPerms.connect_voice
+                                ? "bg-white/[0.02] border-white/[0.08] text-slate-600 cursor-not-allowed"
+                                : inThisVoice
+                                ? "bg-emerald-500/20 border-emerald-400/50 text-emerald-300 cursor-pointer"
+                                : "bg-violet-500/15 hover:bg-violet-500/25 border-violet-400/40 text-violet-300 cursor-pointer"
                             }`}
-                            title="Encrypted voice channel over direct iroh QUIC datagrams (Live Decks only)."
+                            title={
+                              !inThisVoice && !myDeckPerms.connect_voice
+                                ? "Locked: Missing Connect Voice permission"
+                                : "Encrypted voice channel over direct iroh QUIC datagrams (Live Decks only)."
+                            }
                           >
-                            {voiceSession?.deck_id === activeDeck.deck_id &&
-                            voiceSession?.channel === activeChannel
-                              ? "● IN VOICE"
-                              : "🔊 JOIN VOICE"}
+                            {!inThisVoice && !myDeckPerms.connect_voice
+                              ? "🔒 VOICE"
+                              : inThisVoice
+                              ? `● #${voiceSession?.channel}`
+                              : `🔊 JOIN #${defaultVoiceCh}`}
                           </button>
-                        ) : (
+                          );
+                        })() : (
                           <span
                             className="px-2 py-0.5 rounded bg-emerald-950/40 border border-emerald-500/25 font-mono text-[9px] text-emerald-300/80 uppercase flex-shrink-0 hidden sm:inline"
                             title="Ghost Decks are strictly text-only to preserve Tor IP anonymity."
@@ -3325,14 +4511,14 @@ export default function App() {
 
                 <button
                   onClick={() => setNavMode("deck")}
-                  className="text-[11px] font-mono text-slate-400 hover:text-cyan-300 cursor-pointer"
+                  className="text-[11px] font-mono text-slate-400 hover:text-cyan-300 cursor-pointer flex-shrink-0"
                 >
                   [ESC // DECK]
                 </button>
 
                 {/* Deck Members & Moderation Popover */}
                 {navMode === "server" && activeDeck && showMembersPopover && (
-                  <div className="absolute right-4 top-12 w-96 max-h-96 overflow-y-auto rounded-lg bg-[#0b0e15]/95 backdrop-blur-xl border border-violet-500/30 shadow-[0_16px_48px_rgba(0,0,0,0.85)] p-3 space-y-2 z-30 font-mono">
+                  <div className="absolute right-3 top-full mt-1 w-[min(92vw,24rem)] max-w-[calc(100vw-2rem)] max-h-[min(70vh,24rem)] overflow-y-auto rounded-lg bg-[#0b0e15]/95 backdrop-blur-xl border border-violet-500/30 shadow-[0_16px_48px_rgba(0,0,0,0.85)] p-3 space-y-2 z-30 font-mono">
                     <div className="flex items-center justify-between pb-2 border-b border-white/[0.08]">
                       <span className="text-[10px] font-bold uppercase tracking-widest text-violet-300">
                         DECK ROSTER // {activeDeck.name}
@@ -3351,15 +4537,26 @@ export default function App() {
                       </div>
                     ) : (
                       currentDeckMembers.map((mem) => {
-                        const isSelf = mem.pubkey === myPubkeyNormalized;
+                        const isSelf = canonPubkey(mem.pubkey) === canonPubkey(myPubkeyNormalized);
+                        const canManageRolesHere =
+                          myDeckPerms.manage_roles && !isSelf && mem.role !== "owner";
                         const canActOnTarget =
-                          canModerateDeck &&
+                          (canModerateDeck || canManageRolesHere) &&
                           !isSelf &&
                           roleRank(myDeckRole) > roleRank(mem.role);
-                        const canAssignRole =
+                        const canAssignLegacyRole =
                           (myDeckRole === "owner" || myDeckRole === "admin") &&
                           !isSelf &&
                           roleRank(myDeckRole) > roleRank(mem.role);
+                        const assignedRoles = getAssignedRolesForMember(activeDeckPermSnap, mem.pubkey);
+                        const assignedIds = new Set(assignedRoles.map((r) => r.role_id));
+                        const assignableRoles = (activeDeckPermSnap?.roles || []).filter(
+                          (r) => r.role_id !== "owner" && r.role_id !== "member"
+                        );
+                        const memOverride = activeDeckPermSnap?.overrides.find(
+                          (o) => canonPubkey(o.pubkey) === canonPubkey(mem.pubkey)
+                        );
+                        const isOverrideOpen = expandedOverridePubkey === canonPubkey(mem.pubkey);
                         const isMuted =
                           Boolean(mem.muted_until) &&
                           (mem.muted_until ?? 0) > Math.floor(Date.now() / 1000);
@@ -3370,7 +4567,7 @@ export default function App() {
                             className="p-2 rounded bg-black/50 border border-white/[0.06] space-y-1.5"
                           >
                             <div className="flex items-center justify-between gap-2">
-                              <div className="flex items-center gap-1.5 min-w-0">
+                              <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                                 <span className="text-xs font-bold text-white truncate">
                                   {mem.alias}
                                 </span>
@@ -3387,6 +4584,19 @@ export default function App() {
                                 >
                                   {mem.role}
                                 </span>
+                                {assignedRoles.map((cr) => (
+                                  <span
+                                    key={cr.role_id}
+                                    style={{
+                                      color: cr.color,
+                                      borderColor: `${cr.color}66`,
+                                      backgroundColor: `${cr.color}1a`,
+                                    }}
+                                    className="text-[9px] px-1.5 py-0.2 rounded border uppercase font-bold"
+                                  >
+                                    {cr.name}
+                                  </span>
+                                ))}
                                 {mem.banned && (
                                   <span className="text-[9px] px-1 rounded bg-rose-500/20 text-rose-300 border border-rose-500/40">
                                     BANNED
@@ -3398,14 +4608,54 @@ export default function App() {
                                   </span>
                                 )}
                               </div>
-                              <span className="text-[9px] text-slate-500">
+                              <span className="text-[9px] text-slate-500 flex-shrink-0">
                                 {mem.pubkey.slice(0, 10)}...
                               </span>
                             </div>
 
-                            {canActOnTarget && (
+                            {canManageRolesHere && assignableRoles.length > 0 && (
                               <div className="flex flex-wrap items-center gap-1 pt-1 border-t border-white/[0.05]">
-                                {canAssignRole && (
+                                <span className="text-[8px] text-slate-500 uppercase mr-1">Roles:</span>
+                                {assignableRoles.map((r) => {
+                                  const has = assignedIds.has(r.role_id);
+                                  return (
+                                    <button
+                                      key={r.role_id}
+                                      type="button"
+                                      onClick={() =>
+                                        handleToggleMemberCustomRole(
+                                          activeDeck.deck_id,
+                                          mem.pubkey,
+                                          r.role_id,
+                                          !has
+                                        )
+                                      }
+                                      style={
+                                        has
+                                          ? {
+                                              color: r.color,
+                                              borderColor: r.color,
+                                              backgroundColor: `${r.color}26`,
+                                            }
+                                          : undefined
+                                      }
+                                      className={`px-1.5 py-0.5 text-[9px] rounded border cursor-pointer transition-all ${
+                                        has
+                                          ? "font-bold"
+                                          : "bg-white/[0.03] border-white/[0.08] text-slate-400 hover:text-white"
+                                      }`}
+                                    >
+                                      {has ? "✓ " : "+ "}
+                                      {r.name}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+
+                            {(canActOnTarget || canManageRolesHere) && (
+                              <div className="flex flex-wrap items-center gap-1 pt-1 border-t border-white/[0.05]">
+                                {canAssignLegacyRole && (
                                   <>
                                     {myDeckRole === "owner" && mem.role !== "admin" && (
                                       <button
@@ -3442,42 +4692,108 @@ export default function App() {
                                     )}
                                   </>
                                 )}
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handleModerateMember(
-                                      activeDeck.deck_id,
-                                      mem.pubkey,
-                                      "timeout",
-                                      300
-                                    )
-                                  }
-                                  className="px-1.5 py-0.5 text-[9px] rounded bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 cursor-pointer"
-                                >
-                                  TIMEOUT 5M
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handleModerateMember(activeDeck.deck_id, mem.pubkey, "kick")
-                                  }
-                                  className="px-1.5 py-0.5 text-[9px] rounded bg-orange-500/15 hover:bg-orange-500/25 text-orange-300 border border-orange-500/30 cursor-pointer"
-                                >
-                                  KICK
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handleModerateMember(
-                                      activeDeck.deck_id,
-                                      mem.pubkey,
-                                      mem.banned ? "unban" : "ban"
-                                    )
-                                  }
-                                  className="px-1.5 py-0.5 text-[9px] rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 cursor-pointer"
-                                >
-                                  {mem.banned ? "UNBAN" : "BAN"}
-                                </button>
+                                {canActOnTarget && myDeckPerms.timeout_members && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleModerateMember(
+                                        activeDeck.deck_id,
+                                        mem.pubkey,
+                                        "timeout",
+                                        300
+                                      )
+                                    }
+                                    className="px-1.5 py-0.5 text-[9px] rounded bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 cursor-pointer"
+                                  >
+                                    TIMEOUT 5M
+                                  </button>
+                                )}
+                                {canActOnTarget && myDeckPerms.kick_members && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleModerateMember(activeDeck.deck_id, mem.pubkey, "kick")
+                                    }
+                                    className="px-1.5 py-0.5 text-[9px] rounded bg-orange-500/15 hover:bg-orange-500/25 text-orange-300 border border-orange-500/30 cursor-pointer"
+                                  >
+                                    KICK
+                                  </button>
+                                )}
+                                {canActOnTarget && myDeckPerms.ban_members && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleModerateMember(
+                                        activeDeck.deck_id,
+                                        mem.pubkey,
+                                        mem.banned ? "unban" : "ban"
+                                      )
+                                    }
+                                    className="px-1.5 py-0.5 text-[9px] rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 cursor-pointer"
+                                  >
+                                    {mem.banned ? "UNBAN" : "BAN"}
+                                  </button>
+                                )}
+                                {canManageRolesHere && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedOverridePubkey((prev) =>
+                                        prev === canonPubkey(mem.pubkey) ? null : canonPubkey(mem.pubkey)
+                                      )
+                                    }
+                                    className="px-1.5 py-0.5 text-[9px] rounded bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 cursor-pointer ml-auto"
+                                  >
+                                    {isOverrideOpen ? "HIDE OVERRIDES" : "OVERRIDES"}
+                                  </button>
+                                )}
+                              </div>
+                            )}
+
+                            {canManageRolesHere && isOverrideOpen && (
+                              <div className="mt-1 p-2 rounded bg-black/70 border border-white/[0.08] space-y-1">
+                                <div className="text-[8px] text-slate-400 uppercase tracking-wider mb-1">
+                                  Per-Member Permission Overrides (Deny beats Allow)
+                                </div>
+                                {PERMISSION_KEYS.map(({ key, label }) => {
+                                  const state: "inherit" | "allow" | "deny" = memOverride?.deny[key]
+                                    ? "deny"
+                                    : memOverride?.allow[key]
+                                    ? "allow"
+                                    : "inherit";
+                                  return (
+                                    <div key={key} className="flex items-center justify-between gap-2 text-[9px]">
+                                      <span className="text-slate-300 truncate">{label}</span>
+                                      <div className="inline-flex rounded overflow-hidden border border-white/[0.1] flex-shrink-0">
+                                        {(["deny", "inherit", "allow"] as const).map((m) => (
+                                          <button
+                                            key={m}
+                                            type="button"
+                                            onClick={() =>
+                                              handleSetMemberPermOverride(
+                                                activeDeck.deck_id,
+                                                mem.pubkey,
+                                                key,
+                                                m
+                                              )
+                                            }
+                                            className={`px-1.5 py-0.5 uppercase cursor-pointer ${
+                                              state === m
+                                                ? m === "allow"
+                                                  ? "bg-emerald-500/30 text-emerald-200 font-bold"
+                                                  : m === "deny"
+                                                  ? "bg-rose-500/30 text-rose-200 font-bold"
+                                                  : "bg-slate-600/40 text-white font-bold"
+                                                : "bg-black/40 text-slate-500 hover:text-slate-300"
+                                            }`}
+                                          >
+                                            {m === "inherit" ? "/" : m === "allow" ? "✓" : "✕"}
+                                          </button>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
                               </div>
                             )}
                           </div>
@@ -3513,7 +4829,8 @@ export default function App() {
               </div>
 
               {/* Signed Packet Stream */}
-              <div className="flex-1 overflow-y-auto p-5 space-y-3">
+              <div className="flex-1 overflow-y-auto px-3 sm:px-5 py-4 min-w-0">
+                <div className="w-full max-w-5xl mx-auto space-y-3 min-w-0">
                 {currentMessages.length === 0 ? (
                   <div className="h-full flex flex-col items-center justify-center text-center max-w-md mx-auto space-y-2 opacity-70">
                     <div className="w-10 h-10 rounded-full bg-cyan-500/10 border border-cyan-500/30 flex items-center justify-center font-mono text-cyan-300">
@@ -3552,7 +4869,7 @@ export default function App() {
                       return acc;
                     }, {});
                     const canDeleteMsg =
-                      navMode === "server" && (isMe || canModerateDeck);
+                      navMode === "server" && (isMe || myDeckPerms.manage_messages);
 
                     return (
                       <div
@@ -3564,7 +4881,27 @@ export default function App() {
                         }`}
                       >
                         {/* Hover Action Bar */}
-                        <div className="opacity-0 group-hover:opacity-100 transition-opacity absolute -top-2.5 right-3 flex items-center gap-1 bg-[#0b0e15] border border-white/[0.12] rounded px-1.5 py-0.5 shadow-lg z-10 font-mono text-[10px]">
+                        <div className="opacity-0 group-hover:opacity-100 transition-opacity absolute -top-2.5 right-3 flex items-center gap-1 bg-[#0b0e15] border border-white/[0.12] rounded-full px-2 py-0.5 shadow-lg z-10 font-mono text-[10px]">
+                          {navMode === "server" &&
+                            activeDeck &&
+                            QUICK_EMOJIS.slice(0, 4).map((emo) => (
+                              <button
+                                key={`qh-${emo}`}
+                                type="button"
+                                onClick={() =>
+                                  handleToggleReaction(
+                                    activeDeck.deck_id,
+                                    activeChannel,
+                                    m.id,
+                                    emo
+                                  )
+                                }
+                                className="px-1 py-0.5 hover:bg-white/[0.1] rounded text-xs cursor-pointer"
+                                title={`React with ${emo}`}
+                              >
+                                {emo}
+                              </button>
+                            ))}
                           <button
                             type="button"
                             onClick={() =>
@@ -3671,6 +5008,21 @@ export default function App() {
                                 {senderRole}
                               </span>
                             )}
+                            {navMode === "server" &&
+                              activeDeck &&
+                              getAssignedRolesForMember(activeDeckPermSnap, m.sender_pubkey || "").map((cr) => (
+                                <span
+                                  key={cr.role_id}
+                                  style={{
+                                    color: cr.color,
+                                    borderColor: `${cr.color}66`,
+                                    backgroundColor: `${cr.color}1a`,
+                                  }}
+                                  className="px-1.5 py-0.2 text-[9px] font-mono font-bold uppercase rounded border"
+                                >
+                                  {cr.name}
+                                </span>
+                              ))}
                             {renderDevBadge(m.sender_pubkey)}
                             {m.sender_pubkey && (
                               <span className="text-[10px] font-mono text-slate-500 ml-1">
@@ -3698,11 +5050,267 @@ export default function App() {
                           </div>
                         </div>
 
-                        <p className="text-sm text-slate-200 whitespace-pre-wrap break-words leading-relaxed">
-                          {m.text}
-                        </p>
+                        {(m.text.trim().length > 0 || !m.attachments || m.attachments.length === 0) && (
+                          <p className="text-sm text-slate-200 whitespace-pre-wrap break-words leading-relaxed">
+                            {m.text}
+                          </p>
+                        )}
+
+                        {/* Inline Discord-Style Attachments */}
+                        {m.attachments && m.attachments.length > 0 && (
+                          <div className="mt-2 space-y-2">
+                            {m.attachments.map((att) => {
+                              const ft = fileTransfers[att.transfer_id];
+                              const localPath = att.local_path || ft?.saved_path || null;
+                              const isImage = att.mime_type.startsWith("image/");
+                              const isVideo = att.mime_type.startsWith("video/");
+                              const mediaSrc =
+                                localPreviewUrls[att.transfer_id] ||
+                                (localPath && isTauri ? convertFileSrc(localPath) : null);
+                              const pct =
+                                ft && ft.total_bytes > 0
+                                  ? Math.min(100, Math.round((ft.transferred_bytes / ft.total_bytes) * 100))
+                                  : localPath
+                                  ? 100
+                                  : 0;
+                              const isComplete = Boolean(localPath) || ft?.status === "completed";
+                              const isError = ft?.status === "error";
+                              const isActive = ft?.status === "active" && !isComplete;
+                              const verified = Boolean(att.sha256_hex) || Boolean(ft?.sha256_verified);
+
+                              if (isImage && mediaSrc) {
+                                return (
+                                  <div
+                                    key={att.transfer_id}
+                                    className="inline-block max-w-full sm:max-w-sm lg:max-w-md rounded-lg overflow-hidden border border-white/[0.1] bg-black/60"
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setLightboxAttachment({
+                                          src: mediaSrc,
+                                          fileName: att.file_name,
+                                          sizeBytes: att.size_bytes,
+                                          localPath,
+                                        })
+                                      }
+                                      className="block relative group cursor-pointer max-w-full"
+                                      title={`View ${att.file_name}`}
+                                    >
+                                      <img
+                                        src={mediaSrc}
+                                        alt={att.file_name}
+                                        loading="lazy"
+                                        className="max-w-full sm:max-w-sm lg:max-w-md max-h-72 object-contain block"
+                                      />
+                                      {isActive && (
+                                        <div className="absolute inset-x-0 bottom-0 bg-black/75 px-2.5 py-1.5">
+                                          <div className="h-1 rounded-full bg-white/15 overflow-hidden">
+                                            <div
+                                              className="h-full bg-cyan-400 transition-all"
+                                              style={{ width: `${pct}%` }}
+                                            />
+                                          </div>
+                                        </div>
+                                      )}
+                                    </button>
+                                    <div className="px-2.5 py-1.5 border-t border-white/[0.08] flex items-center justify-between gap-3 text-[10px] font-mono">
+                                      <span className="text-slate-300 truncate max-w-[180px]">
+                                        {att.file_name} · {formatBytes(att.size_bytes)}
+                                      </span>
+                                      <div className="flex items-center gap-2 flex-shrink-0">
+                                        {verified && <span className="text-emerald-400">SHA-256 ✓</span>}
+                                        {isError && (
+                                          <span className="text-rose-400 truncate max-w-[140px]">
+                                            {ft?.error || "Error"}
+                                          </span>
+                                        )}
+                                        {localPath && (
+                                          <>
+                                            <button
+                                              type="button"
+                                              onClick={() => openAttachment(localPath)}
+                                              className="text-cyan-300 hover:text-cyan-200 cursor-pointer"
+                                            >
+                                              Open
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => revealAttachment(localPath)}
+                                              className="text-slate-400 hover:text-white cursor-pointer"
+                                            >
+                                              Folder
+                                            </button>
+                                          </>
+                                        )}
+                                      </div>
+                                    </div>
+                                  </div>
+                                );
+                              }
+
+                              if (isVideo && mediaSrc) {
+                                return (
+                                  <div
+                                    key={att.transfer_id}
+                                    className="w-full max-w-full sm:max-w-sm lg:max-w-md rounded-lg overflow-hidden border border-white/[0.1] bg-black/60"
+                                  >
+                                    <video
+                                      src={mediaSrc}
+                                      controls
+                                      playsInline
+                                      preload="metadata"
+                                      className="w-full max-h-72 block bg-black"
+                                    />
+                                    <div className="px-2.5 py-1.5 border-t border-white/[0.08] flex items-center justify-between gap-3 text-[10px] font-mono">
+                                      <span className="text-slate-300 truncate max-w-[190px]">
+                                        {att.file_name} · {formatBytes(att.size_bytes)}
+                                      </span>
+                                      <div className="flex items-center gap-2 flex-shrink-0">
+                                        {isActive && <span className="text-cyan-400">{pct}%</span>}
+                                        {verified && !isActive && <span className="text-emerald-400">SHA-256 ✓</span>}
+                                        {isError && (
+                                          <span className="text-rose-400 truncate max-w-[140px]">
+                                            {ft?.error || "Error"}
+                                          </span>
+                                        )}
+                                        {localPath && (
+                                          <>
+                                            <button
+                                              type="button"
+                                              onClick={() => openAttachment(localPath)}
+                                              className="text-cyan-300 hover:text-cyan-200 cursor-pointer"
+                                            >
+                                              Open
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => revealAttachment(localPath)}
+                                              className="text-slate-400 hover:text-white cursor-pointer"
+                                            >
+                                              Folder
+                                            </button>
+                                          </>
+                                        )}
+                                      </div>
+                                    </div>
+                                  </div>
+                                );
+                              }
+
+                              const iconLabel = isImage ? "IMG" : isVideo ? "VID" : att.mime_type === "application/pdf" ? "PDF" : "FILE";
+                              return (
+                                <div
+                                  key={att.transfer_id}
+                                  className="w-full max-w-full sm:max-w-md min-w-0 p-2.5 rounded-lg bg-black/55 border border-white/[0.1] flex flex-col gap-2"
+                                >
+                                  <div className="flex items-center gap-3">
+                                    <div className="w-9 h-9 rounded-md bg-cyan-500/15 border border-cyan-500/35 flex items-center justify-center text-[10px] font-mono font-bold text-cyan-300 flex-shrink-0">
+                                      {iconLabel}
+                                    </div>
+                                    <div className="min-w-0 flex-1">
+                                      <div className="text-xs font-mono text-slate-100 truncate">
+                                        {att.file_name}
+                                      </div>
+                                      <div className="text-[10px] font-mono text-slate-400 flex items-center gap-2">
+                                        <span>{formatBytes(att.size_bytes)}</span>
+                                        {verified && isComplete && (
+                                          <span className="text-emerald-400">SHA-256 ✓</span>
+                                        )}
+                                        {isActive && (
+                                          <span className="text-cyan-400">
+                                            {pct}% · {formatBytes(ft?.transferred_bytes || 0)}
+                                          </span>
+                                        )}
+                                        {isError && (
+                                          <span className="text-rose-400 truncate">
+                                            {ft?.error || "Transfer failed"}
+                                          </span>
+                                        )}
+                                        {!isActive && !isComplete && !isError && (
+                                          <span className="text-amber-300">Waiting for transfer…</span>
+                                        )}
+                                      </div>
+                                    </div>
+                                    {localPath && (
+                                      <div className="flex items-center gap-1.5 flex-shrink-0">
+                                        <button
+                                          type="button"
+                                          onClick={() => openAttachment(localPath)}
+                                          className="px-2 py-1 rounded bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/35 text-[10px] font-mono text-cyan-200 cursor-pointer"
+                                        >
+                                          Open
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => revealAttachment(localPath)}
+                                          className="px-2 py-1 rounded bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.12] text-[10px] font-mono text-slate-300 cursor-pointer"
+                                        >
+                                          Show in Folder
+                                        </button>
+                                      </div>
+                                    )}
+                                  </div>
+                                  {(isActive || isError) && (
+                                    <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                                      <div
+                                        className={`h-full transition-all ${
+                                          isError ? "bg-rose-500" : "bg-cyan-400"
+                                        }`}
+                                        style={{ width: `${Math.max(isError ? 100 : 4, pct)}%` }}
+                                      />
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
 
                         {/* Smoked-Glass OpenGraph Link Preview Card */}
+                        {(() => {
+                          const media = extractDirectMediaUrl(m.text);
+                          if (!media) return null;
+                          const blockedByPrivacy =
+                            (navMode === "server" && activeDeck?.transport_mode === "ghost") ||
+                            strictNoDnsIroh;
+                          const unlocked = !blockedByPrivacy || Boolean(unlockedMediaUrls[media.url]);
+                          if (!unlocked) {
+                            return (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setUnlockedMediaUrls((prev) => ({ ...prev, [media.url]: true }))
+                                }
+                                className="mt-2 px-3 py-2 rounded-lg bg-black/50 hover:bg-black/70 border border-amber-500/30 text-[11px] font-mono text-amber-300 text-left cursor-pointer max-w-md"
+                              >
+                                🔒 External media blocked to prevent IP leak — click to load
+                                <div className="text-[10px] text-slate-500 truncate mt-0.5">
+                                  {media.url}
+                                </div>
+                              </button>
+                            );
+                          }
+                          return media.kind === "video" ? (
+                            <video
+                              src={media.url}
+                              autoPlay
+                              loop
+                              muted
+                              playsInline
+                              controls
+                              className="mt-2 max-w-full sm:max-w-sm lg:max-w-md max-h-72 rounded-lg border border-white/[0.1] bg-black/60"
+                            />
+                          ) : (
+                            <img
+                              src={media.url}
+                              alt="Embedded media"
+                              loading="lazy"
+                              className="mt-2 max-w-full sm:max-w-sm lg:max-w-md max-h-72 rounded-lg border border-white/[0.1] bg-black/60 object-contain"
+                            />
+                          );
+                        })()}
+
                         {embed && (
                           <a
                             href={embed.url}
@@ -3765,6 +5373,7 @@ export default function App() {
                   })
                 )}
                 <div ref={messagesEndRef} />
+                </div>
               </div>
 
               {/* Reply Banner */}
@@ -3819,31 +5428,153 @@ export default function App() {
                   </span>
                 </div>
               ) : (
-              <form
-                onSubmit={handleSendMessage}
-                className="p-4 border-t border-white/[0.07] bg-[#080a0f]/80 backdrop-blur-md flex items-center gap-3"
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setIsDraggingFile(true);
+                }}
+                onDragLeave={() => setIsDraggingFile(false)}
+                onDrop={handleComposerDrop}
+                className={`border-t transition-colors ${
+                  isDraggingFile
+                    ? "border-cyan-400 bg-cyan-950/30"
+                    : "border-white/[0.07] bg-[#080a0f]/80"
+                } backdrop-blur-md`}
               >
-                <div className="px-2.5 py-2 rounded bg-white/[0.03] border border-white/[0.07] font-mono text-[10px] text-cyan-400 uppercase tracking-wider">
-                  ED25519 // TX
-                </div>
-                <input
-                  type="text"
-                  value={inputText}
-                  onChange={(e) => setInputText(e.target.value)}
-                  placeholder={
-                    navMode === "dm" && activeContact
-                      ? `Transmit encrypted packet to ${activeContact.alias}...`
-                      : `Broadcast signed packet to #${activeChannel}...`
-                  }
-                  className="flex-1 bg-black/50 border border-white/[0.1] rounded-md px-3.5 py-2 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400 font-sans"
-                />
-                <button
-                  type="submit"
-                  className="px-5 py-2 rounded-md bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-mono font-bold text-xs uppercase tracking-wider transition-all cursor-pointer shadow-[0_0_15px_rgba(6,182,212,0.25)]"
+                {/* Compact Staged Attachment Preview Chip (sent with Enter / Send) */}
+                {pendingAttachment && (
+                  <div className="px-4 pt-2.5 flex items-center gap-2.5">
+                    <div className="inline-flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg bg-black/60 border border-cyan-500/35 text-xs font-mono">
+                      {pendingAttachment.previewUrl &&
+                        (pendingAttachment.mimeType.startsWith("video/") ? (
+                          <div className="w-8 h-8 rounded bg-violet-500/20 border border-violet-400/35 flex items-center justify-center text-[9px] text-violet-200">
+                            VID
+                          </div>
+                        ) : (
+                          <img
+                            src={pendingAttachment.previewUrl}
+                            alt="preview"
+                            className="w-8 h-8 rounded object-cover border border-white/[0.1]"
+                          />
+                        ))}
+                      <div className="min-w-0">
+                        <div className="text-cyan-200 truncate max-w-[240px]">
+                          {pendingAttachment.name}
+                        </div>
+                        <div className="text-[10px] text-slate-400">
+                          {formatBytes(pendingAttachment.size)} · Ready to send with message
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={clearPendingAttachment}
+                        className="text-slate-400 hover:text-rose-300 text-xs cursor-pointer px-1"
+                        title="Remove attachment"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Ephemeral Typing Indicator Bar (Obsidian Telemetry) */}
+                {(() => {
+                  const now = Date.now();
+                  const prefix =
+                    navMode === "dm" && activeContact?.pubkey
+                      ? `dm:${canonPubkey(activeContact.pubkey)}`
+                      : navMode === "server" && activeDeckId
+                      ? `deck:${activeDeckId}:${activeChannel.toLowerCase()}:`
+                      : "";
+                  if (!prefix) return null;
+                  const activeTypers = Object.entries(typingPeers)
+                    .filter(([k, entry]) =>
+                      entry.expiresAt > now && (navMode === "dm" ? k === prefix : k.startsWith(prefix))
+                    )
+                    .map(([, entry]) => entry.alias);
+                  if (activeTypers.length === 0) return null;
+                  const label =
+                    activeTypers.length === 1
+                      ? `${activeTypers[0]} is typing...`
+                      : activeTypers.length === 2
+                      ? `${activeTypers[0]}, ${activeTypers[1]} are typing...`
+                      : `${activeTypers[0]}, ${activeTypers[1]} and ${activeTypers.length - 2} others are typing...`;
+                  return (
+                    <div className="px-4 pt-2 pb-0.5 flex items-center gap-2 text-[10px] font-mono text-cyan-300/80 tracking-wide">
+                      <span className="inline-flex items-center gap-0.5" aria-hidden="true">
+                        <span className="w-1 h-1 rounded-full bg-emerald-400 animate-bounce [animation-delay:0ms]" />
+                        <span className="w-1 h-1 rounded-full bg-cyan-400 animate-bounce [animation-delay:120ms]" />
+                        <span className="w-1 h-1 rounded-full bg-emerald-400 animate-bounce [animation-delay:240ms]" />
+                      </span>
+                      <span className="truncate">{label}</span>
+                    </div>
+                  );
+                })()}
+
+                <form
+                  onSubmit={handleSendMessage}
+                  className="p-3 sm:p-4 w-full max-w-5xl mx-auto flex items-center gap-2 sm:gap-3 min-w-0"
                 >
-                  SEND
-                </button>
-              </form>
+                  <label
+                    className={`px-2.5 py-2 rounded border font-mono text-[10px] uppercase tracking-wider ${
+                      deckUploadAllowed
+                        ? "bg-white/[0.03] hover:bg-white/[0.08] border-white/[0.08] text-cyan-400 cursor-pointer"
+                        : "bg-white/[0.01] border-white/[0.05] text-slate-600 cursor-not-allowed opacity-60"
+                    }`}
+                    title={
+                      deckUploadAllowed
+                        ? "Attach file (up to 500 MB) — or paste / drag-and-drop"
+                        : deckUploadDisabledReason
+                    }
+                  >
+                    + FILE
+                    <input
+                      type="file"
+                      className="hidden"
+                      disabled={!deckUploadAllowed}
+                      onChange={(e) => {
+                        if (!deckUploadAllowed) return;
+                        const f = e.target.files?.[0];
+                        if (f) stageAttachmentFile(f);
+                        e.currentTarget.value = "";
+                      }}
+                    />
+                  </label>
+                  <input
+                    type="text"
+                    value={inputText}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setInputText(next);
+                      if (next.trim().length > 0) {
+                        emitTyping(true);
+                      } else {
+                        emitTyping(false);
+                      }
+                    }}
+                    onPaste={handleComposerPaste}
+                    placeholder={
+                      isDraggingFile
+                        ? "Drop file to attach (max 500 MB)…"
+                        : navMode === "dm" && activeContact
+                        ? `Message ${activeContact.alias}… (Ctrl+K to switch, /shrug, /roll 1d20)`
+                        : `Broadcast to #${activeChannel}… (Ctrl+K to switch, /shrug, /roll 1d20)`
+                    }
+                    className="flex-1 bg-black/50 border border-white/[0.1] rounded-md px-3.5 py-2 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400 font-sans"
+                  />
+                  <button
+                    type="submit"
+                    disabled={(!inputText.trim() && !pendingAttachment) || (Boolean(pendingAttachment) && fileTransferBusy)}
+                    className={`px-5 py-2 rounded-md font-mono font-bold text-xs uppercase tracking-wider transition-all ${
+                      (!inputText.trim() && !pendingAttachment) || (Boolean(pendingAttachment) && fileTransferBusy)
+                        ? "bg-slate-700/60 text-slate-400 cursor-not-allowed"
+                        : "bg-cyan-500 hover:bg-cyan-400 text-slate-950 cursor-pointer shadow-[0_0_15px_rgba(6,182,212,0.25)]"
+                    }`}
+                  >
+                    {fileTransferBusy && pendingAttachment ? "SENDING…" : "SEND"}
+                  </button>
+                </form>
+              </div>
               )}
             </>
           )}
@@ -4173,136 +5904,360 @@ export default function App() {
         </div>
       )}
 
-      {/* MODAL: EDIT & DELETE DECK */}
-      {showEditDeckModal && editDeckId && (
+      {/* MODAL: DECK SETTINGS (GENERAL / ROLES / CHANNELS) */}
+      {showEditDeckModal && editDeckId && (() => {
+        const targetDeck = decks.find((d) => d.deck_id === editDeckId);
+        const snap = deckPermissionsByDeck[editDeckId];
+        const isLiveTarget = targetDeck?.transport_mode === "live";
+        return (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
           <form
             onSubmit={handleSaveEditDeck}
-            className="w-full max-w-md p-6 rounded-xl bg-[#0b0e15] border border-white/[0.12] space-y-4 font-mono"
+            className="w-[min(94vw,42rem)] h-[min(86vh,720px)] max-w-full overflow-hidden flex flex-col p-4 sm:p-6 rounded-xl bg-[#0b0e15] border border-white/[0.12] space-y-4 font-mono"
           >
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-white uppercase tracking-wider">
-                ⚙ MANAGE HOST DECK
+            <div className="flex items-center justify-between gap-2 flex-shrink-0">
+              <h3 className="text-sm font-bold text-white uppercase tracking-wider truncate">
+                ⚙ DECK SETTINGS // {targetDeck?.name || editDeckName}
               </h3>
               <button
                 type="button"
                 onClick={() => setShowEditDeckModal(false)}
-                className="text-xs text-slate-400 hover:text-white cursor-pointer"
+                className="text-xs text-slate-400 hover:text-white cursor-pointer flex-shrink-0"
               >
                 [ESC]
               </button>
             </div>
-            <div className="space-y-3 text-xs">
-              <div>
-                <label className="text-[10px] text-slate-400 uppercase block mb-1">
-                  DECK NAME
-                </label>
-                <input
-                  type="text"
-                  value={editDeckName}
-                  onChange={(e) => setEditDeckName(e.target.value)}
-                  className="w-full px-3 py-2 rounded bg-black/60 border border-white/[0.1] text-white"
-                  required
-                />
-              </div>
-              <div>
-                <label className="text-[10px] text-slate-400 uppercase block mb-1">
-                  DESCRIPTION / MOTD
-                </label>
-                <textarea
-                  rows={2}
-                  value={editDeckDescription}
-                  onChange={(e) => setEditDeckDescription(e.target.value)}
-                  placeholder="Optional topic or room MOTD..."
-                  className="w-full px-3 py-2 rounded bg-black/60 border border-white/[0.1] text-white resize-none"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <label className="text-[10px] text-slate-400 uppercase block">
-                  CHANNELS ({editDeckChannels.length})
-                </label>
-                <div className="max-h-36 overflow-y-auto space-y-1.5 pr-1">
-                  {editDeckChannels.map((ch, idx) => (
-                    <div key={idx} className="flex items-center gap-1.5">
-                      <span className="text-slate-500">#</span>
+
+            <div className="flex flex-wrap items-center gap-1 border-b border-white/[0.08] pb-2 flex-shrink-0">
+              {(["general", "roles", "channels"] as const).map((tab) => (
+                <button
+                  key={tab}
+                  type="button"
+                  onClick={() => setEditDeckTab(tab)}
+                  className={`px-3 py-1.5 rounded text-[11px] uppercase font-bold cursor-pointer transition-all ${
+                    editDeckTab === tab
+                      ? "bg-violet-500/25 text-violet-200 border border-violet-400/50"
+                      : "text-slate-400 hover:text-white border border-transparent"
+                  }`}
+                >
+                  {tab}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex-1 overflow-y-auto pr-1 space-y-3 text-xs">
+              {editDeckTab === "general" && (
+                <>
+                  <div>
+                    <label className="text-[10px] text-slate-400 uppercase block mb-1">
+                      DECK NAME
+                    </label>
+                    <input
+                      type="text"
+                      value={editDeckName}
+                      onChange={(e) => setEditDeckName(e.target.value)}
+                      className="w-full px-3 py-2 rounded bg-black/60 border border-white/[0.1] text-white"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[10px] text-slate-400 uppercase block mb-1">
+                      DESCRIPTION / MOTD
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={editDeckDescription}
+                      onChange={(e) => setEditDeckDescription(e.target.value)}
+                      placeholder="Optional topic or room MOTD..."
+                      className="w-full px-3 py-2 rounded bg-black/60 border border-white/[0.1] text-white resize-none"
+                    />
+                  </div>
+                  <label className="flex items-center justify-between gap-3 p-3 rounded-lg bg-black/50 border border-white/[0.08] cursor-pointer">
+                    <div>
+                      <div className="text-xs font-bold text-white">Allow File Uploads</div>
+                      <div className="text-[10px] text-slate-400">
+                        Deck-wide switch. When disabled, non-owners cannot upload files even if granted by a role.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={editDeckAllowUploads}
+                      onChange={(e) => setEditDeckAllowUploads(e.target.checked)}
+                      className="w-4 h-4 accent-emerald-400 cursor-pointer"
+                    />
+                  </label>
+                </>
+              )}
+
+              {editDeckTab === "roles" && (
+                <div className="space-y-3">
+                  <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                    {(snap?.roles || []).map((r) => (
+                      <div
+                        key={r.role_id}
+                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-black/50 border border-white/[0.08]"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className="w-3 h-3 rounded-full flex-shrink-0 border border-white/20"
+                            style={{ backgroundColor: r.color }}
+                          />
+                          <span className="font-bold truncate" style={{ color: r.color }}>
+                            {r.name}
+                          </span>
+                          <span className="text-[9px] text-slate-500">pos {r.position}</span>
+                        </div>
+                        <div className="flex items-center gap-1.5 flex-shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRoleDraftId(r.role_id);
+                              setRoleDraftName(r.name);
+                              setRoleDraftColor(r.color);
+                              setRoleDraftPosition(r.position);
+                              setRoleDraftPerms({ ...r.permissions });
+                            }}
+                            className="px-2 py-0.5 rounded bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] text-[10px] text-cyan-300 cursor-pointer"
+                          >
+                            EDIT
+                          </button>
+                          {!BUILTIN_ROLE_IDS.has(r.role_id) && (
+                            <button
+                              type="button"
+                              disabled={deckMgmtBusy}
+                              onClick={() => handleDeleteRole(editDeckId, r.role_id)}
+                              className="px-2 py-0.5 rounded bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-[10px] text-rose-300 cursor-pointer"
+                            >
+                              DEL
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="p-3 rounded-lg bg-black/60 border border-violet-500/25 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] font-bold uppercase text-violet-300">
+                        {roleDraftId ? "Edit Role" : "Create Custom Role"}
+                      </span>
+                      {roleDraftId && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRoleDraftId(null);
+                            setRoleDraftName("");
+                            setRoleDraftColor("#38bdf8");
+                            setRoleDraftPosition(10);
+                            setRoleDraftPerms({ ...DEFAULT_MEMBER_PERMS });
+                          }}
+                          className="text-[10px] text-slate-400 hover:text-white cursor-pointer"
+                        >
+                          [NEW]
+                        </button>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-[1fr_auto_70px] gap-2 items-center">
                       <input
                         type="text"
-                        value={ch}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          setEditDeckChannels((prev) =>
-                            prev.map((item, i) => (i === idx ? val : item))
-                          );
-                        }}
-                        className="flex-1 px-2 py-1 rounded bg-black/60 border border-white/[0.1] text-white"
+                        value={roleDraftName}
+                        onChange={(e) => setRoleDraftName(e.target.value)}
+                        placeholder="Role name (e.g. DJ, VIP)..."
+                        className="px-2.5 py-1.5 rounded bg-black/60 border border-white/[0.1] text-white"
+                      />
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="color"
+                          value={roleDraftColor}
+                          onChange={(e) => setRoleDraftColor(e.target.value)}
+                          className="w-7 h-7 rounded bg-transparent border border-white/[0.1] cursor-pointer"
+                        />
+                        <input
+                          type="text"
+                          value={roleDraftColor}
+                          onChange={(e) => setRoleDraftColor(e.target.value)}
+                          className="w-20 px-1.5 py-1 rounded bg-black/60 border border-white/[0.1] text-[10px] text-slate-200"
+                        />
+                      </div>
+                      <input
+                        type="number"
+                        value={roleDraftPosition}
+                        onChange={(e) => setRoleDraftPosition(Number(e.target.value) || 0)}
+                        className="px-2 py-1.5 rounded bg-black/60 border border-white/[0.1] text-white text-[10px]"
+                        title="Role sort position"
+                      />
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {PERMISSION_KEYS.map(({ key, label }) => (
+                        <label
+                          key={key}
+                          className="flex items-center gap-2 px-2 py-1 rounded bg-white/[0.02] border border-white/[0.05] text-[10px] text-slate-200 cursor-pointer"
+                        >
+                          <input
+                            type="checkbox"
+                            disabled={roleDraftId === "owner"}
+                            checked={roleDraftPerms[key]}
+                            onChange={(e) =>
+                              setRoleDraftPerms((prev) => ({
+                                ...prev,
+                                [key]: e.target.checked,
+                              }))
+                            }
+                            className="accent-emerald-400 cursor-pointer"
+                          />
+                          <span>{label}</span>
+                        </label>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={deckMgmtBusy || !roleDraftName.trim()}
+                      onClick={handleSaveRoleDraft}
+                      className="w-full py-1.5 rounded bg-violet-500/25 hover:bg-violet-500/35 disabled:opacity-40 border border-violet-400/50 text-violet-100 text-[10px] font-bold uppercase cursor-pointer"
+                    >
+                      {roleDraftId ? "Save Role Changes" : "+ Create Role"}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {editDeckTab === "channels" && (
+                <div className="space-y-4">
+                  <div className="space-y-1.5">
+                    <label className="text-[10px] text-slate-400 uppercase block">
+                      TEXT CHANNELS ({editDeckChannels.length})
+                    </label>
+                    <div className="max-h-36 overflow-y-auto space-y-1.5 pr-1">
+                      {editDeckChannels.map((ch, idx) => (
+                        <div key={idx} className="flex items-center gap-1.5">
+                          <span className="text-slate-500">#</span>
+                          <input
+                            type="text"
+                            value={ch}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setEditDeckChannels((prev) =>
+                                prev.map((item, i) => (i === idx ? val : item))
+                              );
+                            }}
+                            className="flex-1 px-2 py-1 rounded bg-black/60 border border-white/[0.1] text-white"
+                          />
+                          <button
+                            type="button"
+                            disabled={editDeckChannels.length <= 1}
+                            onClick={() =>
+                              setEditDeckChannels((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                            className="px-2 py-1 rounded bg-rose-500/15 hover:bg-rose-500/25 disabled:opacity-30 text-rose-300 border border-rose-500/30 cursor-pointer text-[10px]"
+                            title="Remove text channel"
+                          >
+                            ✕
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="flex items-center gap-1.5 pt-1">
+                      <input
+                        type="text"
+                        value={editNewChannelName}
+                        onChange={(e) => setEditNewChannelName(e.target.value)}
+                        placeholder="add-text-channel..."
+                        className="flex-1 px-2.5 py-1.5 rounded bg-black/60 border border-white/[0.1] text-white"
                       />
                       <button
                         type="button"
-                        disabled={editDeckChannels.length <= 1}
-                        onClick={() =>
-                          setEditDeckChannels((prev) => prev.filter((_, i) => i !== idx))
-                        }
-                        className="px-2 py-1 rounded bg-rose-500/15 hover:bg-rose-500/25 disabled:opacity-30 text-rose-300 border border-rose-500/30 cursor-pointer text-[10px]"
-                        title="Remove channel"
+                        onClick={() => {
+                          const clean = editNewChannelName
+                            .trim()
+                            .toLowerCase()
+                            .replace(/\s+/g, "-");
+                          if (!clean || editDeckChannels.includes(clean)) return;
+                          setEditDeckChannels((prev) => [...prev, clean]);
+                          setEditNewChannelName("");
+                        }}
+                        className="px-2.5 py-1.5 rounded bg-violet-500/20 hover:bg-violet-500/30 border border-violet-500/40 text-violet-200 cursor-pointer text-[10px]"
                       >
-                        ✕
+                        + ADD
                       </button>
                     </div>
-                  ))}
+                  </div>
+
+                  {isLiveTarget && (
+                    <div className="space-y-1.5 pt-2 border-t border-white/[0.08]">
+                      <label className="text-[10px] text-emerald-400 uppercase block">
+                        VOICE CHANNELS ({editDeckVoiceChannels.length})
+                      </label>
+                      <div className="max-h-36 overflow-y-auto space-y-1.5 pr-1">
+                        {editDeckVoiceChannels.map((vc) => (
+                          <div key={vc} className="flex items-center justify-between gap-1.5 px-2 py-1 rounded bg-black/60 border border-emerald-500/20">
+                            <span className="text-emerald-200">🔊 {vc}</span>
+                            <button
+                              type="button"
+                              disabled={editDeckVoiceChannels.length <= 1}
+                              onClick={() => handleDeleteVoiceChannel(editDeckId, vc)}
+                              className="px-2 py-0.5 rounded bg-rose-500/15 hover:bg-rose-500/25 disabled:opacity-30 text-rose-300 border border-rose-500/30 cursor-pointer text-[10px]"
+                              title="Remove voice channel"
+                            >
+                              ✕
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                      <div className="flex items-center gap-1.5 pt-1">
+                        <input
+                          type="text"
+                          value={editNewVoiceChannelName}
+                          onChange={(e) => setEditNewVoiceChannelName(e.target.value)}
+                          placeholder="gaming, music, lobby..."
+                          className="flex-1 px-2.5 py-1.5 rounded bg-black/60 border border-emerald-500/20 text-white"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleAddVoiceChannel(editDeckId, editNewVoiceChannelName)}
+                          className="px-2.5 py-1.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-200 cursor-pointer text-[10px]"
+                        >
+                          + ADD VOICE
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
-                <div className="flex items-center gap-1.5 pt-1">
-                  <input
-                    type="text"
-                    value={editNewChannelName}
-                    onChange={(e) => setEditNewChannelName(e.target.value)}
-                    placeholder="add-channel..."
-                    className="flex-1 px-2.5 py-1.5 rounded bg-black/60 border border-white/[0.1] text-white"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const clean = editNewChannelName
-                        .trim()
-                        .toLowerCase()
-                        .replace(/\s+/g, "-");
-                      if (!clean || editDeckChannels.includes(clean)) return;
-                      setEditDeckChannels((prev) => [...prev, clean]);
-                      setEditNewChannelName("");
-                    }}
-                    className="px-2.5 py-1.5 rounded bg-violet-500/20 hover:bg-violet-500/30 border border-violet-500/40 text-violet-200 cursor-pointer text-[10px]"
-                  >
-                    + ADD
-                  </button>
-                </div>
-              </div>
+              )}
             </div>
+
             <div className="pt-2 border-t border-white/[0.08] flex items-center justify-between gap-2">
-              {!confirmDeleteDeck ? (
-                <button
-                  type="button"
-                  onClick={() => setConfirmDeleteDeck(true)}
-                  className="px-3 py-1.5 rounded bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-xs cursor-pointer"
-                >
-                  DELETE DECK
-                </button>
+              {targetDeck?.is_host ? (
+                !confirmDeleteDeck ? (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteDeck(true)}
+                    className="px-3 py-1.5 rounded bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-xs cursor-pointer"
+                  >
+                    DELETE DECK
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={deckMgmtBusy}
+                      onClick={() => handleDeleteDeck(editDeckId)}
+                      className="px-2.5 py-1.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold text-[10px] cursor-pointer"
+                    >
+                      CONFIRM DELETE DECK
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteDeck(false)}
+                      className="px-2 py-1 text-[10px] text-slate-400 cursor-pointer"
+                    >
+                      NO
+                    </button>
+                  </div>
+                )
               ) : (
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    disabled={deckMgmtBusy}
-                    onClick={() => handleDeleteDeck(editDeckId)}
-                    className="px-2.5 py-1.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold text-[10px] cursor-pointer"
-                  >
-                    CONFIRM DELETE DECK
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmDeleteDeck(false)}
-                    className="px-2 py-1 text-[10px] text-slate-400 cursor-pointer"
-                  >
-                    NO
-                  </button>
-                </div>
+                <span className="text-[10px] text-slate-500">
+                  Roles & settings sync live via host.
+                </span>
               )}
               <div className="flex items-center gap-2">
                 <button
@@ -4323,17 +6278,33 @@ export default function App() {
             </div>
           </form>
         </div>
-      )}
+        );
+      })()}
 
       {/* MODAL: EXPORT / INSPECT IDENTITY KEYS */}
-      {voiceSession && (
-        <div className="fixed bottom-4 right-4 z-40 w-80 p-3 rounded-xl bg-[#0b0f17]/95 backdrop-blur-xl border border-emerald-400/40 shadow-[0_12px_32px_rgba(0,0,0,0.8)] font-mono space-y-2">
+      {voiceSession && (() => {
+        const myCp = canonPubkey(account?.pubkey || identity?.pubkey);
+        const localMuted = voiceSession.muted || voiceSession.deafened;
+        const localSpeaking = !localMuted && speakingPubkeys.has(myCp);
+        const anySpeaking = speakingPubkeys.size > 0;
+        return (
+        <div
+          className={`fixed bottom-4 right-4 z-40 w-80 p-3 rounded-xl bg-[#0b0f17]/95 backdrop-blur-xl border shadow-[0_12px_32px_rgba(0,0,0,0.8)] font-mono space-y-2 transition-all ${
+            anySpeaking
+              ? "border-emerald-400/75 shadow-[0_12px_32px_rgba(0,0,0,0.8),0_0_16px_rgba(52,211,153,0.18)]"
+              : "border-emerald-400/40"
+          }`}
+        >
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <span
-                className={`w-2.5 h-2.5 rounded-full flex-shrink-0 ${
-                  (speakingPeers[account?.pubkey || ""] || 0) > Date.now()
-                    ? "bg-emerald-400 ring-2 ring-emerald-400/60 shadow-[0_0_10px_#34d399]"
+                className={`w-2.5 h-2.5 rounded-full flex-shrink-0 transition-all ${
+                  localSpeaking
+                    ? "bg-emerald-400 ring-2 ring-emerald-400 shadow-[0_0_10px_#34d399] animate-pulse"
+                    : localMuted
+                    ? "bg-rose-400/80 ring-1 ring-rose-400/40"
+                    : anySpeaking
+                    ? "bg-emerald-400/80 ring-2 ring-emerald-400/50"
                     : "bg-emerald-500/70"
                 }`}
               />
@@ -4342,6 +6313,11 @@ export default function App() {
                   VOICE // #{voiceSession.channel}
                 </div>
                 <div className="text-[9px] text-slate-400 truncate">
+                  {voiceSession.deafened
+                    ? "DEAFENED · "
+                    : voiceSession.muted
+                    ? "MUTED · "
+                    : ""}
                   E2EE iroh QUIC · {voiceSession.participants.length} peer(s)
                 </div>
               </div>
@@ -4382,7 +6358,119 @@ export default function App() {
             </button>
           </div>
         </div>
-      )}
+        );
+      })()}
+
+      {/* CTRL+K QUICK SWITCHER */}
+      {showQuickSwitcher && (() => {
+        const q = quickSwitcherQuery.trim().toLowerCase();
+        const items: Array<{ key: string; label: string; sub: string; run: () => void }> = [];
+        for (const c of contacts) {
+          items.push({
+            key: `dm:${c.pubkey || c.addr}`,
+            label: c.alias,
+            sub: "Direct Message",
+            run: () => handleSelectContact(c),
+          });
+        }
+        for (const d of decks) {
+          for (const ch of d.channels) {
+            items.push({
+              key: `deck:${d.deck_id}:${ch}`,
+              label: `#${ch}`,
+              sub: `${d.name} (${d.transport_mode.toUpperCase()})`,
+              run: () => handleSelectDeckChannel(d.deck_id, ch),
+            });
+          }
+        }
+        const settingsTabs: Array<{ id: SettingsTabId; label: string }> = [
+          { id: "account", label: "Settings: Account & Security" },
+          { id: "audio", label: "Settings: Voice & Audio" },
+          { id: "notifications", label: "Settings: Notifications" },
+          { id: "system", label: "Settings: System & Tray" },
+          { id: "linking", label: "Settings: Device Linking" },
+          { id: "about", label: "Settings: About" },
+        ];
+        for (const st of settingsTabs) {
+          items.push({
+            key: `set:${st.id}`,
+            label: st.label,
+            sub: "Settings Hub",
+            run: () => {
+              setSettingsTab(st.id);
+              setShowExportModal(true);
+            },
+          });
+        }
+        const filtered = q
+          ? items.filter(
+              (it) => it.label.toLowerCase().includes(q) || it.sub.toLowerCase().includes(q)
+            )
+          : items.slice(0, 12);
+        const safeIdx = filtered.length > 0 ? Math.min(quickSwitcherIndex, filtered.length - 1) : 0;
+
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-start justify-center pt-[14vh] p-4"
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget) setShowQuickSwitcher(false);
+            }}
+          >
+            <div className="w-full max-w-md rounded-xl bg-[#0b0e15] border border-cyan-500/35 shadow-2xl overflow-hidden font-mono">
+              <input
+                type="text"
+                autoFocus
+                value={quickSwitcherQuery}
+                onChange={(e) => {
+                  setQuickSwitcherQuery(e.target.value);
+                  setQuickSwitcherIndex(0);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setQuickSwitcherIndex((i) => Math.min(filtered.length - 1, i + 1));
+                  } else if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setQuickSwitcherIndex((i) => Math.max(0, i - 1));
+                  } else if (e.key === "Enter" && filtered[safeIdx]) {
+                    e.preventDefault();
+                    filtered[safeIdx].run();
+                    setShowQuickSwitcher(false);
+                  }
+                }}
+                placeholder="Jump to DM, Deck channel, or Settings tab… (Esc)"
+                className="w-full px-4 py-3 bg-black/60 border-b border-white/[0.08] text-xs text-white placeholder-slate-500 focus:outline-none"
+              />
+              <div className="max-h-72 overflow-y-auto p-1.5 space-y-0.5">
+                {filtered.length === 0 ? (
+                  <div className="px-3 py-4 text-center text-xs text-slate-500">
+                    No matching destinations.
+                  </div>
+                ) : (
+                  filtered.map((it, idx) => (
+                    <button
+                      key={it.key}
+                      type="button"
+                      onClick={() => {
+                        it.run();
+                        setShowQuickSwitcher(false);
+                      }}
+                      className={`w-full px-3 py-2 rounded-lg text-left flex items-center justify-between gap-2 text-xs cursor-pointer ${
+                        idx === safeIdx
+                          ? "bg-cyan-500/20 text-cyan-200 border border-cyan-500/35"
+                          : "text-slate-300 hover:bg-white/[0.05] border border-transparent"
+                      }`}
+                    >
+                      <span className="truncate font-semibold">{it.label}</span>
+                      <span className="text-[10px] text-slate-500 flex-shrink-0">{it.sub}</span>
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       <SettingsModal
         open={showExportModal}
@@ -5002,6 +7090,53 @@ export default function App() {
             >
               I HAVE SAVED MY BACKUP — ENTER NULLPOINT
             </button>
+          </div>
+        </div>
+      )}
+      {/* MODAL: IMAGE ATTACHMENT LIGHTBOX */}
+      {lightboxAttachment && (
+        <div
+          className="fixed inset-0 z-[70] bg-black/90 backdrop-blur-md flex flex-col items-center justify-center p-6"
+          onClick={() => setLightboxAttachment(null)}
+        >
+          <div
+            className="max-w-[94vw] max-h-[88vh] flex flex-col items-center gap-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <img
+              src={lightboxAttachment.src}
+              alt={lightboxAttachment.fileName}
+              className="max-w-full max-h-[75vh] object-contain rounded-lg border border-white/[0.15] shadow-2xl bg-black/60"
+            />
+            <div className="px-4 py-2 rounded-lg bg-[#0b0e15]/95 border border-white/[0.12] flex flex-wrap items-center justify-center gap-3 sm:gap-4 text-xs font-mono max-w-full">
+              <span className="text-white truncate max-w-[320px]">{lightboxAttachment.fileName}</span>
+              <span className="text-slate-400">{formatBytes(lightboxAttachment.sizeBytes)}</span>
+              {lightboxAttachment.localPath && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => openAttachment(lightboxAttachment.localPath)}
+                    className="text-cyan-300 hover:text-cyan-200 cursor-pointer"
+                  >
+                    Open
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => revealAttachment(lightboxAttachment.localPath)}
+                    className="text-slate-300 hover:text-white cursor-pointer"
+                  >
+                    Show in Folder
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() => setLightboxAttachment(null)}
+                className="text-slate-400 hover:text-white cursor-pointer ml-2"
+              >
+                [ESC] Close
+              </button>
+            </div>
           </div>
         </div>
       )}

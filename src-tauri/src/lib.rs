@@ -1,23 +1,35 @@
+mod audio;
 mod deck;
 mod vault;
+use audio::{
+    list_audio_devices_inner, AudioDevicesInfo, AudioEngineState, VoiceCaptureParams,
+    VoiceSpeakingContext,
+};
 use deck::{
-    add_channel_to_remote_host, emit_deck_deleted, emit_deck_members, emit_deck_message_deleted,
-    emit_deck_moderation, emit_deck_reaction, emit_deck_updated, ensure_deck_subscriber,
-    format_deck_invite_uri, join_and_sync_deck, join_voice_channel_inner,
-    leave_voice_channel_inner, make_signed_deck_deleted, make_signed_metadata_update,
-    make_signed_moderation_event, post_message_to_remote_host, random_hex_token,
-    send_delete_message_to_host, send_mailbox_drop_to_host, send_mod_action_to_host,
-    send_set_role_to_host, send_toggle_reaction_to_host, send_voice_audio_frame_inner,
+    add_channel_to_remote_host, broadcast_permissions_snapshot, emit_deck_deleted,
+    emit_deck_members, emit_deck_message_deleted, emit_deck_moderation, emit_deck_reaction,
+    emit_deck_updated, ensure_deck_subscriber, format_deck_invite_uri, hex_lower,
+    infer_mime_type, join_and_sync_deck, join_voice_channel_inner, leave_voice_channel_inner,
+    make_signed_deck_deleted, make_signed_metadata_update, make_signed_moderation_event,
+    post_message_to_remote_host, random_hex_token, remove_voice_channel_participants,
+    sanitize_download_filename, send_add_voice_channel_to_host, send_assign_member_role_to_host,
+    send_create_role_to_host, send_delete_message_to_host, send_delete_role_to_host,
+    send_delete_voice_channel_to_host, send_file_over_deck_inner, send_mailbox_drop_to_host,
+    send_mod_action_to_host, send_set_member_override_to_host, send_set_role_to_host,
+    send_toggle_reaction_to_host, send_typing_to_host, send_update_deck_settings_to_host,
+    send_update_role_to_host, send_voice_audio_frame_inner, send_voice_pcm_bytes,
     set_voice_deafen_inner, set_voice_mute_inner, start_ghost_deck_service,
-    start_iroh_if_unlocked, sync_mailbox_from_remote_host, CreateDeckResult, DeckBroadcastEvent,
-    DeckState, TorClientHolder, VoiceSessionInfo,
+    start_iroh_if_unlocked, sync_mailbox_from_remote_host, unique_download_path, CreateDeckResult,
+    DeckBroadcastEvent, DeckState, FileTransferProgressEvent, TorClientHolder, TypingUpdateEvent,
+    VoiceSessionInfo, FILE_CHUNK_BYTES, MAX_FILE_TRANSFER_BYTES,
 };
 use vault::{
     canonical_ed25519_pubkey, decode_ed25519_pubkey_bytes, decrypt_mailbox_payload,
     decrypt_pairing_payload, encrypt_mailbox_payload, encrypt_pairing_payload, now_unix_ms,
-    now_unix_secs, AccountProfile, CreatedAccountResult, PairingRole, PairingSession,
-    PairingStatus, PrivacySettings, VaultContact, VaultDeck, VaultDeckMember, VaultDeckMessage,
-    VaultDeckReaction, VaultMailboxEnvelope, VaultMessage, VaultState, VaultTransferBundle,
+    now_unix_secs, AccountProfile, CreatedAccountResult, DeckPermissions, DeckPermissionsSnapshot,
+    MessageAttachment, PairingRole, PairingSession, PairingStatus, PrivacySettings, VaultContact, VaultDeck,
+    VaultDeckMember, VaultDeckMessage, VaultDeckReaction, VaultMailboxEnvelope, VaultMessage,
+    VaultState, VaultTransferBundle,
 };
 use safelog::DisplayRedacted;
 use arti_client::config::TorClientConfigBuilder;
@@ -74,6 +86,8 @@ pub enum Packet {
         reply_to_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         embed_json: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<MessageAttachment>,
     },
     #[serde(rename = "server")]
     ServerMessage {
@@ -118,6 +132,13 @@ pub enum Packet {
     MailboxSync {
         deck_id: String,
         envelopes: Vec<VaultMailboxEnvelope>,
+    },
+    #[serde(rename = "typing")]
+    Typing {
+        sender_pubkey: String,
+        sender_alias: String,
+        recipient_pubkey: String,
+        is_typing: bool,
     },
 }
 
@@ -510,7 +531,7 @@ async fn trigger_native_notification(
                 .body(format!("{} accepted your friend request", sender_alias))
                 .show();
         }
-        Packet::MailboxDrop { .. } | Packet::MailboxSync { .. } => {}
+        Packet::MailboxDrop { .. } | Packet::MailboxSync { .. } | Packet::Typing { .. } => {}
     }
 }
 
@@ -622,6 +643,28 @@ async fn handle_inbound_packet(
     notify: &Arc<Notify>,
 ) {
     match &pkt {
+        Packet::Typing {
+            sender_pubkey,
+            sender_alias,
+            is_typing,
+            ..
+        } => {
+            let canon = canonical_ed25519_pubkey(sender_pubkey);
+            if !canon.is_empty() {
+                let _ = app.emit(
+                    "typing_update",
+                    TypingUpdateEvent {
+                        scope: "dm".to_string(),
+                        target_id: canon.clone(),
+                        channel: None,
+                        sender_pubkey: canon,
+                        sender_alias: sender_alias.clone(),
+                        is_typing: *is_typing,
+                    },
+                );
+            }
+            return;
+        }
         Packet::DirectMessage {
             id,
             sender_pubkey,
@@ -629,12 +672,19 @@ async fn handle_inbound_packet(
             timestamp,
             reply_to_id,
             embed_json,
+            attachments,
             ..
         } => {
             let ts = timestamp
                 .trim()
                 .parse::<i64>()
                 .unwrap_or_else(|_| now_unix_ms());
+            let mut sanitized_atts = attachments.clone();
+            for att in &mut sanitized_atts {
+                att.file_name = sanitize_download_filename(&att.file_name);
+                att.mime_type = infer_mime_type(&att.file_name, Some(&att.mime_type));
+                att.local_path = None;
+            }
             if let Err(e) = vault.save_message_rich(
                 id,
                 sender_pubkey,
@@ -644,6 +694,7 @@ async fn handle_inbound_packet(
                 "received",
                 reply_to_id.as_deref(),
                 embed_json.as_deref(),
+                &sanitized_atts,
             ) {
                 eprintln!("[VAULT INBOUND SAVE ERROR] {}", e);
             }
@@ -963,7 +1014,24 @@ async fn ensure_dm_onion_service_started(
                                     tauri::async_runtime::spawn(async move {
                                         match stream_req.accept(Connected::new_empty()).await {
                                             Ok(mut data_stream) => {
-                                                let mut buf = Vec::new();
+                                                let mut first = [0u8; 1];
+                                                match data_stream.read(&mut first).await {
+                                                    Ok(0) => return,
+                                                    Ok(_) if first[0] == FILE_STREAM_MAGIC => {
+                                                        handle_inbound_tor_file_stream(
+                                                            data_stream,
+                                                            h_inner,
+                                                        )
+                                                        .await;
+                                                        return;
+                                                    }
+                                                    Ok(_) => {}
+                                                    Err(e) => {
+                                                        eprintln!("[TOR INBOUND READ ERROR] {}", e);
+                                                        return;
+                                                    }
+                                                }
+                                                let mut buf = vec![first[0]];
                                                 let mut chunk = [0u8; 4096];
                                                 loop {
                                                     match data_stream.read(&mut chunk).await {
@@ -2376,9 +2444,11 @@ fn save_message(
     status: String,
     reply_to_id: Option<String>,
     embed_json: Option<String>,
+    attachments: Option<Vec<MessageAttachment>>,
     vault: State<'_, Arc<VaultState>>,
 ) -> Result<VaultMessage, String> {
     vault.require_unlocked()?;
+    let atts = attachments.unwrap_or_default();
     vault.save_message_rich(
         &id,
         &peer_pubkey,
@@ -2388,6 +2458,7 @@ fn save_message(
         &status,
         reply_to_id.as_deref(),
         embed_json.as_deref(),
+        &atts,
     )
 }
 
@@ -2424,6 +2495,7 @@ async fn send_message(
     timestamp: Option<i64>,
     reply_to_id: Option<String>,
     embed_json: Option<String>,
+    attachments: Option<Vec<MessageAttachment>>,
     vault: State<'_, Arc<VaultState>>,
     sockets: State<'_, SocketsState>,
 ) -> Result<VaultMessage, String> {
@@ -2460,6 +2532,12 @@ async fn send_message(
 
     let clean_reply = reply_to_id.filter(|s| !s.trim().is_empty());
     let clean_embed = embed_json.filter(|s| !s.trim().is_empty());
+    let mut clean_attachments = attachments.unwrap_or_default();
+    for att in &mut clean_attachments {
+        att.file_name = sanitize_download_filename(&att.file_name);
+        att.mime_type = infer_mime_type(&att.file_name, Some(&att.mime_type));
+        validate_file_size(att.size_bytes)?;
+    }
 
     let saved = vault.save_message_rich(
         &msg_id,
@@ -2470,6 +2548,7 @@ async fn send_message(
         "queued",
         clean_reply.as_deref(),
         clean_embed.as_deref(),
+        &clean_attachments,
     )?;
 
     let resolved_target = target_addr
@@ -2479,6 +2558,10 @@ async fn send_message(
         .unwrap_or_default();
 
     if !resolved_target.is_empty() {
+        let mut wire_atts = clean_attachments;
+        for att in &mut wire_atts {
+            att.local_path = None;
+        }
         let packet = Packet::DirectMessage {
             id: saved.id.clone(),
             sender_pubkey: resolved_sender_pubkey,
@@ -2488,6 +2571,7 @@ async fn send_message(
             timestamp: ts.to_string(),
             reply_to_id: clean_reply,
             embed_json: clean_embed,
+            attachments: wire_atts,
         };
 
         let app_clone = app.clone();
@@ -2700,18 +2784,21 @@ async fn join_deck(
 
 #[tauri::command]
 async fn send_deck_message(
+    id: Option<String>,
     deck_id: String,
     channel: String,
     content: String,
     reply_to_id: Option<String>,
     embed_json: Option<String>,
+    attachments: Option<Vec<MessageAttachment>>,
     app: AppHandle,
     vault: State<'_, Arc<VaultState>>,
     sockets: State<'_, SocketsState>,
     deck_state: State<'_, Arc<DeckState>>,
 ) -> Result<VaultDeckMessage, String> {
     vault.require_unlocked()?;
-    if content.trim().is_empty() {
+    let mut clean_attachments = attachments.unwrap_or_default();
+    if content.trim().is_empty() && clean_attachments.is_empty() {
         return Err("Message content cannot be empty.".to_string());
     }
     let deck = vault
@@ -2721,9 +2808,32 @@ async fn send_deck_message(
     let (sender_pubkey, sender_alias) = current_vault_actor(&vault);
     let clean_reply = reply_to_id.filter(|s| !s.trim().is_empty());
     let clean_embed = embed_json.filter(|s| !s.trim().is_empty());
+    for att in &mut clean_attachments {
+        att.file_name = sanitize_download_filename(&att.file_name);
+        att.mime_type = infer_mime_type(&att.file_name, Some(&att.mime_type));
+        validate_file_size(att.size_bytes)?;
+    }
+
+    if !clean_attachments.is_empty() {
+        let can_upload = vault
+            .resolve_member_permissions(&deck.deck_id, &sender_pubkey)
+            .map(|p| p.upload_files)
+            .unwrap_or(false);
+        if !can_upload {
+            return Err(if !deck.allow_file_uploads {
+                "File uploads are disabled in this Deck.".to_string()
+            } else {
+                "DECK_FORBIDDEN: Missing Upload Files permission.".to_string()
+            });
+        }
+    }
+
+    let msg_id = id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("dmsg_{}_{}", now_unix_ms(), random_hex_token(4)));
 
     let msg = VaultDeckMessage {
-        id: format!("dmsg_{}_{}", now_unix_ms(), random_hex_token(4)),
+        id: msg_id,
         deck_id: deck.deck_id.clone(),
         channel,
         sender_pubkey: sender_pubkey.clone(),
@@ -2732,6 +2842,7 @@ async fn send_deck_message(
         timestamp: now_unix_ms(),
         reply_to_id: clean_reply,
         embed_json: clean_embed,
+        attachments: clean_attachments,
     };
 
     if deck.is_host {
@@ -2743,9 +2854,13 @@ async fn send_deck_message(
         let _ = app.emit("deck_message", &saved);
         Ok(saved)
     } else {
+        let mut wire_msg = msg.clone();
+        for att in &mut wire_msg.attachments {
+            att.local_path = None;
+        }
         if let Err(err) = post_message_to_remote_host(
             &deck,
-            &msg,
+            &wire_msg,
             vault.inner(),
             deck_state.inner(),
             Some(&sockets.tor_client),
@@ -3105,14 +3220,262 @@ async fn update_deck_metadata(
     let deck = vault
         .get_deck(&deck_id)?
         .ok_or_else(|| format!("Deck not found: {deck_id}"))?;
-    if !deck.is_host {
-        return Err("Only the Deck host can edit Deck settings.".to_string());
+    let (actor_pubkey, _) = current_vault_actor(&vault);
+    let can_edit = deck.is_host
+        || vault
+            .resolve_member_permissions(&deck.deck_id, &actor_pubkey)
+            .map(|p| p.manage_channels)
+            .unwrap_or(false);
+    if !can_edit {
+        return Err("Only the Deck host or members with Manage Channels can edit Deck settings.".to_string());
     }
     let updated = vault.update_deck_metadata(&deck.deck_id, &name, &description, &channels)?;
     let ev = make_signed_metadata_update(&vault, &updated);
     deck_state.broadcast_event(&updated.deck_id, ev).await;
-    emit_deck_updated(&Some(app), &updated);
+    emit_deck_updated(&Some(app.clone()), &updated);
+    broadcast_permissions_snapshot(vault.inner(), deck_state.inner(), &Some(app), &updated.deck_id).await;
     Ok(updated)
+}
+
+#[tauri::command]
+fn load_deck_permissions_snapshot(
+    deck_id: String,
+    vault: State<'_, Arc<VaultState>>,
+) -> Result<DeckPermissionsSnapshot, String> {
+    vault.require_unlocked()?;
+    vault.load_permissions_snapshot(&deck_id)
+}
+
+#[tauri::command]
+fn resolve_deck_permissions(
+    deck_id: String,
+    pubkey: String,
+    vault: State<'_, Arc<VaultState>>,
+) -> Result<DeckPermissions, String> {
+    vault.require_unlocked()?;
+    vault.resolve_member_permissions(&deck_id, &pubkey)
+}
+
+#[tauri::command]
+async fn create_deck_role(
+    deck_id: String,
+    name: String,
+    color: String,
+    position: i64,
+    permissions: DeckPermissions,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<DeckPermissionsSnapshot, String> {
+    vault.require_unlocked()?;
+    let deck = vault.get_deck(&deck_id)?.ok_or_else(|| format!("Deck not found: {deck_id}"))?;
+    let (actor_pubkey, _) = current_vault_actor(&vault);
+    if deck.is_host {
+        let perms = vault.resolve_member_permissions(&deck.deck_id, &actor_pubkey)?;
+        if !perms.manage_roles {
+            return Err("Missing Manage Roles permission.".to_string());
+        }
+        vault.create_deck_role(&deck.deck_id, &name, &color, position, &permissions)?;
+        broadcast_permissions_snapshot(vault.inner(), deck_state.inner(), &Some(app), &deck.deck_id).await;
+    } else {
+        send_create_role_to_host(&deck, &actor_pubkey, &name, &color, position, &permissions, vault.inner(), deck_state.inner(), Some(&sockets.tor_client)).await?;
+    }
+    vault.load_permissions_snapshot(&deck.deck_id)
+}
+
+#[tauri::command]
+async fn update_deck_role(
+    deck_id: String,
+    role_id: String,
+    name: String,
+    color: String,
+    position: i64,
+    permissions: DeckPermissions,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<DeckPermissionsSnapshot, String> {
+    vault.require_unlocked()?;
+    let deck = vault.get_deck(&deck_id)?.ok_or_else(|| format!("Deck not found: {deck_id}"))?;
+    let (actor_pubkey, _) = current_vault_actor(&vault);
+    if deck.is_host {
+        let perms = vault.resolve_member_permissions(&deck.deck_id, &actor_pubkey)?;
+        if !perms.manage_roles {
+            return Err("Missing Manage Roles permission.".to_string());
+        }
+        vault.update_deck_role(&deck.deck_id, &role_id, &name, &color, position, &permissions)?;
+        broadcast_permissions_snapshot(vault.inner(), deck_state.inner(), &Some(app), &deck.deck_id).await;
+    } else {
+        send_update_role_to_host(&deck, &actor_pubkey, &role_id, &name, &color, position, &permissions, vault.inner(), deck_state.inner(), Some(&sockets.tor_client)).await?;
+    }
+    vault.load_permissions_snapshot(&deck.deck_id)
+}
+
+#[tauri::command]
+async fn delete_deck_role(
+    deck_id: String,
+    role_id: String,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<DeckPermissionsSnapshot, String> {
+    vault.require_unlocked()?;
+    let deck = vault.get_deck(&deck_id)?.ok_or_else(|| format!("Deck not found: {deck_id}"))?;
+    let (actor_pubkey, _) = current_vault_actor(&vault);
+    if deck.is_host {
+        let perms = vault.resolve_member_permissions(&deck.deck_id, &actor_pubkey)?;
+        if !perms.manage_roles {
+            return Err("Missing Manage Roles permission.".to_string());
+        }
+        vault.delete_deck_role(&deck.deck_id, &role_id)?;
+        broadcast_permissions_snapshot(vault.inner(), deck_state.inner(), &Some(app), &deck.deck_id).await;
+    } else {
+        send_delete_role_to_host(&deck, &actor_pubkey, &role_id, vault.inner(), deck_state.inner(), Some(&sockets.tor_client)).await?;
+    }
+    vault.load_permissions_snapshot(&deck.deck_id)
+}
+
+#[tauri::command]
+async fn assign_deck_member_role(
+    deck_id: String,
+    target_pubkey: String,
+    role_id: String,
+    assigned: bool,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<DeckPermissionsSnapshot, String> {
+    vault.require_unlocked()?;
+    let deck = vault.get_deck(&deck_id)?.ok_or_else(|| format!("Deck not found: {deck_id}"))?;
+    let (actor_pubkey, _) = current_vault_actor(&vault);
+    if deck.is_host {
+        let perms = vault.resolve_member_permissions(&deck.deck_id, &actor_pubkey)?;
+        if !perms.manage_roles {
+            return Err("Missing Manage Roles permission.".to_string());
+        }
+        vault.assign_member_role(&deck.deck_id, &target_pubkey, &role_id, assigned)?;
+        broadcast_permissions_snapshot(vault.inner(), deck_state.inner(), &Some(app), &deck.deck_id).await;
+    } else {
+        send_assign_member_role_to_host(&deck, &actor_pubkey, &target_pubkey, &role_id, assigned, vault.inner(), deck_state.inner(), Some(&sockets.tor_client)).await?;
+    }
+    vault.load_permissions_snapshot(&deck.deck_id)
+}
+
+#[tauri::command]
+async fn set_deck_member_override(
+    deck_id: String,
+    target_pubkey: String,
+    allow: DeckPermissions,
+    deny: DeckPermissions,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<DeckPermissionsSnapshot, String> {
+    vault.require_unlocked()?;
+    let deck = vault.get_deck(&deck_id)?.ok_or_else(|| format!("Deck not found: {deck_id}"))?;
+    let (actor_pubkey, _) = current_vault_actor(&vault);
+    if deck.is_host {
+        let perms = vault.resolve_member_permissions(&deck.deck_id, &actor_pubkey)?;
+        if !perms.manage_roles {
+            return Err("Missing Manage Roles permission.".to_string());
+        }
+        vault.set_member_override(&deck.deck_id, &target_pubkey, &allow, &deny)?;
+        broadcast_permissions_snapshot(vault.inner(), deck_state.inner(), &Some(app), &deck.deck_id).await;
+    } else {
+        send_set_member_override_to_host(&deck, &actor_pubkey, &target_pubkey, &allow, &deny, vault.inner(), deck_state.inner(), Some(&sockets.tor_client)).await?;
+    }
+    vault.load_permissions_snapshot(&deck.deck_id)
+}
+
+#[tauri::command]
+async fn update_deck_settings(
+    deck_id: String,
+    name: String,
+    description: String,
+    allow_file_uploads: bool,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<VaultDeck, String> {
+    vault.require_unlocked()?;
+    let deck = vault.get_deck(&deck_id)?.ok_or_else(|| format!("Deck not found: {deck_id}"))?;
+    let (actor_pubkey, _) = current_vault_actor(&vault);
+    if deck.is_host {
+        let perms = vault.resolve_member_permissions(&deck.deck_id, &actor_pubkey)?;
+        if !(perms.manage_roles || perms.manage_channels) {
+            return Err("Insufficient permissions to update Deck settings.".to_string());
+        }
+        let updated = vault.update_deck_settings(&deck.deck_id, &name, &description, allow_file_uploads)?;
+        let ev = make_signed_metadata_update(&vault, &updated);
+        deck_state.broadcast_event(&updated.deck_id, ev).await;
+        emit_deck_updated(&Some(app.clone()), &updated);
+        broadcast_permissions_snapshot(vault.inner(), deck_state.inner(), &Some(app), &updated.deck_id).await;
+        Ok(updated)
+    } else {
+        send_update_deck_settings_to_host(&deck, &actor_pubkey, &name, &description, allow_file_uploads, vault.inner(), deck_state.inner(), Some(&sockets.tor_client)).await?;
+        vault.update_deck_settings(&deck.deck_id, &name, &description, allow_file_uploads)
+    }
+}
+
+#[tauri::command]
+async fn add_deck_voice_channel(
+    deck_id: String,
+    channel: String,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<VaultDeck, String> {
+    vault.require_unlocked()?;
+    let deck = vault.get_deck(&deck_id)?.ok_or_else(|| format!("Deck not found: {deck_id}"))?;
+    let (actor_pubkey, _) = current_vault_actor(&vault);
+    if deck.is_host {
+        let perms = vault.resolve_member_permissions(&deck.deck_id, &actor_pubkey)?;
+        if !perms.manage_channels {
+            return Err("Missing Manage Channels permission.".to_string());
+        }
+        let updated = vault.add_deck_voice_channel(&deck.deck_id, &channel)?;
+        emit_deck_updated(&Some(app.clone()), &updated);
+        broadcast_permissions_snapshot(vault.inner(), deck_state.inner(), &Some(app), &updated.deck_id).await;
+        Ok(updated)
+    } else {
+        send_add_voice_channel_to_host(&deck, &actor_pubkey, &channel, vault.inner(), deck_state.inner(), Some(&sockets.tor_client)).await?;
+        vault.add_deck_voice_channel(&deck.deck_id, &channel)
+    }
+}
+
+#[tauri::command]
+async fn delete_deck_voice_channel(
+    deck_id: String,
+    channel: String,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<VaultDeck, String> {
+    vault.require_unlocked()?;
+    let deck = vault.get_deck(&deck_id)?.ok_or_else(|| format!("Deck not found: {deck_id}"))?;
+    let (actor_pubkey, _) = current_vault_actor(&vault);
+    if deck.is_host {
+        let perms = vault.resolve_member_permissions(&deck.deck_id, &actor_pubkey)?;
+        if !perms.manage_channels {
+            return Err("Missing Manage Channels permission.".to_string());
+        }
+        let updated = vault.delete_deck_voice_channel(&deck.deck_id, &channel)?;
+        remove_voice_channel_participants(deck_state.inner(), &Some(app.clone()), &updated.deck_id, &channel).await;
+        emit_deck_updated(&Some(app.clone()), &updated);
+        broadcast_permissions_snapshot(vault.inner(), deck_state.inner(), &Some(app), &updated.deck_id).await;
+        Ok(updated)
+    } else {
+        send_delete_voice_channel_to_host(&deck, &actor_pubkey, &channel, vault.inner(), deck_state.inner(), Some(&sockets.tor_client)).await?;
+        vault.delete_deck_voice_channel(&deck.deck_id, &channel)
+    }
 }
 
 #[tauri::command]
@@ -3162,20 +3525,62 @@ async fn leave_deck(
 async fn join_voice_channel(
     deck_id: String,
     channel: String,
+    device_name: Option<String>,
+    input_volume: Option<u8>,
+    input_mode: Option<String>,
+    vad_threshold: Option<u8>,
     app: AppHandle,
     vault: State<'_, Arc<VaultState>>,
     sockets: State<'_, SocketsState>,
     deck_state: State<'_, Arc<DeckState>>,
+    audio_state: State<'_, Arc<AudioEngineState>>,
 ) -> Result<VoiceSessionInfo, String> {
-    join_voice_channel_inner(
+    let mut info = join_voice_channel_inner(
         &deck_id,
         &channel,
         vault.inner(),
         deck_state.inner(),
         Some(&sockets.tor_client),
-        Some(app),
+        Some(app.clone()),
     )
-    .await
+    .await?;
+
+    // Start native Rust `cpal` capture; keep Web Audio strictly as fallback if this fails.
+    let (my_pk, _) = current_vault_actor(&vault);
+    let speaking_ctx = VoiceSpeakingContext {
+        app: app.clone(),
+        deck_id: info.deck_id.clone(),
+        channel: info.channel.clone(),
+        pubkey: canonical_ed25519_pubkey(&my_pk),
+    };
+    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<(Vec<u8>, u8)>(32);
+    let capture_res = audio_state.start_voice_capture(
+        VoiceCaptureParams {
+            device_name,
+            input_volume: input_volume.unwrap_or(100),
+            input_mode: input_mode.unwrap_or_else(|| "vad".to_string()),
+            vad_threshold: vad_threshold.unwrap_or(6),
+        },
+        frame_tx,
+        Some(speaking_ctx),
+    );
+    match capture_res {
+        Ok(()) => {
+            info.native_capture_active = true;
+            let v_tx = vault.inner().clone();
+            let ds_tx = deck_state.inner().clone();
+            tauri::async_runtime::spawn(async move {
+                while let Some((pcm, level)) = frame_rx.recv().await {
+                    let _ = send_voice_pcm_bytes(&pcm, level, &v_tx, &ds_tx).await;
+                }
+            });
+        }
+        Err(e) => {
+            eprintln!("[CPAL VOICE FALLBACK] {e}");
+            info.native_capture_active = false;
+        }
+    }
+    Ok(info)
 }
 
 #[tauri::command]
@@ -3183,7 +3588,9 @@ async fn leave_voice_channel(
     app: AppHandle,
     vault: State<'_, Arc<VaultState>>,
     deck_state: State<'_, Arc<DeckState>>,
+    audio_state: State<'_, Arc<AudioEngineState>>,
 ) -> Result<(), String> {
+    audio_state.stop_voice_capture();
     leave_voice_channel_inner(vault.inner(), deck_state.inner(), Some(app)).await
 }
 
@@ -3193,7 +3600,9 @@ async fn set_voice_mute(
     app: AppHandle,
     vault: State<'_, Arc<VaultState>>,
     deck_state: State<'_, Arc<DeckState>>,
+    audio_state: State<'_, Arc<AudioEngineState>>,
 ) -> Result<VoiceSessionInfo, String> {
+    audio_state.set_muted(muted);
     set_voice_mute_inner(muted, vault.inner(), deck_state.inner(), Some(app)).await
 }
 
@@ -3203,7 +3612,11 @@ async fn set_voice_deafen(
     app: AppHandle,
     vault: State<'_, Arc<VaultState>>,
     deck_state: State<'_, Arc<DeckState>>,
+    audio_state: State<'_, Arc<AudioEngineState>>,
 ) -> Result<VoiceSessionInfo, String> {
+    if deafened {
+        audio_state.set_muted(true);
+    }
     set_voice_deafen_inner(deafened, vault.inner(), deck_state.inner(), Some(app)).await
 }
 
@@ -3215,6 +3628,1205 @@ async fn send_voice_audio_frame(
     deck_state: State<'_, Arc<DeckState>>,
 ) -> Result<(), String> {
     send_voice_audio_frame_inner(&pcm_b64, level, vault.inner(), deck_state.inner()).await
+}
+
+#[tauri::command]
+fn list_audio_devices() -> Result<AudioDevicesInfo, String> {
+    list_audio_devices_inner()
+}
+
+#[tauri::command]
+fn start_mic_test(
+    device_name: Option<String>,
+    input_volume: Option<u8>,
+    app: AppHandle,
+    audio_state: State<'_, Arc<AudioEngineState>>,
+) -> Result<(), String> {
+    audio_state.start_mic_test(device_name, input_volume, app)
+}
+
+#[tauri::command]
+fn stop_mic_test(audio_state: State<'_, Arc<AudioEngineState>>) -> Result<(), String> {
+    audio_state.stop_mic_test()
+}
+
+#[tauri::command]
+fn set_voice_ptt_active(
+    active: bool,
+    audio_state: State<'_, Arc<AudioEngineState>>,
+) -> Result<(), String> {
+    audio_state.set_ptt_active(active);
+    Ok(())
+}
+
+#[tauri::command]
+fn update_voice_capture_config(
+    input_volume: u8,
+    input_mode: String,
+    vad_threshold: u8,
+    audio_state: State<'_, Arc<AudioEngineState>>,
+) -> Result<(), String> {
+    audio_state.update_controls(input_volume, &input_mode, vad_threshold);
+    Ok(())
+}
+
+#[tauri::command]
+async fn send_typing_indicator(
+    target_mode: String,
+    target_id: String,
+    channel: Option<String>,
+    is_typing: bool,
+    window: Window,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<(), String> {
+    if vault.require_unlocked().is_err() {
+        return Ok(());
+    }
+    let clean_target = target_id.trim();
+    if clean_target.is_empty() {
+        return Ok(());
+    }
+    let (raw_pk, sender_alias) = current_vault_actor(&vault);
+    let sender_pubkey = canonical_ed25519_pubkey(&raw_pk);
+    if sender_pubkey.is_empty() {
+        return Ok(());
+    }
+
+    match target_mode.trim().to_ascii_lowercase().as_str() {
+        "dm" => {
+            let target_addr = vault
+                .get_contact_onion(clean_target)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            if target_addr.trim().is_empty() {
+                return Ok(());
+            }
+            let packet = Packet::Typing {
+                sender_pubkey,
+                sender_alias,
+                recipient_pubkey: canonical_ed25519_pubkey(clean_target),
+                is_typing,
+            };
+            let tor_client = sockets.tor_client.clone();
+            let main_socket = sockets.main_socket.clone();
+            let peer_socket = sockets.peer_socket.clone();
+            let label = window.label().to_string();
+            let timeout_dur = if target_addr.contains(".onion") {
+                std::time::Duration::from_secs(8)
+            } else {
+                std::time::Duration::from_secs(2)
+            };
+            // Ephemeral best-effort: never queued in outbox or persisted to vault.db.
+            tauri::async_runtime::spawn(async move {
+                let _ = tokio::time::timeout(
+                    timeout_dur,
+                    deliver_packet(
+                        &tor_client,
+                        &main_socket,
+                        &peer_socket,
+                        &label,
+                        &target_addr,
+                        &packet,
+                    ),
+                )
+                .await;
+            });
+        }
+        "deck" => {
+            let Ok(Some(deck)) = vault.get_deck(clean_target) else {
+                return Ok(());
+            };
+            let clean_channel = channel
+                .unwrap_or_else(|| "general".to_string())
+                .trim()
+                .to_ascii_lowercase();
+            if clean_channel.is_empty() {
+                return Ok(());
+            }
+            if deck.is_host {
+                deck_state
+                    .broadcast_event(
+                        &deck.deck_id,
+                        DeckBroadcastEvent::Typing {
+                            deck_id: deck.deck_id.clone(),
+                            channel: clean_channel,
+                            sender_pubkey,
+                            sender_alias,
+                            is_typing,
+                        },
+                    )
+                    .await;
+            } else {
+                let ds = deck_state.inner().clone();
+                let tor_client = sockets.tor_client.clone();
+                tauri::async_runtime::spawn(async move {
+                    send_typing_to_host(
+                        &deck,
+                        &clean_channel,
+                        &sender_pubkey,
+                        &sender_alias,
+                        is_typing,
+                        &ds,
+                        Some(&tor_client),
+                    )
+                    .await;
+                });
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+// =========================================================================
+// 500 MB CHUNKED P2P FILE SHARING (DIRECT TO DOWNLOADS, SHA-256 VERIFIED)
+// =========================================================================
+
+pub const FILE_STREAM_MAGIC: u8 = 0x46; // 'F'
+const MAX_FILE_FRAME_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(tag = "kind")]
+pub(crate) enum FileStreamFrame {
+    #[serde(rename = "offer")]
+    Offer {
+        transfer_id: String,
+        #[serde(default)]
+        message_id: String,
+        file_name: String,
+        size_bytes: u64,
+        #[serde(default)]
+        mime_type: String,
+        sha256_hex: String,
+        sender_pubkey: String,
+        sender_alias: String,
+    },
+    #[serde(rename = "chunk")]
+    Chunk {
+        transfer_id: String,
+        seq: u64,
+        data_b64: String,
+    },
+    #[serde(rename = "complete")]
+    Complete {
+        transfer_id: String,
+        #[serde(default)]
+        message_id: String,
+    },
+    #[serde(rename = "ack")]
+    Ack {
+        transfer_id: String,
+        #[serde(default)]
+        message_id: String,
+        ok: bool,
+        #[serde(default)]
+        saved_path: Option<String>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+}
+
+fn validate_file_size(size_bytes: u64) -> Result<(), String> {
+    if size_bytes > MAX_FILE_TRANSFER_BYTES {
+        Err(format!(
+            "File size ({size_bytes} bytes) exceeds 500 MB limit ({MAX_FILE_TRANSFER_BYTES} bytes)."
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+async fn write_file_frame_tokio<S: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    frame: &FileStreamFrame,
+) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let bytes = serde_json::to_vec(frame).map_err(|e| format!("File frame serialize error: {e}"))?;
+    if bytes.len() > MAX_FILE_FRAME_BYTES {
+        return Err("File frame exceeded 2 MiB limit.".to_string());
+    }
+    stream
+        .write_all(&(bytes.len() as u32).to_be_bytes())
+        .await
+        .map_err(|e| format!("File frame write header error: {e}"))?;
+    stream
+        .write_all(&bytes)
+        .await
+        .map_err(|e| format!("File frame write body error: {e}"))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| format!("File frame flush error: {e}"))?;
+    Ok(())
+}
+
+async fn read_file_frame_tokio<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+) -> Result<FileStreamFrame, String> {
+    use tokio::io::AsyncReadExt;
+    let mut len_be = [0u8; 4];
+    stream
+        .read_exact(&mut len_be)
+        .await
+        .map_err(|e| format!("File frame read header error: {e}"))?;
+    let len = u32::from_be_bytes(len_be) as usize;
+    if len == 0 || len > MAX_FILE_FRAME_BYTES {
+        return Err(format!("Invalid file frame length: {len}"));
+    }
+    let mut buf = vec![0u8; len];
+    stream
+        .read_exact(&mut buf)
+        .await
+        .map_err(|e| format!("File frame read body error: {e}"))?;
+    serde_json::from_slice(&buf).map_err(|e| format!("File frame JSON error: {e}"))
+}
+
+async fn handle_inbound_tor_file_stream<S: futures::io::AsyncRead + futures::io::AsyncWrite + Unpin>(
+    mut stream: S,
+    app: AppHandle,
+) {
+    use futures::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt as _;
+
+    let read_frame = async |s: &mut S| -> Result<FileStreamFrame, String> {
+        let mut len_be = [0u8; 4];
+        s.read_exact(&mut len_be)
+            .await
+            .map_err(|e| format!("Tor file header read error: {e}"))?;
+        let len = u32::from_be_bytes(len_be) as usize;
+        if len == 0 || len > MAX_FILE_FRAME_BYTES {
+            return Err(format!("Invalid file frame length: {len}"));
+        }
+        let mut buf = vec![0u8; len];
+        s.read_exact(&mut buf)
+            .await
+            .map_err(|e| format!("Tor file body read error: {e}"))?;
+        serde_json::from_slice(&buf).map_err(|e| format!("Tor file JSON error: {e}"))
+    };
+
+    let write_frame = async |s: &mut S, frame: &FileStreamFrame| -> Result<(), String> {
+        let bytes = serde_json::to_vec(frame).map_err(|e| e.to_string())?;
+        s.write_all(&(bytes.len() as u32).to_be_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        s.write_all(&bytes).await.map_err(|e| e.to_string())?;
+        s.flush().await.map_err(|e| e.to_string())
+    };
+
+    let Ok(FileStreamFrame::Offer {
+        transfer_id,
+        message_id,
+        file_name,
+        size_bytes,
+        mime_type: _,
+        sha256_hex,
+        sender_pubkey,
+        sender_alias: _,
+    }) = read_frame(&mut stream).await
+    else {
+        return;
+    };
+    let msg_id_opt = if message_id.trim().is_empty() {
+        None
+    } else {
+        Some(message_id.clone())
+    };
+
+    if let Err(err) = validate_file_size(size_bytes) {
+        let _ = write_frame(
+            &mut stream,
+            &FileStreamFrame::Ack {
+                transfer_id,
+                message_id,
+                ok: false,
+                saved_path: None,
+                error: Some(err),
+            },
+        )
+        .await;
+        return;
+    }
+
+    let dl_dir = app
+        .path()
+        .download_dir()
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let _ = std::fs::create_dir_all(&dl_dir);
+    let clean_name = sanitize_download_filename(&file_name);
+    let final_path = unique_download_path(&dl_dir, &clean_name);
+    let part_path = final_path.with_extension(format!(
+        "{}.part",
+        final_path.extension().and_then(|e| e.to_str()).unwrap_or("np")
+    ));
+    let Ok(mut file) = tokio::fs::File::create(&part_path).await else {
+        return;
+    };
+
+    let mut hasher = Sha256::new();
+    let mut received: u64 = 0;
+    let mut failed_err: Option<String> = None;
+
+    loop {
+        match read_frame(&mut stream).await {
+            Ok(FileStreamFrame::Chunk { data_b64, .. }) => {
+                let Ok(bytes) = B64.decode(data_b64.trim()) else {
+                    failed_err = Some("Corrupt base64 file chunk.".to_string());
+                    break;
+                };
+                if received + bytes.len() as u64 > MAX_FILE_TRANSFER_BYTES {
+                    failed_err = Some("Incoming file exceeded 500 MB cap.".to_string());
+                    break;
+                }
+                if let Err(e) = file.write_all(&bytes).await {
+                    failed_err = Some(format!("Disk write error: {e}"));
+                    break;
+                }
+                hasher.update(&bytes);
+                received += bytes.len() as u64;
+                let _ = app.emit(
+                    "file_transfer_progress",
+                    FileTransferProgressEvent {
+                        transfer_id: transfer_id.clone(),
+                        message_id: msg_id_opt.clone(),
+                        direction: "rx".to_string(),
+                        file_name: clean_name.clone(),
+                        transferred_bytes: received,
+                        total_bytes: size_bytes,
+                        status: "active".to_string(),
+                        saved_path: None,
+                        sha256_verified: false,
+                        sha256_hex: None,
+                        error: None,
+                        target_id: sender_pubkey.clone(),
+                    },
+                );
+            }
+            Ok(FileStreamFrame::Complete { .. }) => break,
+            Ok(_) => {
+                failed_err = Some("Unexpected file stream frame.".to_string());
+                break;
+            }
+            Err(e) => {
+                failed_err = Some(e);
+                break;
+            }
+        }
+    }
+
+    let _ = file.flush().await;
+    drop(file);
+
+    let actual_hex = hex_lower(&hasher.finalize());
+    if failed_err.is_none()
+        && !sha256_hex.trim().is_empty()
+        && actual_hex != sha256_hex.trim().to_ascii_lowercase()
+    {
+        failed_err = Some("SHA-256 checksum mismatch; discarded file.".to_string());
+    }
+
+    if let Some(err) = failed_err {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        let _ = app.emit(
+            "file_transfer_progress",
+            FileTransferProgressEvent {
+                transfer_id: transfer_id.clone(),
+                message_id: msg_id_opt,
+                direction: "rx".to_string(),
+                file_name: clean_name,
+                transferred_bytes: received,
+                total_bytes: size_bytes,
+                status: "error".to_string(),
+                saved_path: None,
+                sha256_verified: false,
+                sha256_hex: None,
+                error: Some(err.clone()),
+                target_id: sender_pubkey,
+            },
+        );
+        let _ = write_frame(
+            &mut stream,
+            &FileStreamFrame::Ack {
+                transfer_id,
+                message_id,
+                ok: false,
+                saved_path: None,
+                error: Some(err),
+            },
+        )
+        .await;
+    } else {
+        let _ = tokio::fs::rename(&part_path, &final_path).await;
+        let saved_str = final_path.to_string_lossy().to_string();
+        if !message_id.trim().is_empty() {
+            if let Some(vault) = app.try_state::<Arc<VaultState>>() {
+                let _ = vault.update_dm_attachment_state(
+                    &message_id,
+                    &transfer_id,
+                    Some(&actual_hex),
+                    Some(&saved_str),
+                );
+            }
+        }
+        let ev = FileTransferProgressEvent {
+            transfer_id: transfer_id.clone(),
+            message_id: msg_id_opt,
+            direction: "rx".to_string(),
+            file_name: clean_name,
+            transferred_bytes: received,
+            total_bytes: size_bytes,
+            status: "completed".to_string(),
+            saved_path: Some(saved_str.clone()),
+            sha256_verified: true,
+            sha256_hex: Some(actual_hex),
+            error: None,
+            target_id: sender_pubkey,
+        };
+        let _ = app.emit("file_transfer_progress", &ev);
+        let _ = app.emit("file_transfer_complete", &ev);
+        let _ = write_frame(
+            &mut stream,
+            &FileStreamFrame::Ack {
+                transfer_id,
+                message_id,
+                ok: true,
+                saved_path: Some(saved_str),
+                error: None,
+            },
+        )
+        .await;
+    }
+}
+
+fn normalize_onion_host(addr: &str) -> String {
+    addr.trim()
+        .trim_start_matches("nullpoint://")
+        .split('@')
+        .last()
+        .unwrap_or(addr)
+        .split(':')
+        .next()
+        .unwrap_or(addr)
+        .trim()
+        .to_ascii_lowercase()
+}
+
+async fn is_self_dm_target(
+    target_pubkey: &str,
+    target_onion: Option<&str>,
+    vault: &Arc<VaultState>,
+    sockets: &SocketsState,
+) -> bool {
+    let (my_pubkey, _) = current_vault_actor(vault);
+    if !my_pubkey.is_empty()
+        && canonical_ed25519_pubkey(target_pubkey) == canonical_ed25519_pubkey(&my_pubkey)
+    {
+        return true;
+    }
+    if let Some(onion) = target_onion {
+        let norm_target = normalize_onion_host(onion);
+        if !norm_target.is_empty() {
+            let local_onion = sockets.onion_address.read().await.clone();
+            if let Some(local) = local_onion {
+                if normalize_onion_host(&local) == norm_target {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+async fn save_local_self_dm_file(
+    peer_pubkey: &str,
+    file_path: &std::path::Path,
+    display_name: &str,
+    message_id: Option<&str>,
+    transfer_id_override: Option<&str>,
+    app: &AppHandle,
+    vault: &Arc<VaultState>,
+) -> Result<String, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let clean_name = sanitize_download_filename(display_name);
+    let transfer_id = transfer_id_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("ft_{}_{}", now_unix_ms(), random_hex_token(4)));
+    let message_id_str = message_id.unwrap_or("").trim().to_string();
+    let msg_id_opt = if message_id_str.is_empty() {
+        None
+    } else {
+        Some(message_id_str.clone())
+    };
+
+    let emit_tx_error = |err: &str, total_bytes: u64, sent_bytes: u64| {
+        eprintln!(
+            "[FILE TX ERROR] dm-self={} file={} transfer={} msg={} err={err}",
+            peer_pubkey, clean_name, transfer_id, message_id_str
+        );
+        let _ = app.emit(
+            "file_transfer_progress",
+            FileTransferProgressEvent {
+                transfer_id: transfer_id.clone(),
+                message_id: msg_id_opt.clone(),
+                direction: "tx".to_string(),
+                file_name: clean_name.clone(),
+                transferred_bytes: sent_bytes,
+                total_bytes,
+                status: "error".to_string(),
+                saved_path: None,
+                sha256_verified: false,
+                sha256_hex: None,
+                error: Some(err.to_string()),
+                target_id: peer_pubkey.to_string(),
+            },
+        );
+    };
+
+    let meta = tokio::fs::metadata(file_path).await.map_err(|e| {
+        let msg = format!("Cannot read file: {e}");
+        emit_tx_error(&msg, 0, 0);
+        msg
+    })?;
+    let size_bytes = meta.len();
+    if let Err(msg) = validate_file_size(size_bytes) {
+        emit_tx_error(&msg, size_bytes, 0);
+        return Err(msg);
+    }
+
+    let mut pre_file = tokio::fs::File::open(file_path).await.map_err(|e| {
+        let msg = format!("Failed opening file: {e}");
+        emit_tx_error(&msg, size_bytes, 0);
+        msg
+    })?;
+    let mut pre_hasher = Sha256::new();
+    let mut buf = vec![0u8; FILE_CHUNK_BYTES];
+    loop {
+        let n = pre_file.read(&mut buf).await.map_err(|e| {
+            let msg = format!("File read error: {e}");
+            emit_tx_error(&msg, size_bytes, 0);
+            msg
+        })?;
+        if n == 0 {
+            break;
+        }
+        pre_hasher.update(&buf[..n]);
+    }
+    let expected_sha = hex_lower(&pre_hasher.finalize());
+    drop(pre_file);
+
+    let dl_dir = app
+        .path()
+        .download_dir()
+        .ok()
+        .unwrap_or_else(std::env::temp_dir);
+    let _ = std::fs::create_dir_all(&dl_dir);
+    let final_path = unique_download_path(&dl_dir, &clean_name);
+    let part_path = final_path.with_extension(format!(
+        "{}.part",
+        final_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("np")
+    ));
+    let mut out_file = tokio::fs::File::create(&part_path).await.map_err(|e| {
+        let msg = format!("Failed creating local file copy: {e}");
+        emit_tx_error(&msg, size_bytes, 0);
+        msg
+    })?;
+    let mut tx_file = tokio::fs::File::open(file_path).await.map_err(|e| {
+        let _ = std::fs::remove_file(&part_path);
+        let msg = format!("Failed reopening file: {e}");
+        emit_tx_error(&msg, size_bytes, 0);
+        msg
+    })?;
+
+    let mut verify_hasher = Sha256::new();
+    let mut sent: u64 = 0;
+    loop {
+        let n = match tx_file.read(&mut buf).await {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                let msg = format!("File read error: {e}");
+                emit_tx_error(&msg, size_bytes, sent);
+                return Err(msg);
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n];
+        if let Err(e) = out_file.write_all(chunk).await {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            let msg = format!("Local disk write error: {e}");
+            emit_tx_error(&msg, size_bytes, sent);
+            return Err(msg);
+        }
+        verify_hasher.update(chunk);
+        sent += n as u64;
+        let _ = app.emit(
+            "file_transfer_progress",
+            FileTransferProgressEvent {
+                transfer_id: transfer_id.clone(),
+                message_id: msg_id_opt.clone(),
+                direction: "tx".to_string(),
+                file_name: clean_name.clone(),
+                transferred_bytes: sent,
+                total_bytes: size_bytes,
+                status: "active".to_string(),
+                saved_path: None,
+                sha256_verified: false,
+                sha256_hex: None,
+                error: None,
+                target_id: peer_pubkey.to_string(),
+            },
+        );
+    }
+
+    let _ = out_file.flush().await;
+    drop(out_file);
+    let actual_sha = hex_lower(&verify_hasher.finalize());
+    if actual_sha != expected_sha {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        let msg = "SHA-256 verification failed on local Saved Messages copy.".to_string();
+        emit_tx_error(&msg, size_bytes, sent);
+        return Err(msg);
+    }
+    tokio::fs::rename(&part_path, &final_path)
+        .await
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&part_path);
+            let msg = format!("Failed finalizing local file copy: {e}");
+            emit_tx_error(&msg, size_bytes, sent);
+            msg
+        })?;
+
+    let saved_str = final_path.to_string_lossy().to_string();
+    if !message_id_str.is_empty() {
+        let _ = vault.update_dm_attachment_state(
+            &message_id_str,
+            &transfer_id,
+            Some(&actual_sha),
+            Some(&saved_str),
+        );
+    }
+    let ev = FileTransferProgressEvent {
+        transfer_id,
+        message_id: msg_id_opt,
+        direction: "tx".to_string(),
+        file_name: clean_name,
+        transferred_bytes: sent,
+        total_bytes: size_bytes,
+        status: "completed".to_string(),
+        saved_path: Some(saved_str.clone()),
+        sha256_verified: true,
+        sha256_hex: Some(actual_sha),
+        error: None,
+        target_id: peer_pubkey.to_string(),
+    };
+    let _ = app.emit("file_transfer_progress", &ev);
+    let _ = app.emit("file_transfer_complete", &ev);
+    Ok(saved_str)
+}
+
+async fn send_file_over_tor_dm(
+    peer_pubkey: &str,
+    target_addr: &str,
+    file_path: &std::path::Path,
+    display_name: &str,
+    message_id: Option<&str>,
+    transfer_id_override: Option<&str>,
+    mime_type: Option<&str>,
+    sender_local_path: Option<&str>,
+    app: &AppHandle,
+    vault: &Arc<VaultState>,
+    tor_client: &Arc<RwLock<Option<Arc<TorClient<PreferredRuntime>>>>>,
+) -> Result<String, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let clean_name = sanitize_download_filename(display_name);
+    let resolved_mime = infer_mime_type(&clean_name, mime_type);
+    let transfer_id = transfer_id_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("ft_{}_{}", now_unix_ms(), random_hex_token(4)));
+    let message_id_str = message_id.unwrap_or("").trim().to_string();
+    let msg_id_opt = if message_id_str.is_empty() {
+        None
+    } else {
+        Some(message_id_str.clone())
+    };
+
+    let emit_tx_error = |err: &str, total_bytes: u64, sent_bytes: u64| {
+        eprintln!(
+            "[FILE TX ERROR] dm={} file={} transfer={} msg={} err={err}",
+            peer_pubkey, clean_name, transfer_id, message_id_str
+        );
+        let _ = app.emit(
+            "file_transfer_progress",
+            FileTransferProgressEvent {
+                transfer_id: transfer_id.clone(),
+                message_id: msg_id_opt.clone(),
+                direction: "tx".to_string(),
+                file_name: clean_name.clone(),
+                transferred_bytes: sent_bytes,
+                total_bytes,
+                status: "error".to_string(),
+                saved_path: None,
+                sha256_verified: false,
+                sha256_hex: None,
+                error: Some(err.to_string()),
+                target_id: peer_pubkey.to_string(),
+            },
+        );
+    };
+
+    let meta = tokio::fs::metadata(file_path).await.map_err(|e| {
+        let msg = format!("Cannot read file: {e}");
+        emit_tx_error(&msg, 0, 0);
+        msg
+    })?;
+    let size_bytes = meta.len();
+    if let Err(msg) = validate_file_size(size_bytes) {
+        emit_tx_error(&msg, size_bytes, 0);
+        return Err(msg);
+    }
+
+    let mut pre_file = tokio::fs::File::open(file_path).await.map_err(|e| {
+        let msg = format!("Failed opening file: {e}");
+        emit_tx_error(&msg, size_bytes, 0);
+        msg
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; FILE_CHUNK_BYTES];
+    loop {
+        let n = pre_file.read(&mut buf).await.map_err(|e| {
+            let msg = format!("File read error: {e}");
+            emit_tx_error(&msg, size_bytes, 0);
+            msg
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let sha256_hex = hex_lower(&hasher.finalize());
+    drop(pre_file);
+
+    let client = tor_client.read().await.clone().ok_or_else(|| {
+        let msg = "Tor client is still bootstrapping; cannot send file over .onion.".to_string();
+        emit_tx_error(&msg, size_bytes, 0);
+        msg
+    })?;
+    let host = target_addr
+        .trim_start_matches("nullpoint://")
+        .split('@')
+        .last()
+        .unwrap_or(target_addr);
+    let target_dest = if host.contains(':') {
+        host.to_string()
+    } else {
+        format!("{host}:9876")
+    };
+
+    let mut stream = client.connect(&target_dest).await.map_err(|e| {
+        let msg = format!("Tor file stream connect failed: {e}");
+        emit_tx_error(&msg, size_bytes, 0);
+        msg
+    })?;
+    stream
+        .write_all(&[FILE_STREAM_MAGIC])
+        .await
+        .map_err(|e| {
+            let msg = format!("Tor file magic write error: {e}");
+            emit_tx_error(&msg, size_bytes, 0);
+            msg
+        })?;
+
+    let (sender_pubkey, sender_alias) = current_vault_actor(vault);
+    write_file_frame_tokio(
+        &mut stream,
+        &FileStreamFrame::Offer {
+            transfer_id: transfer_id.clone(),
+            message_id: message_id_str.clone(),
+            file_name: clean_name.clone(),
+            size_bytes,
+            mime_type: resolved_mime,
+            sha256_hex: sha256_hex.clone(),
+            sender_pubkey,
+            sender_alias,
+        },
+    )
+    .await
+    .map_err(|e| {
+        let msg = format!("DM FileOffer send failed: {e}");
+        emit_tx_error(&msg, size_bytes, 0);
+        msg
+    })?;
+
+    let mut tx_file = tokio::fs::File::open(file_path).await.map_err(|e| {
+        let msg = format!("Failed reopening file: {e}");
+        emit_tx_error(&msg, size_bytes, 0);
+        msg
+    })?;
+    let mut sent: u64 = 0;
+    let mut seq: u64 = 0;
+    loop {
+        let n = tx_file.read(&mut buf).await.map_err(|e| {
+            let msg = format!("File read error: {e}");
+            emit_tx_error(&msg, size_bytes, sent);
+            msg
+        })?;
+        if n == 0 {
+            break;
+        }
+        write_file_frame_tokio(
+            &mut stream,
+            &FileStreamFrame::Chunk {
+                transfer_id: transfer_id.clone(),
+                seq,
+                data_b64: B64.encode(&buf[..n]),
+            },
+        )
+        .await
+        .map_err(|e| {
+            let msg = format!("DM FileChunk #{seq} send failed: {e}");
+            emit_tx_error(&msg, size_bytes, sent);
+            msg
+        })?;
+        seq += 1;
+        sent += n as u64;
+        let _ = app.emit(
+            "file_transfer_progress",
+            FileTransferProgressEvent {
+                transfer_id: transfer_id.clone(),
+                message_id: msg_id_opt.clone(),
+                direction: "tx".to_string(),
+                file_name: clean_name.clone(),
+                transferred_bytes: sent,
+                total_bytes: size_bytes,
+                status: "active".to_string(),
+                saved_path: None,
+                sha256_verified: false,
+                sha256_hex: None,
+                error: None,
+                target_id: peer_pubkey.to_string(),
+            },
+        );
+    }
+
+    write_file_frame_tokio(
+        &mut stream,
+        &FileStreamFrame::Complete {
+            transfer_id: transfer_id.clone(),
+            message_id: message_id_str.clone(),
+        },
+    )
+    .await
+    .map_err(|e| {
+        let msg = format!("DM FileComplete send failed: {e}");
+        emit_tx_error(&msg, size_bytes, sent);
+        msg
+    })?;
+    let _ = stream.flush().await;
+
+    match read_file_frame_tokio(&mut stream).await {
+        Ok(FileStreamFrame::Ack {
+            ok: true,
+            saved_path,
+            ..
+        }) => {
+            let effective_local = sender_local_path
+                .map(str::to_string)
+                .or_else(|| saved_path.clone());
+            if !message_id_str.is_empty() {
+                let _ = vault.update_dm_attachment_state(
+                    &message_id_str,
+                    &transfer_id,
+                    Some(&sha256_hex),
+                    effective_local.as_deref(),
+                );
+            }
+            let ev = FileTransferProgressEvent {
+                transfer_id,
+                message_id: msg_id_opt,
+                direction: "tx".to_string(),
+                file_name: clean_name,
+                transferred_bytes: sent,
+                total_bytes: size_bytes,
+                status: "completed".to_string(),
+                saved_path: effective_local.clone(),
+                sha256_verified: true,
+                sha256_hex: Some(sha256_hex),
+                error: None,
+                target_id: peer_pubkey.to_string(),
+            };
+            let _ = app.emit("file_transfer_progress", &ev);
+            let _ = app.emit("file_transfer_complete", &ev);
+            Ok(effective_local.unwrap_or_default())
+        }
+        Ok(FileStreamFrame::Ack { error, .. }) => {
+            let msg = error.unwrap_or_else(|| "Peer rejected file transfer.".to_string());
+            emit_tx_error(&msg, size_bytes, sent);
+            Err(msg)
+        }
+        Ok(_) => {
+            let msg = "Unexpected response after Tor DM file transfer.".to_string();
+            emit_tx_error(&msg, size_bytes, sent);
+            Err(msg)
+        }
+        Err(e) => {
+            let msg = format!("Failed reading DM file ack: {e}");
+            emit_tx_error(&msg, size_bytes, sent);
+            Err(msg)
+        }
+    }
+}
+
+#[tauri::command]
+async fn send_file_transfer(
+    target_mode: String,
+    target_id: String,
+    channel: Option<String>,
+    file_path: String,
+    message_id: Option<String>,
+    transfer_id: Option<String>,
+    mime_type: Option<String>,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<String, String> {
+    vault.require_unlocked()?;
+    let path = std::path::PathBuf::from(file_path.trim());
+    let display_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file.bin")
+        .to_string();
+    let local_str = path.to_string_lossy().to_string();
+
+    if target_mode == "deck" {
+        let deck = vault
+            .get_deck(&target_id)?
+            .ok_or_else(|| format!("Deck not found: {target_id}"))?;
+        send_file_over_deck_inner(
+            &deck,
+            channel.as_deref().unwrap_or("general"),
+            &path,
+            &display_name,
+            message_id.as_deref(),
+            transfer_id.as_deref(),
+            mime_type.as_deref(),
+            Some(&local_str),
+            vault.inner(),
+            deck_state.inner(),
+            Some(&sockets.tor_client),
+            &app,
+        )
+        .await
+    } else {
+        let onion_opt = vault.get_contact_onion(&target_id)?;
+        if is_self_dm_target(&target_id, onion_opt.as_deref(), vault.inner(), sockets.inner()).await {
+            return save_local_self_dm_file(
+                &target_id,
+                &path,
+                &display_name,
+                message_id.as_deref(),
+                transfer_id.as_deref(),
+                &app,
+                vault.inner(),
+            )
+            .await;
+        }
+        let onion = onion_opt
+            .filter(|a| !a.trim().is_empty())
+            .ok_or_else(|| "Peer has no reachable .onion address.".to_string())?;
+        send_file_over_tor_dm(
+            &target_id,
+            &onion,
+            &path,
+            &display_name,
+            message_id.as_deref(),
+            transfer_id.as_deref(),
+            mime_type.as_deref(),
+            Some(&local_str),
+            &app,
+            vault.inner(),
+            &sockets.tor_client,
+        )
+        .await
+    }
+}
+
+#[tauri::command]
+async fn send_file_bytes_transfer(
+    target_mode: String,
+    target_id: String,
+    channel: Option<String>,
+    file_name: String,
+    bytes_b64: String,
+    message_id: Option<String>,
+    transfer_id: Option<String>,
+    mime_type: Option<String>,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<String, String> {
+    vault.require_unlocked()?;
+    let decoded = B64
+        .decode(bytes_b64.trim())
+        .map_err(|e| format!("Invalid attachment base64: {e}"))?;
+    if let Err(msg) = validate_file_size(decoded.len() as u64) {
+        eprintln!(
+            "[FILE TX ERROR] target={target_mode}:{target_id} file={file_name} err={msg}"
+        );
+        return Err(msg);
+    }
+    let clean_name = sanitize_download_filename(&file_name);
+    let sent_dir = app
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join("sent_attachments");
+    let _ = std::fs::create_dir_all(&sent_dir);
+    let staged_path = unique_download_path(&sent_dir, &clean_name);
+    tokio::fs::write(&staged_path, &decoded)
+        .await
+        .map_err(|e| format!("Failed staging attachment: {e}"))?;
+    drop(decoded);
+    let staged_str = staged_path.to_string_lossy().to_string();
+
+    let mut is_local_copy = false;
+    let res = if target_mode == "deck" {
+        match vault.get_deck(&target_id)? {
+            Some(deck) => {
+                is_local_copy = deck_state.is_local_deck_host(&deck).await;
+                send_file_over_deck_inner(
+                    &deck,
+                    channel.as_deref().unwrap_or("general"),
+                    &staged_path,
+                    &clean_name,
+                    message_id.as_deref(),
+                    transfer_id.as_deref(),
+                    mime_type.as_deref(),
+                    if is_local_copy { None } else { Some(&staged_str) },
+                    vault.inner(),
+                    deck_state.inner(),
+                    Some(&sockets.tor_client),
+                    &app,
+                )
+                .await
+            }
+            None => Err(format!("Deck not found: {target_id}")),
+        }
+    } else {
+        let onion_opt = vault.get_contact_onion(&target_id)?;
+        if is_self_dm_target(&target_id, onion_opt.as_deref(), vault.inner(), sockets.inner()).await {
+            is_local_copy = true;
+            save_local_self_dm_file(
+                &target_id,
+                &staged_path,
+                &clean_name,
+                message_id.as_deref(),
+                transfer_id.as_deref(),
+                &app,
+                vault.inner(),
+            )
+            .await
+        } else {
+            match onion_opt {
+                Some(onion) if !onion.trim().is_empty() => {
+                    send_file_over_tor_dm(
+                        &target_id,
+                        &onion,
+                        &staged_path,
+                        &clean_name,
+                        message_id.as_deref(),
+                        transfer_id.as_deref(),
+                        mime_type.as_deref(),
+                        Some(&staged_str),
+                        &app,
+                        vault.inner(),
+                        &sockets.tor_client,
+                    )
+                    .await
+                }
+                _ => {
+                    let msg = "Peer has no reachable .onion address.".to_string();
+                    eprintln!(
+                        "[FILE TX ERROR] dm={target_id} file={clean_name} err={msg}"
+                    );
+                    Err(msg)
+                }
+            }
+        }
+    };
+    // Remove staged copy if host-local/self-DM saved its own copy in Downloads
+    if is_local_copy {
+        let _ = tokio::fs::remove_file(&staged_path).await;
+    } else if res.is_ok() {
+        // Persist sender copy path immediately on message even if caller didn't wait for event
+        if let (Some(mid), Some(tid)) = (message_id.as_deref(), transfer_id.as_deref()) {
+            if !mid.trim().is_empty() && !tid.trim().is_empty() {
+                if target_mode == "deck" {
+                    let _ = vault.update_deck_attachment_state(mid, &target_id, tid, None, Some(&staged_str));
+                } else {
+                    let _ = vault.update_dm_attachment_state(mid, tid, None, Some(&staged_str));
+                }
+            }
+        }
+    }
+    res
+}
+
+#[tauri::command]
+fn open_attachment_file(path: String) -> Result<(), String> {
+    let p = std::path::PathBuf::from(path.trim());
+    if !p.exists() || !p.is_file() {
+        return Err("Attachment file no longer exists on disk.".to_string());
+    }
+    #[cfg(target_os = "linux")]
+    let status = std::process::Command::new("xdg-open").arg(&p).spawn();
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("open").arg(&p).spawn();
+    #[cfg(target_os = "windows")]
+    let status = std::process::Command::new("explorer").arg(&p).spawn();
+    status
+        .map(|_| ())
+        .map_err(|e| format!("Failed opening file: {e}"))
+}
+
+#[tauri::command]
+fn reveal_attachment_in_folder(path: String) -> Result<(), String> {
+    let p = std::path::PathBuf::from(path.trim());
+    if !p.exists() {
+        return Err("Attachment path no longer exists on disk.".to_string());
+    }
+    #[cfg(target_os = "linux")]
+    let status = {
+        let dir = p.parent().unwrap_or(&p);
+        std::process::Command::new("xdg-open").arg(dir).spawn()
+    };
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("open")
+        .arg("-R")
+        .arg(&p)
+        .spawn();
+    #[cfg(target_os = "windows")]
+    let status = std::process::Command::new("explorer")
+        .arg(format!("/select,{}", p.display()))
+        .spawn();
+    status
+        .map(|_| ())
+        .map_err(|e| format!("Failed revealing file in folder: {e}"))
 }
 
 pub fn is_disallowed_ip(ip: IpAddr) -> bool {
@@ -3749,10 +5361,12 @@ pub fn run() {
             let close_flag = Arc::new(AtomicBool::new(close_to_tray_init));
             let deck_state = Arc::new(DeckState::new());
             let pairing_state = PairingState::default();
+            let audio_state = Arc::new(AudioEngineState::new());
 
             app.manage(vault_state.clone());
             app.manage(deck_state.clone());
             app.manage(pairing_state);
+            app.manage(audio_state);
             app.manage(close_flag);
 
             // Build system tray icon & menu ("Open NullPoint", "Quit NullPoint")
@@ -3916,6 +5530,10 @@ pub fn run() {
                                     continue;
                                 }
 
+                                let mut wire_atts = item.message.attachments.clone();
+                                for att in &mut wire_atts {
+                                    att.local_path = None;
+                                }
                                 let packet = Packet::DirectMessage {
                                     id: item.message.id.clone(),
                                     sender_pubkey: item.message.sender_pubkey.clone(),
@@ -3925,6 +5543,7 @@ pub fn run() {
                                     timestamp: item.message.timestamp.to_string(),
                                     reply_to_id: item.message.reply_to_id.clone(),
                                     embed_json: item.message.embed_json.clone(),
+                                    attachments: wire_atts,
                                 };
 
                                 let msg_id_timeout = item.message.id.clone();
@@ -4037,6 +5656,16 @@ pub fn run() {
             send_deck_message,
             add_deck_channel,
             update_deck_metadata,
+            update_deck_settings,
+            add_deck_voice_channel,
+            delete_deck_voice_channel,
+            load_deck_permissions_snapshot,
+            resolve_deck_permissions,
+            create_deck_role,
+            update_deck_role,
+            delete_deck_role,
+            assign_deck_member_role,
+            set_deck_member_override,
             delete_deck,
             leave_deck,
             join_voice_channel,
@@ -4044,6 +5673,16 @@ pub fn run() {
             set_voice_mute,
             set_voice_deafen,
             send_voice_audio_frame,
+            list_audio_devices,
+            start_mic_test,
+            stop_mic_test,
+            set_voice_ptt_active,
+            update_voice_capture_config,
+            send_typing_indicator,
+            send_file_transfer,
+            send_file_bytes_transfer,
+            open_attachment_file,
+            reveal_attachment_in_folder,
             load_decks,
             load_deck_messages,
             load_deck_members,
@@ -4424,6 +6063,44 @@ mod tests {
     }
 
     #[test]
+    fn test_file_transfer_size_cap_rejects_over_500mb() {
+        assert!(validate_file_size(0).is_ok());
+        assert!(validate_file_size(524_288_000).is_ok());
+        assert!(validate_file_size(524_288_001).is_err());
+    }
+
+    #[test]
+    fn test_file_stream_frame_roundtrip() {
+        let offer = FileStreamFrame::Offer {
+            transfer_id: "ft_1".to_string(),
+            message_id: "dm_1".to_string(),
+            file_name: "clip.mp4".to_string(),
+            size_bytes: 1024,
+            mime_type: "video/mp4".to_string(),
+            sha256_hex: "deadbeef".to_string(),
+            sender_pubkey: "ed25519_alice".to_string(),
+            sender_alias: "alice".to_string(),
+        };
+        let bytes = serde_json::to_vec(&offer).expect("serialize");
+        let parsed: FileStreamFrame = serde_json::from_slice(&bytes).expect("deserialize");
+        match parsed {
+            FileStreamFrame::Offer {
+                message_id,
+                file_name,
+                size_bytes,
+                mime_type,
+                ..
+            } => {
+                assert_eq!(message_id, "dm_1");
+                assert_eq!(file_name, "clip.mp4");
+                assert_eq!(size_bytes, 1024);
+                assert_eq!(mime_type, "video/mp4");
+            }
+            _ => panic!("unexpected variant"),
+        }
+    }
+
+    #[test]
     fn test_build_tor_client_config_creates_isolated_arti_dirs() {
         let base = std::env::temp_dir().join(format!("nullpoint_arti_cfg_{}", rand::random::<u32>()));
         let data_dir = base.join("data");
@@ -4546,5 +6223,32 @@ mod tests {
             "",
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_packet_typing_serde_roundtrip() {
+        let pkt = Packet::Typing {
+            sender_pubkey: "ed25519_alice".to_string(),
+            sender_alias: "alice".to_string(),
+            recipient_pubkey: "ed25519_bob".to_string(),
+            is_typing: true,
+        };
+        let json = serde_json::to_string(&pkt).expect("serialize typing packet");
+        assert!(json.contains("\"kind\":\"typing\""));
+        let decoded: Packet = serde_json::from_str(&json).expect("deserialize typing packet");
+        match decoded {
+            Packet::Typing {
+                sender_pubkey,
+                sender_alias,
+                recipient_pubkey,
+                is_typing,
+            } => {
+                assert_eq!(sender_pubkey, "ed25519_alice");
+                assert_eq!(sender_alias, "alice");
+                assert_eq!(recipient_pubkey, "ed25519_bob");
+                assert!(is_typing);
+            }
+            other => panic!("Unexpected packet: {other:?}"),
+        }
     }
 }

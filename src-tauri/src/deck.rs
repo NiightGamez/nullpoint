@@ -1,7 +1,13 @@
 use crate::vault::{
-    canonical_ed25519_pubkey, decode_ed25519_pubkey_bytes, now_unix_ms, now_unix_secs, VaultDeck,
-    VaultDeckMember, VaultDeckMessage, VaultDeckReaction, VaultMailboxEnvelope, VaultState,
+    canonical_ed25519_pubkey, decode_ed25519_pubkey_bytes, now_unix_ms, now_unix_secs,
+    DeckPermissions, DeckPermissionsSnapshot, VaultDeck, VaultDeckMember, VaultDeckMemberOverride,
+    VaultDeckMemberRole, VaultDeckMessage, VaultDeckReaction, VaultDeckRole, VaultMailboxEnvelope,
+    VaultState,
 };
+
+fn default_true_deck() -> bool {
+    true
+}
 use arti_client::{DataStream, TorClient};
 use base64::{engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD}, Engine as _};
 use bytes::Bytes;
@@ -16,11 +22,13 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use rand::{rngs::OsRng, RngCore};
 use safelog::DisplayRedacted;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
-use tauri::{AppHandle, Emitter};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex, RwLock};
 use tor_cell::relaycell::msg::Connected;
@@ -32,6 +40,11 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 pub const DECK_ALPN: &[u8] = b"nullpoint/deck/1";
 pub const GHOST_DECK_PORT: u16 = 9877;
 pub const VOICE_DATAGRAM_MAGIC: u8 = 0x56; // 'V'
+pub const REMOTE_SPEAKING_EXPIRY_MS: u64 = 400;
+pub const SPEAKING_MIN_EMIT_INTERVAL_MS: u64 = 200;
+pub const REMOTE_SPEAKING_SILENCE_LEVEL: u8 = 2;
+pub const MAX_FILE_TRANSFER_BYTES: u64 = 524_288_000; // 500 MB hard cap
+pub const FILE_CHUNK_BYTES: usize = 512 * 1024; // 512 KB chunks
 const MAX_VOICE_DATAGRAM_BYTES: usize = 1200;
 const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
 const GHOST_JOIN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -95,6 +108,16 @@ pub enum DeckFrame {
         transport_mode: Option<String>,
         #[serde(default)]
         mailbox_envelopes: Vec<VaultMailboxEnvelope>,
+        #[serde(default = "default_true_deck")]
+        allow_file_uploads: bool,
+        #[serde(default)]
+        voice_channels: Vec<String>,
+        #[serde(default)]
+        roles: Vec<VaultDeckRole>,
+        #[serde(default)]
+        member_roles: Vec<VaultDeckMemberRole>,
+        #[serde(default)]
+        member_overrides: Vec<VaultDeckMemberOverride>,
     },
     BroadcastMessage {
         message: VaultDeckMessage,
@@ -261,10 +284,265 @@ pub enum DeckFrame {
         deck_id: String,
         participants: Vec<VoiceParticipant>,
     },
+    Typing {
+        deck_id: String,
+        #[serde(default)]
+        invite_secret: String,
+        channel: String,
+        sender_pubkey: String,
+        sender_alias: String,
+        is_typing: bool,
+    },
+    CreateRole {
+        deck_id: String,
+        invite_secret: String,
+        actor_pubkey: String,
+        name: String,
+        color: String,
+        position: i64,
+        permissions: DeckPermissions,
+        #[serde(default)]
+        auth_ts: i64,
+        #[serde(default)]
+        sig: String,
+    },
+    UpdateRole {
+        deck_id: String,
+        invite_secret: String,
+        actor_pubkey: String,
+        role_id: String,
+        name: String,
+        color: String,
+        position: i64,
+        permissions: DeckPermissions,
+        #[serde(default)]
+        auth_ts: i64,
+        #[serde(default)]
+        sig: String,
+    },
+    DeleteRole {
+        deck_id: String,
+        invite_secret: String,
+        actor_pubkey: String,
+        role_id: String,
+        #[serde(default)]
+        auth_ts: i64,
+        #[serde(default)]
+        sig: String,
+    },
+    AssignMemberRole {
+        deck_id: String,
+        invite_secret: String,
+        actor_pubkey: String,
+        target_pubkey: String,
+        role_id: String,
+        assigned: bool,
+        #[serde(default)]
+        auth_ts: i64,
+        #[serde(default)]
+        sig: String,
+    },
+    SetMemberOverride {
+        deck_id: String,
+        invite_secret: String,
+        actor_pubkey: String,
+        target_pubkey: String,
+        allow: DeckPermissions,
+        deny: DeckPermissions,
+        #[serde(default)]
+        auth_ts: i64,
+        #[serde(default)]
+        sig: String,
+    },
+    UpdateDeckSettings {
+        deck_id: String,
+        invite_secret: String,
+        actor_pubkey: String,
+        name: String,
+        description: String,
+        allow_file_uploads: bool,
+        #[serde(default)]
+        auth_ts: i64,
+        #[serde(default)]
+        sig: String,
+    },
+    AddVoiceChannel {
+        deck_id: String,
+        invite_secret: String,
+        actor_pubkey: String,
+        channel: String,
+        #[serde(default)]
+        auth_ts: i64,
+        #[serde(default)]
+        sig: String,
+    },
+    DeleteVoiceChannel {
+        deck_id: String,
+        invite_secret: String,
+        actor_pubkey: String,
+        channel: String,
+        #[serde(default)]
+        auth_ts: i64,
+        #[serde(default)]
+        sig: String,
+    },
+    PermissionsSnapshot {
+        snapshot: DeckPermissionsSnapshot,
+    },
+    FileOffer {
+        deck_id: String,
+        invite_secret: String,
+        transfer_id: String,
+        #[serde(default)]
+        message_id: String,
+        channel: String,
+        file_name: String,
+        size_bytes: u64,
+        #[serde(default)]
+        mime_type: String,
+        sha256_hex: String,
+        sender_pubkey: String,
+        sender_alias: String,
+    },
+    FileChunk {
+        transfer_id: String,
+        seq: u64,
+        data_b64: String,
+    },
+    FileComplete {
+        transfer_id: String,
+        #[serde(default)]
+        message_id: String,
+    },
+    FileAck {
+        transfer_id: String,
+        #[serde(default)]
+        message_id: String,
+        ok: bool,
+        #[serde(default)]
+        saved_path: Option<String>,
+        #[serde(default)]
+        error: Option<String>,
+    },
     Ack,
     Error {
         reason: String,
     },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FileTransferProgressEvent {
+    pub transfer_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    pub direction: String, // "tx" | "rx"
+    pub file_name: String,
+    pub transferred_bytes: u64,
+    pub total_bytes: u64,
+    pub status: String, // "active" | "completed" | "error"
+    pub saved_path: Option<String>,
+    pub sha256_verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256_hex: Option<String>,
+    pub error: Option<String>,
+    pub target_id: String,
+}
+
+pub fn infer_mime_type(file_name: &str, provided: Option<&str>) -> String {
+    if let Some(p) = provided {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() && trimmed.contains('/') {
+            return trimmed.to_ascii_lowercase();
+        }
+    }
+    let ext = std::path::Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "avif" => "image/avif",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "avi" => "video/x-msvideo",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" | "oga" => "audio/ogg",
+        "flac" => "audio/flac",
+        "m4a" => "audio/mp4",
+        "pdf" => "application/pdf",
+        "txt" | "md" | "log" | "csv" => "text/plain",
+        "json" => "application/json",
+        "zip" => "application/zip",
+        "tar" => "application/x-tar",
+        "gz" => "application/gzip",
+        "7z" => "application/x-7z-compressed",
+        _ => "application/octet-stream",
+    }
+    .to_string()
+}
+
+pub fn sanitize_download_filename(raw: &str) -> String {
+    let base = std::path::Path::new(raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file.bin");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "nullpoint-file.bin".to_string()
+    } else {
+        trimmed.chars().take(180).collect()
+    }
+}
+
+pub fn unique_download_path(dir: &std::path::Path, raw_name: &str) -> std::path::PathBuf {
+    let safe = sanitize_download_filename(raw_name);
+    let candidate = dir.join(&safe);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = std::path::Path::new(&safe);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    for idx in 1..10_000u32 {
+        let name = if ext.is_empty() {
+            format!("{stem}_{idx}")
+        } else {
+            format!("{stem}_{idx}.{ext}")
+        };
+        let next = dir.join(name);
+        if !next.exists() {
+            return next;
+        }
+    }
+    dir.join(format!("{stem}_{}", now_unix_ms()))
+}
+
+pub fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -283,6 +561,8 @@ pub struct VoiceSessionInfo {
     pub muted: bool,
     pub deafened: bool,
     pub participants: Vec<VoiceParticipant>,
+    #[serde(default)]
+    pub native_capture_active: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -298,6 +578,104 @@ pub struct VoiceAudioFrameEvent {
     pub sender_pubkey: String,
     pub pcm_b64: String,
     pub level: u8,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VoiceSpeakingEvent {
+    pub deck_id: String,
+    pub channel: String,
+    pub pubkey: String,
+    pub speaking: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TypingUpdateEvent {
+    pub scope: String, // "dm" | "deck"
+    pub target_id: String,
+    pub channel: Option<String>,
+    pub sender_pubkey: String,
+    pub sender_alias: String,
+    pub is_typing: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteSpeakingEntry {
+    expires_at: Instant,
+    last_emit: Instant,
+}
+
+#[derive(Debug, Default)]
+pub struct RemoteSpeakingMap {
+    entries: HashMap<(String, String, String), RemoteSpeakingEntry>,
+}
+
+impl RemoteSpeakingMap {
+    pub fn record_frame(
+        &mut self,
+        deck_id: &str,
+        channel: &str,
+        pubkey: &str,
+        level: u8,
+        now: Instant,
+    ) -> Option<bool> {
+        if level < REMOTE_SPEAKING_SILENCE_LEVEL {
+            return None;
+        }
+        let canon = canonical_ed25519_pubkey(pubkey);
+        if canon.is_empty() {
+            return None;
+        }
+        let key = (deck_id.to_string(), channel.to_string(), canon);
+        let expiry = now + Duration::from_millis(REMOTE_SPEAKING_EXPIRY_MS);
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.expires_at = expiry;
+            return None;
+        }
+        self.entries.insert(
+            key,
+            RemoteSpeakingEntry {
+                expires_at: expiry,
+                last_emit: now,
+            },
+        );
+        Some(true)
+    }
+
+    pub fn collect_expired(&mut self, now: Instant) -> Vec<(String, String, String)> {
+        let min_interval = Duration::from_millis(SPEAKING_MIN_EMIT_INTERVAL_MS);
+        let expired_keys: Vec<(String, String, String)> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| now >= e.expires_at && now.saturating_duration_since(e.last_emit) >= min_interval)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &expired_keys {
+            self.entries.remove(k);
+        }
+        expired_keys
+    }
+
+    pub fn clear_peer(&mut self, deck_id: &str, pubkey: &str) -> Vec<(String, String, String)> {
+        let canon = canonical_ed25519_pubkey(pubkey);
+        let removed: Vec<(String, String, String)> = self
+            .entries
+            .keys()
+            .filter(|(d, _, p)| d == deck_id && p == &canon)
+            .cloned()
+            .collect();
+        for k in &removed {
+            self.entries.remove(k);
+        }
+        removed
+    }
+
+    pub fn clear_all(&mut self) -> Vec<(String, String, String)> {
+        self.entries.drain().map(|(k, _)| k).collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
 }
 
 #[derive(Zeroize, ZeroizeOnDrop)]
@@ -466,6 +844,35 @@ pub enum DeckBroadcastEvent {
         deck_id: String,
         participants: Vec<VoiceParticipant>,
     },
+    Typing {
+        deck_id: String,
+        channel: String,
+        sender_pubkey: String,
+        sender_alias: String,
+        is_typing: bool,
+    },
+    PermissionsSnapshot(DeckPermissionsSnapshot),
+    FileOffer {
+        deck_id: String,
+        channel: String,
+        transfer_id: String,
+        message_id: String,
+        file_name: String,
+        size_bytes: u64,
+        mime_type: String,
+        sha256_hex: String,
+        sender_pubkey: String,
+        sender_alias: String,
+    },
+    FileChunk {
+        transfer_id: String,
+        seq: u64,
+        data_b64: String,
+    },
+    FileComplete {
+        transfer_id: String,
+        message_id: String,
+    },
 }
 
 pub struct DeckState {
@@ -481,6 +888,8 @@ pub struct DeckState {
     pub live_client_conns: RwLock<HashMap<String, iroh::endpoint::Connection>>,
     pub voice_session: RwLock<Option<ActiveVoiceSession>>,
     pub voice_rosters: RwLock<HashMap<String, HashMap<String, VoiceParticipant>>>,
+    pub remote_speaking: Arc<RwLock<RemoteSpeakingMap>>,
+    pub speaking_reaper_running: Arc<AtomicBool>,
     pub started: AsyncMutex<bool>,
 }
 
@@ -499,8 +908,94 @@ impl DeckState {
             live_client_conns: RwLock::new(HashMap::new()),
             voice_session: RwLock::new(None),
             voice_rosters: RwLock::new(HashMap::new()),
+            remote_speaking: Arc::new(RwLock::new(RemoteSpeakingMap::default())),
+            speaking_reaper_running: Arc::new(AtomicBool::new(false)),
             started: AsyncMutex::new(false),
         }
+    }
+
+    pub async fn note_remote_speaking(
+        &self,
+        deck_id: &str,
+        channel: &str,
+        pubkey: &str,
+        level: u8,
+        app: &Option<AppHandle>,
+    ) {
+        let transitioned = {
+            let mut guard = self.remote_speaking.write().await;
+            guard.record_frame(deck_id, channel, pubkey, level, Instant::now())
+        };
+        if let Some(true) = transitioned {
+            emit_voice_speaking(app, deck_id, channel, &canonical_ed25519_pubkey(pubkey), true);
+            ensure_remote_speaking_reaper(
+                self.remote_speaking.clone(),
+                self.speaking_reaper_running.clone(),
+                app.clone(),
+            );
+        }
+    }
+
+    pub async fn clear_remote_speaking_peer(
+        &self,
+        deck_id: &str,
+        pubkey: &str,
+        app: &Option<AppHandle>,
+    ) {
+        let removed = {
+            let mut guard = self.remote_speaking.write().await;
+            guard.clear_peer(deck_id, pubkey)
+        };
+        for (d, ch, pk) in removed {
+            emit_voice_speaking(app, &d, &ch, &pk, false);
+        }
+    }
+
+    pub async fn clear_all_remote_speaking(&self, app: &Option<AppHandle>) {
+        let removed = {
+            let mut guard = self.remote_speaking.write().await;
+            guard.clear_all()
+        };
+        for (d, ch, pk) in removed {
+            emit_voice_speaking(app, &d, &ch, &pk, false);
+        }
+    }
+
+    pub async fn is_local_deck_host(&self, deck: &VaultDeck) -> bool {
+        if deck.is_host {
+            return true;
+        }
+        let target = deck.host_endpoint_id.trim();
+        if target.is_empty() {
+            return false;
+        }
+        if deck.transport_mode.eq_ignore_ascii_case("live") {
+            let guard = self.endpoint_id.read().await;
+            return guard
+                .as_deref()
+                .map(|local_id| local_id.trim().eq_ignore_ascii_case(target))
+                .unwrap_or(false);
+        }
+        let norm_target = target
+            .trim_start_matches("nullpoint://")
+            .split('@')
+            .last()
+            .unwrap_or(target)
+            .split(':')
+            .next()
+            .unwrap_or(target)
+            .trim()
+            .to_ascii_lowercase();
+        let guard = self.ghost_services.lock().await;
+        guard.values().any(|addr| {
+            let norm_local = addr
+                .split(':')
+                .next()
+                .unwrap_or(addr)
+                .trim()
+                .to_ascii_lowercase();
+            !norm_local.is_empty() && norm_local == norm_target
+        })
     }
 
     pub async fn register_live_host_conn(
@@ -1550,14 +2045,48 @@ fn spawn_live_datagram_reader(
                 continue;
             }
             if is_host_conn {
-                // Relay opaque encrypted datagram to all other connected peers on this Live Deck.
+                // Scope relay strictly to peers joined to this exact (deck_id, channel)
+                // and verify the sender has `speak_voice` permission.
+                let sender_in_channel_pk: Option<String> = {
+                    let conn_guard = deck_state.live_host_conns.read().await;
+                    conn_guard.get(deck_id).and_then(|list| {
+                        list.iter()
+                            .find(|(_, c)| c.stable_id() == stable_id)
+                            .map(|(pk, _)| pk.clone())
+                    })
+                };
+                if let Some(ref sender_pk) = sender_in_channel_pk {
+                    let can_speak = vault
+                        .resolve_member_permissions(deck_id, sender_pk)
+                        .map(|p| p.speak_voice)
+                        .unwrap_or(false);
+                    if !can_speak {
+                        continue;
+                    }
+                }
+                let allowed_pubkeys: HashSet<String> = {
+                    let roster_guard = deck_state.voice_rosters.read().await;
+                    roster_guard
+                        .get(deck_id)
+                        .map(|map| {
+                            map.iter()
+                                .filter(|(_, p)| p.channel == channel && !p.deafened)
+                                .map(|(pk, _)| canonical_ed25519_pubkey(pk))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
                 let targets: Vec<iroh::endpoint::Connection> = {
                     let guard = deck_state.live_host_conns.read().await;
                     guard
                         .get(deck_id)
                         .map(|list| {
                             list.iter()
-                                .filter(|(_, c)| c.stable_id() != stable_id && c.close_reason().is_none())
+                                .filter(|(pk, c)| {
+                                    c.stable_id() != stable_id
+                                        && c.close_reason().is_none()
+                                        && allowed_pubkeys.contains(&canonical_ed25519_pubkey(pk))
+                                })
                                 .map(|(_, c)| c.clone())
                                 .collect()
                         })
@@ -1580,13 +2109,17 @@ fn spawn_live_datagram_reader(
             };
             if let Some(key) = local_key_opt {
                 if let Ok((sender_pubkey, level, pcm)) = decrypt_voice_datagram(&key, nonce, ciphertext) {
+                    let canon_sender = canonical_ed25519_pubkey(&sender_pubkey);
+                    deck_state
+                        .note_remote_speaking(deck_id, channel, &canon_sender, level, &app)
+                        .await;
                     if let Some(ref handle) = app {
                         let _ = handle.emit(
                             "voice_audio_frame",
                             VoiceAudioFrameEvent {
                                 deck_id: deck_id.to_string(),
                                 channel: channel.to_string(),
-                                sender_pubkey,
+                                sender_pubkey: canon_sender,
                                 pcm_b64: B64.encode(&pcm),
                                 level,
                             },
@@ -1745,6 +2278,7 @@ async fn handle_deck_stream(
                 .pickup_mailbox_envelopes(&deck.deck_id, &canon_sender)
                 .unwrap_or_default();
 
+            let perm_snap = vault.load_permissions_snapshot(&deck.deck_id).ok();
             let snapshot = DeckFrame::SyncSnapshot {
                 deck_id: deck.deck_id.clone(),
                 name: deck.name.clone(),
@@ -1756,6 +2290,26 @@ async fn handle_deck_stream(
                 reactions,
                 transport_mode: Some(deck.transport_mode.clone()),
                 mailbox_envelopes,
+                allow_file_uploads: perm_snap
+                    .as_ref()
+                    .map(|s| s.allow_file_uploads)
+                    .unwrap_or(deck.allow_file_uploads),
+                voice_channels: perm_snap
+                    .as_ref()
+                    .map(|s| s.voice_channels.clone())
+                    .unwrap_or_else(|| deck.voice_channels.clone()),
+                roles: perm_snap
+                    .as_ref()
+                    .map(|s| s.roles.clone())
+                    .unwrap_or_default(),
+                member_roles: perm_snap
+                    .as_ref()
+                    .map(|s| s.member_roles.clone())
+                    .unwrap_or_default(),
+                member_overrides: perm_snap
+                    .as_ref()
+                    .map(|s| s.overrides.clone())
+                    .unwrap_or_default(),
             };
 
             if write_frame(&mut send, &snapshot).await.is_err() {
@@ -1917,6 +2471,80 @@ async fn handle_deck_stream(
                                 },
                                 false,
                             ),
+                            DeckBroadcastEvent::Typing {
+                                deck_id,
+                                channel,
+                                sender_pubkey,
+                                sender_alias,
+                                is_typing,
+                            } => {
+                                if canonical_ed25519_pubkey(&sender_pubkey) == canon_sender {
+                                    continue;
+                                }
+                                (
+                                    DeckFrame::Typing {
+                                        deck_id,
+                                        invite_secret: String::new(),
+                                        channel,
+                                        sender_pubkey,
+                                        sender_alias,
+                                        is_typing,
+                                    },
+                                    false,
+                                )
+                            }
+                            DeckBroadcastEvent::PermissionsSnapshot(snapshot) => {
+                                (DeckFrame::PermissionsSnapshot { snapshot }, false)
+                            }
+                            DeckBroadcastEvent::FileOffer {
+                                deck_id,
+                                channel,
+                                transfer_id,
+                                message_id,
+                                file_name,
+                                size_bytes,
+                                mime_type,
+                                sha256_hex,
+                                sender_pubkey,
+                                sender_alias,
+                            } => (
+                                DeckFrame::FileOffer {
+                                    deck_id,
+                                    invite_secret: String::new(),
+                                    transfer_id,
+                                    message_id,
+                                    channel,
+                                    file_name,
+                                    size_bytes,
+                                    mime_type,
+                                    sha256_hex,
+                                    sender_pubkey,
+                                    sender_alias,
+                                },
+                                false,
+                            ),
+                            DeckBroadcastEvent::FileChunk {
+                                transfer_id,
+                                seq,
+                                data_b64,
+                            } => (
+                                DeckFrame::FileChunk {
+                                    transfer_id,
+                                    seq,
+                                    data_b64,
+                                },
+                                false,
+                            ),
+                            DeckBroadcastEvent::FileComplete {
+                                transfer_id,
+                                message_id,
+                            } => (
+                                DeckFrame::FileComplete {
+                                    transfer_id,
+                                    message_id,
+                                },
+                                false,
+                            ),
                         };
                         if write_frame(&mut send, &frame).await.is_err() {
                             break;
@@ -1986,12 +2614,52 @@ async fn handle_deck_stream(
                 send_error_and_finish(&mut send, reason).await;
                 return;
             }
+            if !vault
+                .resolve_member_permissions(&deck.deck_id, &canon_sender)
+                .map(|p| p.send_messages)
+                .unwrap_or(false)
+            {
+                send_error_and_finish(
+                    &mut send,
+                    "DECK_FORBIDDEN: Missing Send Messages permission.".to_string(),
+                )
+                .await;
+                return;
+            }
+            if !message.attachments.is_empty() {
+                if message.attachments.iter().any(|a| a.size_bytes > MAX_FILE_TRANSFER_BYTES) {
+                    send_error_and_finish(
+                        &mut send,
+                        "File exceeds 500 MB hard size limit.".to_string(),
+                    )
+                    .await;
+                    return;
+                }
+                let can_upload = vault
+                    .resolve_member_permissions(&deck.deck_id, &canon_sender)
+                    .map(|p| p.upload_files)
+                    .unwrap_or(false);
+                if !can_upload {
+                    let msg = if !deck.allow_file_uploads {
+                        "File uploads are disabled in this Deck.".to_string()
+                    } else {
+                        "DECK_FORBIDDEN: Missing Upload Files permission.".to_string()
+                    };
+                    send_error_and_finish(&mut send, msg).await;
+                    return;
+                }
+            }
 
             let mut sanitized = message;
             sanitized.deck_id = deck.deck_id.clone();
             sanitized.sender_pubkey = canon_sender;
             if sanitized.timestamp <= 0 {
                 sanitized.timestamp = now_unix_ms();
+            }
+            for att in &mut sanitized.attachments {
+                att.file_name = sanitize_download_filename(&att.file_name);
+                att.mime_type = infer_mime_type(&att.file_name, Some(&att.mime_type));
+                att.local_path = None;
             }
 
             match vault.save_deck_message(&sanitized) {
@@ -2052,6 +2720,18 @@ async fn handle_deck_stream(
                 vault.ensure_member_can_post(&deck.deck_id, &canon_actor, now_unix_secs())
             {
                 send_error_and_finish(&mut send, reason).await;
+                return;
+            }
+            if !vault
+                .resolve_member_permissions(&deck.deck_id, &canon_actor)
+                .map(|p| p.manage_channels)
+                .unwrap_or(false)
+            {
+                send_error_and_finish(
+                    &mut send,
+                    "DECK_FORBIDDEN: Missing Manage Channels permission.".to_string(),
+                )
+                .await;
                 return;
             }
             match vault.add_deck_channel(&deck.deck_id, &channel) {
@@ -2520,6 +3200,29 @@ async fn handle_deck_stream(
                 send_error_and_finish(&mut send, "DECK_BANNED: Banned from this Deck.").await;
                 return;
             }
+            let clean_voice_ch = VaultState::normalize_channel_slug(&channel);
+            if joined {
+                let can_connect = vault
+                    .resolve_member_permissions(&deck.deck_id, &canon_pk)
+                    .map(|p| p.connect_voice)
+                    .unwrap_or(false);
+                if !can_connect {
+                    send_error_and_finish(
+                        &mut send,
+                        "DECK_FORBIDDEN: Missing Connect Voice permission.".to_string(),
+                    )
+                    .await;
+                    return;
+                }
+                if !deck.voice_channels.is_empty() && !deck.voice_channels.contains(&clean_voice_ch) {
+                    send_error_and_finish(
+                        &mut send,
+                        format!("Unknown voice channel: {clean_voice_ch}"),
+                    )
+                    .await;
+                    return;
+                }
+            }
             if let Some(conn) = live_conn.clone() {
                 deck_state
                     .register_live_host_conn(&deck.deck_id, &canon_pk, conn)
@@ -2531,7 +3234,7 @@ async fn handle_deck_stream(
                     VoiceParticipant {
                         pubkey: canon_pk,
                         alias,
-                        channel,
+                        channel: clean_voice_ch,
                         muted,
                         deafened,
                     },
@@ -2550,6 +3253,324 @@ async fn handle_deck_stream(
                 .await;
             let _ = write_frame(&mut send, &DeckFrame::Ack).await;
             send.finish_stream().await;
+        }
+        DeckFrame::Typing {
+            deck_id,
+            invite_secret,
+            channel,
+            sender_pubkey,
+            sender_alias,
+            is_typing,
+        } => {
+            let deck = match authorize_host_deck(
+                &vault,
+                &deck_id,
+                &invite_secret,
+                transport_tag,
+                pinned_deck_id,
+            ) {
+                Ok(d) => d,
+                Err(reason) => {
+                    send_error_and_finish(&mut send, reason).await;
+                    return;
+                }
+            };
+            let canon_pk = canonical_ed25519_pubkey(&sender_pubkey);
+            if canon_pk.is_empty()
+                || vault
+                    .is_pubkey_banned(&deck.deck_id, &canon_pk)
+                    .unwrap_or(false)
+            {
+                let _ = write_frame(&mut send, &DeckFrame::Ack).await;
+                send.finish_stream().await;
+                return;
+            }
+            let clean_channel = channel.trim().to_ascii_lowercase();
+            if !clean_channel.is_empty() {
+                emit_typing_update(
+                    &app,
+                    "deck",
+                    &deck.deck_id,
+                    Some(&clean_channel),
+                    &canon_pk,
+                    &sender_alias,
+                    is_typing,
+                );
+                deck_state
+                    .broadcast_event(
+                        &deck.deck_id,
+                        DeckBroadcastEvent::Typing {
+                            deck_id: deck.deck_id.clone(),
+                            channel: clean_channel,
+                            sender_pubkey: canon_pk,
+                            sender_alias,
+                            is_typing,
+                        },
+                    )
+                    .await;
+            }
+            let _ = write_frame(&mut send, &DeckFrame::Ack).await;
+            send.finish_stream().await;
+        }
+        DeckFrame::CreateRole {
+            deck_id,
+            invite_secret,
+            actor_pubkey,
+            name,
+            color,
+            position,
+            permissions,
+            auth_ts,
+            sig,
+        } => {
+            let deck = match authorize_host_deck(&vault, &deck_id, &invite_secret, transport_tag, pinned_deck_id) {
+                Ok(d) => d,
+                Err(reason) => { send_error_and_finish(&mut send, reason).await; return; }
+            };
+            let canon_actor = canonical_ed25519_pubkey(&actor_pubkey);
+            let ts_str = auth_ts.to_string();
+            let pos_str = position.to_string();
+            if let Err(reason) = verify_deck_action(&canon_actor, "create_role", &[&deck.deck_id, &invite_secret, &canon_actor, &name, &color, &pos_str, &ts_str], &sig) {
+                send_error_and_finish(&mut send, reason).await; return;
+            }
+            if !vault.resolve_member_permissions(&deck.deck_id, &canon_actor).map(|p| p.manage_roles).unwrap_or(false) {
+                send_error_and_finish(&mut send, "DECK_FORBIDDEN: Missing Manage Roles permission.".to_string()).await; return;
+            }
+            match vault.create_deck_role(&deck.deck_id, &name, &color, position, &permissions) {
+                Ok(_) => {
+                    broadcast_permissions_snapshot(&vault, &deck_state, &app, &deck.deck_id).await;
+                    let _ = write_frame(&mut send, &DeckFrame::Ack).await;
+                    send.finish_stream().await;
+                }
+                Err(e) => send_error_and_finish(&mut send, e).await,
+            }
+        }
+        DeckFrame::UpdateRole {
+            deck_id,
+            invite_secret,
+            actor_pubkey,
+            role_id,
+            name,
+            color,
+            position,
+            permissions,
+            auth_ts,
+            sig,
+        } => {
+            let deck = match authorize_host_deck(&vault, &deck_id, &invite_secret, transport_tag, pinned_deck_id) {
+                Ok(d) => d,
+                Err(reason) => { send_error_and_finish(&mut send, reason).await; return; }
+            };
+            let canon_actor = canonical_ed25519_pubkey(&actor_pubkey);
+            let ts_str = auth_ts.to_string();
+            let pos_str = position.to_string();
+            if let Err(reason) = verify_deck_action(&canon_actor, "update_role", &[&deck.deck_id, &invite_secret, &canon_actor, &role_id, &name, &color, &pos_str, &ts_str], &sig) {
+                send_error_and_finish(&mut send, reason).await; return;
+            }
+            if !vault.resolve_member_permissions(&deck.deck_id, &canon_actor).map(|p| p.manage_roles).unwrap_or(false) {
+                send_error_and_finish(&mut send, "DECK_FORBIDDEN: Missing Manage Roles permission.".to_string()).await; return;
+            }
+            match vault.update_deck_role(&deck.deck_id, &role_id, &name, &color, position, &permissions) {
+                Ok(_) => {
+                    broadcast_permissions_snapshot(&vault, &deck_state, &app, &deck.deck_id).await;
+                    let _ = write_frame(&mut send, &DeckFrame::Ack).await;
+                    send.finish_stream().await;
+                }
+                Err(e) => send_error_and_finish(&mut send, e).await,
+            }
+        }
+        DeckFrame::DeleteRole {
+            deck_id,
+            invite_secret,
+            actor_pubkey,
+            role_id,
+            auth_ts,
+            sig,
+        } => {
+            let deck = match authorize_host_deck(&vault, &deck_id, &invite_secret, transport_tag, pinned_deck_id) {
+                Ok(d) => d,
+                Err(reason) => { send_error_and_finish(&mut send, reason).await; return; }
+            };
+            let canon_actor = canonical_ed25519_pubkey(&actor_pubkey);
+            let ts_str = auth_ts.to_string();
+            if let Err(reason) = verify_deck_action(&canon_actor, "delete_role", &[&deck.deck_id, &invite_secret, &canon_actor, &role_id, &ts_str], &sig) {
+                send_error_and_finish(&mut send, reason).await; return;
+            }
+            if !vault.resolve_member_permissions(&deck.deck_id, &canon_actor).map(|p| p.manage_roles).unwrap_or(false) {
+                send_error_and_finish(&mut send, "DECK_FORBIDDEN: Missing Manage Roles permission.".to_string()).await; return;
+            }
+            match vault.delete_deck_role(&deck.deck_id, &role_id) {
+                Ok(()) => {
+                    broadcast_permissions_snapshot(&vault, &deck_state, &app, &deck.deck_id).await;
+                    let _ = write_frame(&mut send, &DeckFrame::Ack).await;
+                    send.finish_stream().await;
+                }
+                Err(e) => send_error_and_finish(&mut send, e).await,
+            }
+        }
+        DeckFrame::AssignMemberRole {
+            deck_id,
+            invite_secret,
+            actor_pubkey,
+            target_pubkey,
+            role_id,
+            assigned,
+            auth_ts,
+            sig,
+        } => {
+            let deck = match authorize_host_deck(&vault, &deck_id, &invite_secret, transport_tag, pinned_deck_id) {
+                Ok(d) => d,
+                Err(reason) => { send_error_and_finish(&mut send, reason).await; return; }
+            };
+            let canon_actor = canonical_ed25519_pubkey(&actor_pubkey);
+            let canon_target = canonical_ed25519_pubkey(&target_pubkey);
+            let ts_str = auth_ts.to_string();
+            let flag_str = if assigned { "1" } else { "0" };
+            if let Err(reason) = verify_deck_action(&canon_actor, "assign_member_role", &[&deck.deck_id, &invite_secret, &canon_actor, &canon_target, &role_id, flag_str, &ts_str], &sig) {
+                send_error_and_finish(&mut send, reason).await; return;
+            }
+            if !vault.resolve_member_permissions(&deck.deck_id, &canon_actor).map(|p| p.manage_roles).unwrap_or(false) {
+                send_error_and_finish(&mut send, "DECK_FORBIDDEN: Missing Manage Roles permission.".to_string()).await; return;
+            }
+            match vault.assign_member_role(&deck.deck_id, &canon_target, &role_id, assigned) {
+                Ok(_) => {
+                    broadcast_permissions_snapshot(&vault, &deck_state, &app, &deck.deck_id).await;
+                    let _ = write_frame(&mut send, &DeckFrame::Ack).await;
+                    send.finish_stream().await;
+                }
+                Err(e) => send_error_and_finish(&mut send, e).await,
+            }
+        }
+        DeckFrame::SetMemberOverride {
+            deck_id,
+            invite_secret,
+            actor_pubkey,
+            target_pubkey,
+            allow,
+            deny,
+            auth_ts,
+            sig,
+        } => {
+            let deck = match authorize_host_deck(&vault, &deck_id, &invite_secret, transport_tag, pinned_deck_id) {
+                Ok(d) => d,
+                Err(reason) => { send_error_and_finish(&mut send, reason).await; return; }
+            };
+            let canon_actor = canonical_ed25519_pubkey(&actor_pubkey);
+            let canon_target = canonical_ed25519_pubkey(&target_pubkey);
+            let ts_str = auth_ts.to_string();
+            let allow_j = serde_json::to_string(&allow).unwrap_or_default();
+            let deny_j = serde_json::to_string(&deny).unwrap_or_default();
+            if let Err(reason) = verify_deck_action(&canon_actor, "set_member_override", &[&deck.deck_id, &invite_secret, &canon_actor, &canon_target, &allow_j, &deny_j, &ts_str], &sig) {
+                send_error_and_finish(&mut send, reason).await; return;
+            }
+            if !vault.resolve_member_permissions(&deck.deck_id, &canon_actor).map(|p| p.manage_roles).unwrap_or(false) {
+                send_error_and_finish(&mut send, "DECK_FORBIDDEN: Missing Manage Roles permission.".to_string()).await; return;
+            }
+            match vault.set_member_override(&deck.deck_id, &canon_target, &allow, &deny) {
+                Ok(_) => {
+                    broadcast_permissions_snapshot(&vault, &deck_state, &app, &deck.deck_id).await;
+                    let _ = write_frame(&mut send, &DeckFrame::Ack).await;
+                    send.finish_stream().await;
+                }
+                Err(e) => send_error_and_finish(&mut send, e).await,
+            }
+        }
+        DeckFrame::UpdateDeckSettings {
+            deck_id,
+            invite_secret,
+            actor_pubkey,
+            name,
+            description,
+            allow_file_uploads,
+            auth_ts,
+            sig,
+        } => {
+            let deck = match authorize_host_deck(&vault, &deck_id, &invite_secret, transport_tag, pinned_deck_id) {
+                Ok(d) => d,
+                Err(reason) => { send_error_and_finish(&mut send, reason).await; return; }
+            };
+            let canon_actor = canonical_ed25519_pubkey(&actor_pubkey);
+            let ts_str = auth_ts.to_string();
+            let up_str = if allow_file_uploads { "1" } else { "0" };
+            if let Err(reason) = verify_deck_action(&canon_actor, "update_deck_settings", &[&deck.deck_id, &invite_secret, &canon_actor, &name, &description, up_str, &ts_str], &sig) {
+                send_error_and_finish(&mut send, reason).await; return;
+            }
+            let perms = vault.resolve_member_permissions(&deck.deck_id, &canon_actor).unwrap_or_default();
+            if !(perms.manage_roles || perms.manage_channels) {
+                send_error_and_finish(&mut send, "DECK_FORBIDDEN: Insufficient permissions to update Deck settings.".to_string()).await; return;
+            }
+            match vault.update_deck_settings(&deck.deck_id, &name, &description, allow_file_uploads) {
+                Ok(updated) => {
+                    let ev = make_signed_metadata_update(&vault, &updated);
+                    deck_state.broadcast_event(&updated.deck_id, ev).await;
+                    emit_deck_updated(&app, &updated);
+                    broadcast_permissions_snapshot(&vault, &deck_state, &app, &updated.deck_id).await;
+                    let _ = write_frame(&mut send, &DeckFrame::Ack).await;
+                    send.finish_stream().await;
+                }
+                Err(e) => send_error_and_finish(&mut send, e).await,
+            }
+        }
+        DeckFrame::AddVoiceChannel {
+            deck_id,
+            invite_secret,
+            actor_pubkey,
+            channel,
+            auth_ts,
+            sig,
+        } => {
+            let deck = match authorize_host_deck(&vault, &deck_id, &invite_secret, transport_tag, pinned_deck_id) {
+                Ok(d) => d,
+                Err(reason) => { send_error_and_finish(&mut send, reason).await; return; }
+            };
+            let canon_actor = canonical_ed25519_pubkey(&actor_pubkey);
+            let ts_str = auth_ts.to_string();
+            if let Err(reason) = verify_deck_action(&canon_actor, "add_voice_channel", &[&deck.deck_id, &invite_secret, &canon_actor, &channel, &ts_str], &sig) {
+                send_error_and_finish(&mut send, reason).await; return;
+            }
+            if !vault.resolve_member_permissions(&deck.deck_id, &canon_actor).map(|p| p.manage_channels).unwrap_or(false) {
+                send_error_and_finish(&mut send, "DECK_FORBIDDEN: Missing Manage Channels permission.".to_string()).await; return;
+            }
+            match vault.add_deck_voice_channel(&deck.deck_id, &channel) {
+                Ok(updated) => {
+                    emit_deck_updated(&app, &updated);
+                    broadcast_permissions_snapshot(&vault, &deck_state, &app, &updated.deck_id).await;
+                    let _ = write_frame(&mut send, &DeckFrame::Ack).await;
+                    send.finish_stream().await;
+                }
+                Err(e) => send_error_and_finish(&mut send, e).await,
+            }
+        }
+        DeckFrame::DeleteVoiceChannel {
+            deck_id,
+            invite_secret,
+            actor_pubkey,
+            channel,
+            auth_ts,
+            sig,
+        } => {
+            let deck = match authorize_host_deck(&vault, &deck_id, &invite_secret, transport_tag, pinned_deck_id) {
+                Ok(d) => d,
+                Err(reason) => { send_error_and_finish(&mut send, reason).await; return; }
+            };
+            let canon_actor = canonical_ed25519_pubkey(&actor_pubkey);
+            let ts_str = auth_ts.to_string();
+            if let Err(reason) = verify_deck_action(&canon_actor, "delete_voice_channel", &[&deck.deck_id, &invite_secret, &canon_actor, &channel, &ts_str], &sig) {
+                send_error_and_finish(&mut send, reason).await; return;
+            }
+            if !vault.resolve_member_permissions(&deck.deck_id, &canon_actor).map(|p| p.manage_channels).unwrap_or(false) {
+                send_error_and_finish(&mut send, "DECK_FORBIDDEN: Missing Manage Channels permission.".to_string()).await; return;
+            }
+            match vault.delete_deck_voice_channel(&deck.deck_id, &channel) {
+                Ok(updated) => {
+                    remove_voice_channel_participants(&deck_state, &app, &updated.deck_id, &channel).await;
+                    emit_deck_updated(&app, &updated);
+                    broadcast_permissions_snapshot(&vault, &deck_state, &app, &updated.deck_id).await;
+                    let _ = write_frame(&mut send, &DeckFrame::Ack).await;
+                    send.finish_stream().await;
+                }
+                Err(e) => send_error_and_finish(&mut send, e).await,
+            }
         }
         DeckFrame::MailboxFetch {
             deck_id,
@@ -2600,6 +3621,349 @@ async fn handle_deck_stream(
                 }
                 Err(e) => send_error_and_finish(&mut send, e).await,
             }
+        }
+        DeckFrame::FileOffer {
+            deck_id,
+            invite_secret,
+            transfer_id,
+            message_id,
+            channel,
+            file_name,
+            size_bytes,
+            mime_type,
+            sha256_hex,
+            sender_pubkey,
+            sender_alias,
+        } => {
+            let deck = match authorize_host_deck(
+                &vault,
+                &deck_id,
+                &invite_secret,
+                transport_tag,
+                pinned_deck_id,
+            ) {
+                Ok(d) => d,
+                Err(reason) => {
+                    let _ = write_frame(
+                        &mut send,
+                        &DeckFrame::FileAck {
+                            transfer_id,
+                            message_id,
+                            ok: false,
+                            saved_path: None,
+                            error: Some(reason),
+                        },
+                    )
+                    .await;
+                    send.finish_stream().await;
+                    return;
+                }
+            };
+            let canon_sender = canonical_ed25519_pubkey(&sender_pubkey);
+            if !canon_sender.is_empty() {
+                if let Err(reason) =
+                    vault.ensure_member_can_post(&deck.deck_id, &canon_sender, now_unix_secs())
+                {
+                    let _ = write_frame(
+                        &mut send,
+                        &DeckFrame::FileAck {
+                            transfer_id,
+                            message_id,
+                            ok: false,
+                            saved_path: None,
+                            error: Some(reason),
+                        },
+                    )
+                    .await;
+                    send.finish_stream().await;
+                    return;
+                }
+            }
+            let can_upload = if canon_sender.is_empty() {
+                deck.allow_file_uploads
+            } else {
+                vault
+                    .resolve_member_permissions(&deck.deck_id, &canon_sender)
+                    .map(|p| p.upload_files)
+                    .unwrap_or(false)
+            };
+            if !can_upload {
+                let msg = if !deck.allow_file_uploads {
+                    "File uploads are disabled in this Deck.".to_string()
+                } else {
+                    "DECK_FORBIDDEN: Missing Upload Files permission.".to_string()
+                };
+                let _ = write_frame(
+                    &mut send,
+                    &DeckFrame::FileAck {
+                        transfer_id,
+                        message_id,
+                        ok: false,
+                        saved_path: None,
+                        error: Some(msg),
+                    },
+                )
+                .await;
+                send.finish_stream().await;
+                return;
+            }
+            if size_bytes > MAX_FILE_TRANSFER_BYTES {
+                let _ = write_frame(
+                    &mut send,
+                    &DeckFrame::FileAck {
+                        transfer_id,
+                        message_id,
+                        ok: false,
+                        saved_path: None,
+                        error: Some("File exceeds 500 MB limit.".to_string()),
+                    },
+                )
+                .await;
+                send.finish_stream().await;
+                return;
+            }
+            let dl_dir = app
+                .as_ref()
+                .and_then(|h| h.path().download_dir().ok())
+                .unwrap_or_else(std::env::temp_dir);
+            let _ = std::fs::create_dir_all(&dl_dir);
+            let clean_name = sanitize_download_filename(&file_name);
+            let resolved_mime = infer_mime_type(&clean_name, Some(&mime_type));
+            let msg_id_opt = if message_id.trim().is_empty() {
+                None
+            } else {
+                Some(message_id.clone())
+            };
+            let final_path = unique_download_path(&dl_dir, &clean_name);
+            let part_path = final_path.with_extension(format!(
+                "{}.part",
+                final_path.extension().and_then(|e| e.to_str()).unwrap_or("np")
+            ));
+            let mut file = match tokio::fs::File::create(&part_path).await {
+                Ok(f) => f,
+                Err(e) => {
+                    let _ = write_frame(
+                        &mut send,
+                        &DeckFrame::FileAck {
+                            transfer_id,
+                            message_id,
+                            ok: false,
+                            saved_path: None,
+                            error: Some(format!("Failed creating file: {e}")),
+                        },
+                    )
+                    .await;
+                    send.finish_stream().await;
+                    return;
+                }
+            };
+
+            let mut hasher = Sha256::new();
+            let mut received: u64 = 0;
+            let mut failed_err: Option<String> = None;
+
+            loop {
+                match read_frame(&mut recv).await {
+                    Ok(Some(DeckFrame::FileChunk { data_b64, .. })) => {
+                        let Ok(bytes) = B64.decode(data_b64.trim()) else {
+                            failed_err = Some("Corrupt base64 file chunk.".to_string());
+                            break;
+                        };
+                        if received + bytes.len() as u64 > MAX_FILE_TRANSFER_BYTES {
+                            failed_err = Some("Incoming file exceeded 500 MB cap.".to_string());
+                            break;
+                        }
+                        if let Err(e) = file.write_all(&bytes).await {
+                            failed_err = Some(format!("Disk write error: {e}"));
+                            break;
+                        }
+                        hasher.update(&bytes);
+                        received += bytes.len() as u64;
+                        if let Some(ref handle) = app {
+                            let _ = handle.emit(
+                                "file_transfer_progress",
+                                FileTransferProgressEvent {
+                                    transfer_id: transfer_id.clone(),
+                                    message_id: msg_id_opt.clone(),
+                                    direction: "rx".to_string(),
+                                    file_name: clean_name.clone(),
+                                    transferred_bytes: received,
+                                    total_bytes: size_bytes,
+                                    status: "active".to_string(),
+                                    saved_path: None,
+                                    sha256_verified: false,
+                                    sha256_hex: None,
+                                    error: None,
+                                    target_id: deck_id.clone(),
+                                },
+                            );
+                        }
+                    }
+                    Ok(Some(DeckFrame::FileComplete { .. })) => break,
+                    Ok(None) => {
+                        failed_err = Some("Stream closed before file completion.".to_string());
+                        break;
+                    }
+                    Ok(Some(_)) => {
+                        failed_err = Some("Unexpected frame during file transfer.".to_string());
+                        break;
+                    }
+                    Err(e) => {
+                        failed_err = Some(e);
+                        break;
+                    }
+                }
+            }
+
+            let _ = file.flush().await;
+            drop(file);
+
+            let actual_hex = hex_lower(&hasher.finalize());
+            if failed_err.is_none()
+                && !sha256_hex.trim().is_empty()
+                && actual_hex != sha256_hex.trim().to_ascii_lowercase()
+            {
+                failed_err = Some("SHA-256 checksum mismatch; discarded file.".to_string());
+            }
+
+            if let Some(err) = failed_err {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                if let Some(ref handle) = app {
+                    let _ = handle.emit(
+                        "file_transfer_progress",
+                        FileTransferProgressEvent {
+                            transfer_id: transfer_id.clone(),
+                            message_id: msg_id_opt.clone(),
+                            direction: "rx".to_string(),
+                            file_name: clean_name,
+                            transferred_bytes: received,
+                            total_bytes: size_bytes,
+                            status: "error".to_string(),
+                            saved_path: None,
+                            sha256_verified: false,
+                            sha256_hex: None,
+                            error: Some(err.clone()),
+                            target_id: deck_id,
+                        },
+                    );
+                }
+                let _ = write_frame(
+                    &mut send,
+                    &DeckFrame::FileAck {
+                        transfer_id,
+                        message_id,
+                        ok: false,
+                        saved_path: None,
+                        error: Some(err),
+                    },
+                )
+                .await;
+            } else {
+                let _ = tokio::fs::rename(&part_path, &final_path).await;
+                let saved_str = final_path.to_string_lossy().to_string();
+                if !message_id.trim().is_empty() {
+                    let _ = vault.update_deck_attachment_state(
+                        &message_id,
+                        &deck_id,
+                        &transfer_id,
+                        Some(&actual_hex),
+                        Some(&saved_str),
+                    );
+                }
+                if let Some(ref handle) = app {
+                    let ev = FileTransferProgressEvent {
+                        transfer_id: transfer_id.clone(),
+                        message_id: msg_id_opt.clone(),
+                        direction: "rx".to_string(),
+                        file_name: clean_name.clone(),
+                        transferred_bytes: received,
+                        total_bytes: size_bytes,
+                        status: "completed".to_string(),
+                        saved_path: Some(saved_str.clone()),
+                        sha256_verified: true,
+                        sha256_hex: Some(actual_hex.clone()),
+                        error: None,
+                        target_id: deck_id.clone(),
+                    };
+                    let _ = handle.emit("file_transfer_progress", &ev);
+                    let _ = handle.emit("file_transfer_complete", &ev);
+                }
+                let _ = write_frame(
+                    &mut send,
+                    &DeckFrame::FileAck {
+                        transfer_id: transfer_id.clone(),
+                        message_id: message_id.clone(),
+                        ok: true,
+                        saved_path: Some(saved_str),
+                        error: None,
+                    },
+                )
+                .await;
+
+                // Rebroadcast verified member upload to all subscribed Deck peers
+                let bcast_state = deck_state.clone();
+                let bcast_path = final_path.clone();
+                let bcast_deck_id = deck_id.clone();
+                let bcast_channel = channel.clone();
+                let bcast_transfer_id = transfer_id.clone();
+                let bcast_message_id = message_id.clone();
+                let bcast_name = clean_name.clone();
+                let bcast_mime = resolved_mime.clone();
+                let bcast_sha = actual_hex.clone();
+                let bcast_sender_pk = canon_sender.clone();
+                let bcast_sender_alias = sender_alias.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut rf) = tokio::fs::File::open(&bcast_path).await {
+                        bcast_state
+                            .broadcast_event(
+                                &bcast_deck_id,
+                                DeckBroadcastEvent::FileOffer {
+                                    deck_id: bcast_deck_id.clone(),
+                                    channel: bcast_channel,
+                                    transfer_id: bcast_transfer_id.clone(),
+                                    message_id: bcast_message_id.clone(),
+                                    file_name: bcast_name,
+                                    size_bytes: received,
+                                    mime_type: bcast_mime,
+                                    sha256_hex: bcast_sha,
+                                    sender_pubkey: bcast_sender_pk,
+                                    sender_alias: bcast_sender_alias,
+                                },
+                            )
+                            .await;
+                        let mut rbuf = vec![0u8; FILE_CHUNK_BYTES];
+                        let mut seq: u64 = 0;
+                        loop {
+                            match rf.read(&mut rbuf).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    bcast_state
+                                        .broadcast_event(
+                                            &bcast_deck_id,
+                                            DeckBroadcastEvent::FileChunk {
+                                                transfer_id: bcast_transfer_id.clone(),
+                                                seq,
+                                                data_b64: B64.encode(&rbuf[..n]),
+                                            },
+                                        )
+                                        .await;
+                                    seq += 1;
+                                }
+                            }
+                        }
+                        bcast_state
+                            .broadcast_event(
+                                &bcast_deck_id,
+                                DeckBroadcastEvent::FileComplete {
+                                    transfer_id: bcast_transfer_id,
+                                    message_id: bcast_message_id,
+                                },
+                            )
+                            .await;
+                    }
+                });
+            }
+            send.finish_stream().await;
         }
         _ => send_error_and_finish(&mut send, "Unexpected wire command").await,
     }
@@ -2677,6 +4041,145 @@ fn emit_voice_roster(app: &Option<AppHandle>, deck_id: &str, participants: &[Voi
             },
         );
     }
+}
+
+pub fn emit_deck_permissions(app: &Option<AppHandle>, snapshot: &DeckPermissionsSnapshot) {
+    if let Some(handle) = app {
+        let _ = handle.emit("deck_permissions_updated", snapshot);
+    }
+}
+
+pub async fn broadcast_permissions_snapshot(
+    vault: &Arc<VaultState>,
+    deck_state: &Arc<DeckState>,
+    app: &Option<AppHandle>,
+    deck_id: &str,
+) {
+    if let Ok(snapshot) = vault.load_permissions_snapshot(deck_id) {
+        emit_deck_permissions(app, &snapshot);
+        deck_state
+            .broadcast_event(deck_id, DeckBroadcastEvent::PermissionsSnapshot(snapshot))
+            .await;
+    }
+}
+
+pub async fn remove_voice_channel_participants(
+    deck_state: &Arc<DeckState>,
+    app: &Option<AppHandle>,
+    deck_id: &str,
+    channel: &str,
+) {
+    let slug = VaultState::normalize_channel_slug(channel);
+    let (removed_pks, participants) = {
+        let mut guard = deck_state.voice_rosters.write().await;
+        let map = guard.entry(deck_id.to_string()).or_default();
+        let to_remove: Vec<String> = map
+            .iter()
+            .filter(|(_, p)| VaultState::normalize_channel_slug(&p.channel) == slug)
+            .map(|(pk, _)| pk.clone())
+            .collect();
+        for pk in &to_remove {
+            map.remove(pk);
+        }
+        let mut list: Vec<VoiceParticipant> = map.values().cloned().collect();
+        list.sort_by(|a, b| a.alias.to_lowercase().cmp(&b.alias.to_lowercase()));
+        (to_remove, list)
+    };
+    for pk in removed_pks {
+        deck_state.clear_remote_speaking_peer(deck_id, &pk, app).await;
+    }
+    emit_voice_roster(app, deck_id, &participants);
+    deck_state
+        .broadcast_event(
+            deck_id,
+            DeckBroadcastEvent::VoiceRosterSync {
+                deck_id: deck_id.to_string(),
+                participants,
+            },
+        )
+        .await;
+}
+
+fn emit_voice_speaking(
+    app: &Option<AppHandle>,
+    deck_id: &str,
+    channel: &str,
+    pubkey: &str,
+    speaking: bool,
+) {
+    if let Some(handle) = app {
+        let _ = handle.emit(
+            "voice_speaking_update",
+            VoiceSpeakingEvent {
+                deck_id: deck_id.to_string(),
+                channel: channel.to_string(),
+                pubkey: canonical_ed25519_pubkey(pubkey),
+                speaking,
+            },
+        );
+    }
+}
+
+fn emit_typing_update(
+    app: &Option<AppHandle>,
+    scope: &str,
+    target_id: &str,
+    channel: Option<&str>,
+    sender_pubkey: &str,
+    sender_alias: &str,
+    is_typing: bool,
+) {
+    if let Some(handle) = app {
+        let _ = handle.emit(
+            "typing_update",
+            TypingUpdateEvent {
+                scope: scope.to_string(),
+                target_id: target_id.to_string(),
+                channel: channel.map(|c| c.to_string()),
+                sender_pubkey: canonical_ed25519_pubkey(sender_pubkey),
+                sender_alias: sender_alias.to_string(),
+                is_typing,
+            },
+        );
+    }
+}
+
+fn ensure_remote_speaking_reaper(
+    remote_speaking: Arc<RwLock<RemoteSpeakingMap>>,
+    running: Arc<AtomicBool>,
+    app: Option<AppHandle>,
+) {
+    if running
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let (expired, empty) = {
+                let mut guard = remote_speaking.write().await;
+                let exp = guard.collect_expired(Instant::now());
+                (exp, guard.is_empty())
+            };
+            for (deck_id, channel, pubkey) in expired {
+                emit_voice_speaking(&app, &deck_id, &channel, &pubkey, false);
+            }
+            if empty {
+                running.store(false, Ordering::Release);
+                // Re-check once in case a new entry arrived right before clearing `running`.
+                let still_empty = remote_speaking.read().await.is_empty();
+                if still_empty
+                    || running
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    });
 }
 
 async fn open_deck_bi_stream_with_opt_conn(
@@ -2946,6 +4449,11 @@ pub async fn join_and_sync_deck(
             reactions,
             transport_mode,
             mailbox_envelopes,
+            allow_file_uploads,
+            voice_channels,
+            roles,
+            member_roles,
+            member_overrides,
         }) => (
             deck_id,
             name,
@@ -2957,6 +4465,11 @@ pub async fn join_and_sync_deck(
             reactions,
             transport_mode,
             mailbox_envelopes,
+            allow_file_uploads,
+            voice_channels,
+            roles,
+            member_roles,
+            member_overrides,
         ),
         Some(DeckFrame::Error { reason }) => {
             return Err(format!("Deck host rejected invite: {reason}"));
@@ -3001,7 +4514,24 @@ pub async fn join_and_sync_deck(
     }
     let _ = vault.replace_deck_members(&saved_deck.deck_id, &snapshot.6);
     let _ = vault.replace_all_deck_reactions(&saved_deck.deck_id, &snapshot.7);
+    let perm_snap = DeckPermissionsSnapshot {
+        deck_id: saved_deck.deck_id.clone(),
+        roles: snapshot.12,
+        member_roles: snapshot.13,
+        overrides: snapshot.14,
+        allow_file_uploads: snapshot.10,
+        voice_channels: if mode == "ghost" {
+            Vec::new()
+        } else if snapshot.11.is_empty() {
+            vec!["voice-1".to_string()]
+        } else {
+            snapshot.11
+        },
+    };
+    let _ = vault.apply_permissions_snapshot(&perm_snap);
+    let saved_deck = vault.get_deck(&saved_deck.deck_id).ok().flatten().unwrap_or(saved_deck);
     emit_deck_members(&app, &saved_deck.deck_id, &snapshot.6);
+    emit_deck_permissions(&app, &perm_snap);
     deck_state.notify_mailbox(snapshot.9).await;
 
     spawn_deck_subscriber(
@@ -3135,6 +4665,11 @@ async fn apply_sync_and_stream(
                 members,
                 reactions,
                 mailbox_envelopes,
+                allow_file_uploads,
+                voice_channels,
+                roles,
+                member_roles,
+                member_overrides,
                 ..
             })) => {
                 if let Ok(updated) =
@@ -3158,6 +4693,20 @@ async fn apply_sync_and_stream(
                     emit_deck_members(app, deck_id, &members);
                 }
                 let _ = vault.replace_all_deck_reactions(deck_id, &reactions);
+                let perm_snap = DeckPermissionsSnapshot {
+                    deck_id: deck_id.to_string(),
+                    roles,
+                    member_roles,
+                    overrides: member_overrides,
+                    allow_file_uploads,
+                    voice_channels,
+                };
+                if vault.apply_permissions_snapshot(&perm_snap).is_ok() {
+                    emit_deck_permissions(app, &perm_snap);
+                    if let Ok(Some(refreshed)) = vault.get_deck(deck_id) {
+                        emit_deck_updated(app, &refreshed);
+                    }
+                }
                 deck_state.notify_mailbox(mailbox_envelopes).await;
             }
             Ok(Some(DeckFrame::Error { reason })) => {
@@ -3176,8 +4725,182 @@ async fn apply_sync_and_stream(
         }
     }
 
+    struct PendingRxFile {
+        file: tokio::fs::File,
+        part_path: std::path::PathBuf,
+        final_path: std::path::PathBuf,
+        hasher: Sha256,
+        expected_sha: String,
+        file_name: String,
+        size_bytes: u64,
+        received: u64,
+        deck_id: String,
+        message_id: String,
+    }
+    let mut active_rx_files: HashMap<String, PendingRxFile> = HashMap::new();
+
     while let Ok(Some(frame)) = read_frame(&mut recv).await {
         match frame {
+            DeckFrame::FileOffer {
+                deck_id: f_deck_id,
+                transfer_id,
+                message_id,
+                file_name,
+                size_bytes,
+                sha256_hex,
+                ..
+            } => {
+                if size_bytes > MAX_FILE_TRANSFER_BYTES {
+                    continue;
+                }
+                // Skip if we already hold a saved local copy for this attachment (e.g., sender receiving host rebroadcast)
+                if !message_id.trim().is_empty()
+                    && vault.has_deck_attachment_saved(&message_id, &f_deck_id, &transfer_id)
+                {
+                    continue;
+                }
+                let dl_dir = app
+                    .as_ref()
+                    .and_then(|h| h.path().download_dir().ok())
+                    .unwrap_or_else(std::env::temp_dir);
+                let _ = std::fs::create_dir_all(&dl_dir);
+                let clean_name = sanitize_download_filename(&file_name);
+                let final_path = unique_download_path(&dl_dir, &clean_name);
+                let part_path = final_path.with_extension(format!(
+                    "{}.part",
+                    final_path.extension().and_then(|e| e.to_str()).unwrap_or("np")
+                ));
+                if let Ok(file) = tokio::fs::File::create(&part_path).await {
+                    active_rx_files.insert(
+                        transfer_id,
+                        PendingRxFile {
+                            file,
+                            part_path,
+                            final_path,
+                            hasher: Sha256::new(),
+                            expected_sha: sha256_hex.trim().to_ascii_lowercase(),
+                            file_name: clean_name,
+                            size_bytes,
+                            received: 0,
+                            deck_id: f_deck_id,
+                            message_id,
+                        },
+                    );
+                }
+            }
+            DeckFrame::FileChunk {
+                transfer_id,
+                data_b64,
+                ..
+            } => {
+                if let Some(rx) = active_rx_files.get_mut(&transfer_id) {
+                    if let Ok(bytes) = B64.decode(data_b64.trim()) {
+                        rx.received += bytes.len() as u64;
+                        if rx.received <= MAX_FILE_TRANSFER_BYTES && rx.file.write_all(&bytes).await.is_ok() {
+                            rx.hasher.update(&bytes);
+                            if let Some(handle) = app {
+                                let msg_id_opt = if rx.message_id.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(rx.message_id.clone())
+                                };
+                                let _ = handle.emit(
+                                    "file_transfer_progress",
+                                    FileTransferProgressEvent {
+                                        transfer_id: transfer_id.clone(),
+                                        message_id: msg_id_opt,
+                                        direction: "rx".to_string(),
+                                        file_name: rx.file_name.clone(),
+                                        transferred_bytes: rx.received,
+                                        total_bytes: rx.size_bytes,
+                                        status: "active".to_string(),
+                                        saved_path: None,
+                                        sha256_verified: false,
+                                        sha256_hex: None,
+                                        error: None,
+                                        target_id: rx.deck_id.clone(),
+                                    },
+                                );
+                            }
+                        } else {
+                            let _ = tokio::fs::remove_file(&rx.part_path).await;
+                            active_rx_files.remove(&transfer_id);
+                        }
+                    }
+                }
+            }
+            DeckFrame::FileComplete {
+                transfer_id,
+                message_id: complete_msg_id,
+            } => {
+                if let Some(mut rx) = active_rx_files.remove(&transfer_id) {
+                    let _ = rx.file.flush().await;
+                    drop(rx.file);
+                    let eff_msg_id = if rx.message_id.trim().is_empty() {
+                        complete_msg_id
+                    } else {
+                        rx.message_id
+                    };
+                    let msg_id_opt = if eff_msg_id.trim().is_empty() {
+                        None
+                    } else {
+                        Some(eff_msg_id.clone())
+                    };
+                    let actual_sha = hex_lower(&rx.hasher.finalize());
+                    let verified = actual_sha == rx.expected_sha;
+                    if verified && tokio::fs::rename(&rx.part_path, &rx.final_path).await.is_ok() {
+                        let saved_str = rx.final_path.to_string_lossy().to_string();
+                        if !eff_msg_id.trim().is_empty() {
+                            let _ = vault.update_deck_attachment_state(
+                                &eff_msg_id,
+                                &rx.deck_id,
+                                &transfer_id,
+                                Some(&actual_sha),
+                                Some(&saved_str),
+                            );
+                        }
+                        if let Some(handle) = app {
+                            let ev = FileTransferProgressEvent {
+                                transfer_id,
+                                message_id: msg_id_opt,
+                                direction: "rx".to_string(),
+                                file_name: rx.file_name,
+                                transferred_bytes: rx.received,
+                                total_bytes: rx.size_bytes,
+                                status: "completed".to_string(),
+                                saved_path: Some(saved_str),
+                                sha256_verified: true,
+                                sha256_hex: Some(actual_sha),
+                                error: None,
+                                target_id: rx.deck_id,
+                            };
+                            let _ = handle.emit("file_transfer_progress", &ev);
+                            let _ = handle.emit("file_transfer_complete", &ev);
+                        }
+                    } else {
+                        let _ = tokio::fs::remove_file(&rx.part_path).await;
+                        if let Some(handle) = app {
+                            let _ = handle.emit(
+                                "file_transfer_progress",
+                                FileTransferProgressEvent {
+                                    transfer_id,
+                                    message_id: msg_id_opt,
+                                    direction: "rx".to_string(),
+                                    file_name: rx.file_name,
+                                    transferred_bytes: rx.received,
+                                    total_bytes: rx.size_bytes,
+                                    status: "error".to_string(),
+                                    saved_path: None,
+                                    sha256_verified: false,
+                                    sha256_hex: None,
+                                    error: Some("SHA-256 verification failed on received Deck file.".to_string()),
+                                    target_id: rx.deck_id,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
             DeckFrame::BroadcastMessage { message } => {
                 if let Ok(saved) = vault.save_deck_message(&message) {
                     if let Some(handle) = app {
@@ -3372,6 +5095,32 @@ async fn apply_sync_and_stream(
             } => {
                 deck_state.replace_voice_roster(&did, &participants).await;
                 emit_voice_roster(app, &did, &participants);
+            }
+            DeckFrame::Typing {
+                deck_id: did,
+                channel,
+                sender_pubkey,
+                sender_alias,
+                is_typing,
+                ..
+            } => {
+                emit_typing_update(
+                    app,
+                    "deck",
+                    &did,
+                    Some(&channel),
+                    &sender_pubkey,
+                    &sender_alias,
+                    is_typing,
+                );
+            }
+            DeckFrame::PermissionsSnapshot { snapshot } => {
+                if vault.apply_permissions_snapshot(&snapshot).is_ok() {
+                    emit_deck_permissions(app, &snapshot);
+                    if let Ok(Some(updated)) = vault.get_deck(&snapshot.deck_id) {
+                        emit_deck_updated(app, &updated);
+                    }
+                }
             }
             _ => {}
         }
@@ -3875,6 +5624,334 @@ pub async fn sync_mailbox_from_remote_host(
     }
 }
 
+pub async fn send_create_role_to_host(
+    deck: &VaultDeck,
+    actor_pubkey: &str,
+    name: &str,
+    color: &str,
+    position: i64,
+    permissions: &DeckPermissions,
+    vault: &Arc<VaultState>,
+    deck_state: &Arc<DeckState>,
+    tor_client_holder: Option<&TorClientHolder>,
+) -> Result<(), String> {
+    let canon_actor = canonical_ed25519_pubkey(actor_pubkey);
+    let auth_ts = now_unix_secs();
+    let ts_str = auth_ts.to_string();
+    let pos_str = position.to_string();
+    let sig = sign_with_vault(vault, "create_role", &[&deck.deck_id, &deck.invite_secret, &canon_actor, name, color, &pos_str, &ts_str])?;
+    match send_frame_to_host(
+        deck,
+        DeckFrame::CreateRole {
+            deck_id: deck.deck_id.clone(),
+            invite_secret: deck.invite_secret.clone(),
+            actor_pubkey: canon_actor,
+            name: name.to_string(),
+            color: color.to_string(),
+            position,
+            permissions: permissions.clone(),
+            auth_ts,
+            sig,
+        },
+        vault,
+        deck_state,
+        tor_client_holder,
+    ).await? {
+        DeckFrame::Ack => Ok(()),
+        other => Err(format!("Unexpected host response: {other:?}")),
+    }
+}
+
+pub async fn send_update_role_to_host(
+    deck: &VaultDeck,
+    actor_pubkey: &str,
+    role_id: &str,
+    name: &str,
+    color: &str,
+    position: i64,
+    permissions: &DeckPermissions,
+    vault: &Arc<VaultState>,
+    deck_state: &Arc<DeckState>,
+    tor_client_holder: Option<&TorClientHolder>,
+) -> Result<(), String> {
+    let canon_actor = canonical_ed25519_pubkey(actor_pubkey);
+    let auth_ts = now_unix_secs();
+    let ts_str = auth_ts.to_string();
+    let pos_str = position.to_string();
+    let sig = sign_with_vault(vault, "update_role", &[&deck.deck_id, &deck.invite_secret, &canon_actor, role_id, name, color, &pos_str, &ts_str])?;
+    match send_frame_to_host(
+        deck,
+        DeckFrame::UpdateRole {
+            deck_id: deck.deck_id.clone(),
+            invite_secret: deck.invite_secret.clone(),
+            actor_pubkey: canon_actor,
+            role_id: role_id.to_string(),
+            name: name.to_string(),
+            color: color.to_string(),
+            position,
+            permissions: permissions.clone(),
+            auth_ts,
+            sig,
+        },
+        vault,
+        deck_state,
+        tor_client_holder,
+    ).await? {
+        DeckFrame::Ack => Ok(()),
+        other => Err(format!("Unexpected host response: {other:?}")),
+    }
+}
+
+pub async fn send_delete_role_to_host(
+    deck: &VaultDeck,
+    actor_pubkey: &str,
+    role_id: &str,
+    vault: &Arc<VaultState>,
+    deck_state: &Arc<DeckState>,
+    tor_client_holder: Option<&TorClientHolder>,
+) -> Result<(), String> {
+    let canon_actor = canonical_ed25519_pubkey(actor_pubkey);
+    let auth_ts = now_unix_secs();
+    let ts_str = auth_ts.to_string();
+    let sig = sign_with_vault(vault, "delete_role", &[&deck.deck_id, &deck.invite_secret, &canon_actor, role_id, &ts_str])?;
+    match send_frame_to_host(
+        deck,
+        DeckFrame::DeleteRole {
+            deck_id: deck.deck_id.clone(),
+            invite_secret: deck.invite_secret.clone(),
+            actor_pubkey: canon_actor,
+            role_id: role_id.to_string(),
+            auth_ts,
+            sig,
+        },
+        vault,
+        deck_state,
+        tor_client_holder,
+    ).await? {
+        DeckFrame::Ack => Ok(()),
+        other => Err(format!("Unexpected host response: {other:?}")),
+    }
+}
+
+pub async fn send_assign_member_role_to_host(
+    deck: &VaultDeck,
+    actor_pubkey: &str,
+    target_pubkey: &str,
+    role_id: &str,
+    assigned: bool,
+    vault: &Arc<VaultState>,
+    deck_state: &Arc<DeckState>,
+    tor_client_holder: Option<&TorClientHolder>,
+) -> Result<(), String> {
+    let canon_actor = canonical_ed25519_pubkey(actor_pubkey);
+    let canon_target = canonical_ed25519_pubkey(target_pubkey);
+    let auth_ts = now_unix_secs();
+    let ts_str = auth_ts.to_string();
+    let flag_str = if assigned { "1" } else { "0" };
+    let sig = sign_with_vault(vault, "assign_member_role", &[&deck.deck_id, &deck.invite_secret, &canon_actor, &canon_target, role_id, flag_str, &ts_str])?;
+    match send_frame_to_host(
+        deck,
+        DeckFrame::AssignMemberRole {
+            deck_id: deck.deck_id.clone(),
+            invite_secret: deck.invite_secret.clone(),
+            actor_pubkey: canon_actor,
+            target_pubkey: canon_target,
+            role_id: role_id.to_string(),
+            assigned,
+            auth_ts,
+            sig,
+        },
+        vault,
+        deck_state,
+        tor_client_holder,
+    ).await? {
+        DeckFrame::Ack => Ok(()),
+        other => Err(format!("Unexpected host response: {other:?}")),
+    }
+}
+
+pub async fn send_set_member_override_to_host(
+    deck: &VaultDeck,
+    actor_pubkey: &str,
+    target_pubkey: &str,
+    allow: &DeckPermissions,
+    deny: &DeckPermissions,
+    vault: &Arc<VaultState>,
+    deck_state: &Arc<DeckState>,
+    tor_client_holder: Option<&TorClientHolder>,
+) -> Result<(), String> {
+    let canon_actor = canonical_ed25519_pubkey(actor_pubkey);
+    let canon_target = canonical_ed25519_pubkey(target_pubkey);
+    let auth_ts = now_unix_secs();
+    let ts_str = auth_ts.to_string();
+    let allow_j = serde_json::to_string(allow).unwrap_or_default();
+    let deny_j = serde_json::to_string(deny).unwrap_or_default();
+    let sig = sign_with_vault(vault, "set_member_override", &[&deck.deck_id, &deck.invite_secret, &canon_actor, &canon_target, &allow_j, &deny_j, &ts_str])?;
+    match send_frame_to_host(
+        deck,
+        DeckFrame::SetMemberOverride {
+            deck_id: deck.deck_id.clone(),
+            invite_secret: deck.invite_secret.clone(),
+            actor_pubkey: canon_actor,
+            target_pubkey: canon_target,
+            allow: allow.clone(),
+            deny: deny.clone(),
+            auth_ts,
+            sig,
+        },
+        vault,
+        deck_state,
+        tor_client_holder,
+    ).await? {
+        DeckFrame::Ack => Ok(()),
+        other => Err(format!("Unexpected host response: {other:?}")),
+    }
+}
+
+pub async fn send_update_deck_settings_to_host(
+    deck: &VaultDeck,
+    actor_pubkey: &str,
+    name: &str,
+    description: &str,
+    allow_file_uploads: bool,
+    vault: &Arc<VaultState>,
+    deck_state: &Arc<DeckState>,
+    tor_client_holder: Option<&TorClientHolder>,
+) -> Result<(), String> {
+    let canon_actor = canonical_ed25519_pubkey(actor_pubkey);
+    let auth_ts = now_unix_secs();
+    let ts_str = auth_ts.to_string();
+    let up_str = if allow_file_uploads { "1" } else { "0" };
+    let sig = sign_with_vault(vault, "update_deck_settings", &[&deck.deck_id, &deck.invite_secret, &canon_actor, name, description, up_str, &ts_str])?;
+    match send_frame_to_host(
+        deck,
+        DeckFrame::UpdateDeckSettings {
+            deck_id: deck.deck_id.clone(),
+            invite_secret: deck.invite_secret.clone(),
+            actor_pubkey: canon_actor,
+            name: name.to_string(),
+            description: description.to_string(),
+            allow_file_uploads,
+            auth_ts,
+            sig,
+        },
+        vault,
+        deck_state,
+        tor_client_holder,
+    ).await? {
+        DeckFrame::Ack => Ok(()),
+        other => Err(format!("Unexpected host response: {other:?}")),
+    }
+}
+
+pub async fn send_add_voice_channel_to_host(
+    deck: &VaultDeck,
+    actor_pubkey: &str,
+    channel: &str,
+    vault: &Arc<VaultState>,
+    deck_state: &Arc<DeckState>,
+    tor_client_holder: Option<&TorClientHolder>,
+) -> Result<(), String> {
+    let canon_actor = canonical_ed25519_pubkey(actor_pubkey);
+    let auth_ts = now_unix_secs();
+    let ts_str = auth_ts.to_string();
+    let sig = sign_with_vault(vault, "add_voice_channel", &[&deck.deck_id, &deck.invite_secret, &canon_actor, channel, &ts_str])?;
+    match send_frame_to_host(
+        deck,
+        DeckFrame::AddVoiceChannel {
+            deck_id: deck.deck_id.clone(),
+            invite_secret: deck.invite_secret.clone(),
+            actor_pubkey: canon_actor,
+            channel: channel.to_string(),
+            auth_ts,
+            sig,
+        },
+        vault,
+        deck_state,
+        tor_client_holder,
+    ).await? {
+        DeckFrame::Ack => Ok(()),
+        other => Err(format!("Unexpected host response: {other:?}")),
+    }
+}
+
+pub async fn send_delete_voice_channel_to_host(
+    deck: &VaultDeck,
+    actor_pubkey: &str,
+    channel: &str,
+    vault: &Arc<VaultState>,
+    deck_state: &Arc<DeckState>,
+    tor_client_holder: Option<&TorClientHolder>,
+) -> Result<(), String> {
+    let canon_actor = canonical_ed25519_pubkey(actor_pubkey);
+    let auth_ts = now_unix_secs();
+    let ts_str = auth_ts.to_string();
+    let sig = sign_with_vault(vault, "delete_voice_channel", &[&deck.deck_id, &deck.invite_secret, &canon_actor, channel, &ts_str])?;
+    match send_frame_to_host(
+        deck,
+        DeckFrame::DeleteVoiceChannel {
+            deck_id: deck.deck_id.clone(),
+            invite_secret: deck.invite_secret.clone(),
+            actor_pubkey: canon_actor,
+            channel: channel.to_string(),
+            auth_ts,
+            sig,
+        },
+        vault,
+        deck_state,
+        tor_client_holder,
+    ).await? {
+        DeckFrame::Ack => Ok(()),
+        other => Err(format!("Unexpected host response: {other:?}")),
+    }
+}
+
+pub async fn send_typing_to_host(
+    deck: &VaultDeck,
+    channel: &str,
+    sender_pubkey: &str,
+    sender_alias: &str,
+    is_typing: bool,
+    deck_state: &Arc<DeckState>,
+    tor_client_holder: Option<&TorClientHolder>,
+) {
+    let timeout_dur = if deck.transport_mode.eq_ignore_ascii_case("ghost") {
+        Duration::from_secs(8)
+    } else {
+        Duration::from_secs(3)
+    };
+    let clean_channel = channel.trim().to_ascii_lowercase();
+    if clean_channel.is_empty() {
+        return;
+    }
+    let frame = DeckFrame::Typing {
+        deck_id: deck.deck_id.clone(),
+        invite_secret: deck.invite_secret.clone(),
+        channel: clean_channel,
+        sender_pubkey: canonical_ed25519_pubkey(sender_pubkey),
+        sender_alias: sender_alias.to_string(),
+        is_typing,
+    };
+    let _ = tokio::time::timeout(timeout_dur, async {
+        let Ok((mut send, mut recv)) = open_deck_bi_stream(
+            &deck.transport_mode,
+            &deck.host_endpoint_id,
+            deck.host_addr_ticket.as_deref(),
+            deck_state,
+            tor_client_holder,
+        )
+        .await
+        else {
+            return;
+        };
+        if write_frame(&mut send, &frame).await.is_ok() {
+            send.finish_stream().await;
+            let _ = read_frame(&mut recv).await;
+        }
+    })
+    .await;
+}
+
 async fn send_voice_state_to_host(
     deck: &VaultDeck,
     channel: &str,
@@ -3949,6 +6026,19 @@ pub async fn join_voice_channel_inner(
                 .to_string(),
         );
     }
+    let (my_pk_check, _) = current_identity_pair(vault);
+    if !my_pk_check.is_empty() {
+        let can_connect = vault
+            .resolve_member_permissions(&deck.deck_id, &my_pk_check)
+            .map(|p| p.connect_voice)
+            .unwrap_or(false);
+        if !can_connect {
+            return Err("DECK_FORBIDDEN: Missing Connect Voice permission.".to_string());
+        }
+    }
+    if !deck.voice_channels.is_empty() && !deck.voice_channels.contains(&clean_channel) {
+        return Err(format!("Unknown voice channel: {clean_channel}"));
+    }
 
     ensure_live_endpoint_ready(
         &deck.transport_mode,
@@ -3965,6 +6055,7 @@ pub async fn join_voice_channel_inner(
         guard.take()
     };
     if let Some(old) = prev {
+        deck_state.clear_all_remote_speaking(&app).await;
         if let Ok(Some(old_deck)) = vault.get_deck(&old.deck_id) {
             let (raw_pk, alias) = current_identity_pair(vault);
             let participants = deck_state
@@ -4024,7 +6115,7 @@ pub async fn join_voice_channel_inner(
         .update_voice_participant(
             &deck.deck_id,
             VoiceParticipant {
-                pubkey: raw_pk,
+                pubkey: raw_pk.clone(),
                 alias,
                 channel: clean_channel.clone(),
                 muted: false,
@@ -4073,6 +6164,7 @@ pub async fn join_voice_channel_inner(
         muted: false,
         deafened: false,
         participants,
+        native_capture_active: false,
     })
 }
 
@@ -4087,12 +6179,13 @@ pub async fn leave_voice_channel_inner(
     }) else {
         return Ok(());
     };
+    deck_state.clear_all_remote_speaking(&app).await;
     let (raw_pk, alias) = current_identity_pair(vault);
     let participants = deck_state
         .update_voice_participant(
             &session.deck_id,
             VoiceParticipant {
-                pubkey: raw_pk,
+                pubkey: raw_pk.clone(),
                 alias,
                 channel: session.channel.clone(),
                 muted: session.muted,
@@ -4165,7 +6258,7 @@ async fn update_voice_flags_inner(
         .update_voice_participant(
             &deck_id,
             VoiceParticipant {
-                pubkey: raw_pk,
+                pubkey: raw_pk.clone(),
                 alias,
                 channel: channel.clone(),
                 muted,
@@ -4175,6 +6268,13 @@ async fn update_voice_flags_inner(
         )
         .await;
     emit_voice_roster(&app, &deck_id, &participants);
+    if deafened {
+        deck_state.clear_all_remote_speaking(&app).await;
+    } else if muted {
+        deck_state
+            .clear_remote_speaking_peer(&deck_id, &raw_pk, &app)
+            .await;
+    }
 
     if let Ok(Some(deck)) = vault.get_deck(&deck_id) {
         if is_host {
@@ -4200,6 +6300,7 @@ async fn update_voice_flags_inner(
         muted,
         deafened,
         participants,
+        native_capture_active: false,
     })
 }
 
@@ -4221,8 +6322,8 @@ pub async fn set_voice_deafen_inner(
     update_voice_flags_inner(None, Some(deafened), vault, deck_state, app).await
 }
 
-pub async fn send_voice_audio_frame_inner(
-    pcm_b64: &str,
+pub async fn send_voice_pcm_bytes(
+    pcm_bytes: &[u8],
     level: u8,
     vault: &Arc<VaultState>,
     deck_state: &Arc<DeckState>,
@@ -4244,18 +6345,24 @@ pub async fn send_voice_audio_frame_inner(
     if muted || deafened {
         return Ok(());
     }
-    let pcm_bytes = B64
-        .decode(pcm_b64.trim())
-        .map_err(|e| format!("Invalid PCM base64 frame: {e}"))?;
     let (raw_pk, _) = current_identity_pair(vault);
     let canon_pk = canonical_ed25519_pubkey(&raw_pk);
+    if !canon_pk.is_empty() {
+        let can_speak = vault
+            .resolve_member_permissions(&deck_id, &canon_pk)
+            .map(|p| p.speak_voice)
+            .unwrap_or(false);
+        if !can_speak {
+            return Ok(());
+        }
+    }
     let datagram = Bytes::from(pack_voice_datagram(
         &key,
         &deck_id,
         &channel,
         &canon_pk,
         level,
-        &pcm_bytes,
+        pcm_bytes,
     )?);
 
     if is_host {
@@ -4286,6 +6393,456 @@ pub async fn send_voice_audio_frame_inner(
         }
     }
     Ok(())
+}
+
+pub async fn send_voice_audio_frame_inner(
+    pcm_b64: &str,
+    level: u8,
+    vault: &Arc<VaultState>,
+    deck_state: &Arc<DeckState>,
+) -> Result<(), String> {
+    let pcm_bytes = B64
+        .decode(pcm_b64.trim())
+        .map_err(|e| format!("Invalid PCM base64 frame: {e}"))?;
+    send_voice_pcm_bytes(&pcm_bytes, level, vault, deck_state).await
+}
+
+pub async fn send_file_over_deck_inner(
+    deck: &VaultDeck,
+    channel: &str,
+    file_path: &std::path::Path,
+    display_name: &str,
+    message_id: Option<&str>,
+    transfer_id_override: Option<&str>,
+    mime_type: Option<&str>,
+    sender_local_path: Option<&str>,
+    vault: &Arc<VaultState>,
+    deck_state: &Arc<DeckState>,
+    tor_client_holder: Option<&TorClientHolder>,
+    app: &AppHandle,
+) -> Result<String, String> {
+    let clean_name = sanitize_download_filename(display_name);
+    let resolved_mime = infer_mime_type(&clean_name, mime_type);
+    let transfer_id = transfer_id_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("ft_{}_{}", now_unix_ms(), random_hex_token(4)));
+    let message_id_str = message_id.unwrap_or("").trim().to_string();
+    let msg_id_opt = if message_id_str.is_empty() {
+        None
+    } else {
+        Some(message_id_str.clone())
+    };
+
+    let emit_tx_error = |err: &str, total_bytes: u64, sent_bytes: u64| {
+        eprintln!(
+            "[FILE TX ERROR] deck={} file={} transfer={} msg={} err={err}",
+            deck.deck_id, clean_name, transfer_id, message_id_str
+        );
+        let _ = app.emit(
+            "file_transfer_progress",
+            FileTransferProgressEvent {
+                transfer_id: transfer_id.clone(),
+                message_id: msg_id_opt.clone(),
+                direction: "tx".to_string(),
+                file_name: clean_name.clone(),
+                transferred_bytes: sent_bytes,
+                total_bytes,
+                status: "error".to_string(),
+                saved_path: None,
+                sha256_verified: false,
+                sha256_hex: None,
+                error: Some(err.to_string()),
+                target_id: deck.deck_id.clone(),
+            },
+        );
+    };
+
+    let meta = tokio::fs::metadata(file_path).await.map_err(|e| {
+        let msg = format!("Cannot read file: {e}");
+        emit_tx_error(&msg, 0, 0);
+        msg
+    })?;
+    let size_bytes = meta.len();
+    if size_bytes > MAX_FILE_TRANSFER_BYTES {
+        let msg = "File exceeds 500 MB hard size limit.".to_string();
+        emit_tx_error(&msg, size_bytes, 0);
+        return Err(msg);
+    }
+
+    // Check Deck-wide setting and member upload permissions BEFORE dialing or local staging
+    let (sender_pubkey, sender_alias) = current_identity_pair(vault);
+    if !sender_pubkey.is_empty() {
+        let can_upload = vault
+            .resolve_member_permissions(&deck.deck_id, &sender_pubkey)
+            .map(|p| p.upload_files)
+            .unwrap_or(false);
+        if !can_upload {
+            let msg = if !deck.allow_file_uploads {
+                "File uploads are disabled in this Deck.".to_string()
+            } else {
+                "DECK_FORBIDDEN: Missing Upload Files permission.".to_string()
+            };
+            emit_tx_error(&msg, size_bytes, 0);
+            return Err(msg);
+        }
+    } else if !deck.allow_file_uploads {
+        let msg = "File uploads are disabled in this Deck.".to_string();
+        emit_tx_error(&msg, size_bytes, 0);
+        return Err(msg);
+    }
+
+    // Stream SHA-256 pre-hash without loading entire file into memory
+    let mut pre_file = tokio::fs::File::open(file_path).await.map_err(|e| {
+        let msg = format!("Failed opening file: {e}");
+        emit_tx_error(&msg, size_bytes, 0);
+        msg
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; FILE_CHUNK_BYTES];
+    loop {
+        let n = pre_file.read(&mut buf).await.map_err(|e| {
+            let msg = format!("File read error: {e}");
+            emit_tx_error(&msg, size_bytes, 0);
+            msg
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let sha256_hex = hex_lower(&hasher.finalize());
+    drop(pre_file);
+
+    // Host-local Deck transfer: never dial our own iroh EndpointId or .onion address.
+    // Save/verify locally, update DB attachment, emit progress + completion, and broadcast frames to peers.
+    if deck_state.is_local_deck_host(deck).await {
+        let dl_dir = app
+            .path()
+            .download_dir()
+            .ok()
+            .unwrap_or_else(std::env::temp_dir);
+        let _ = std::fs::create_dir_all(&dl_dir);
+        let final_path = unique_download_path(&dl_dir, &clean_name);
+        let part_path = final_path.with_extension(format!(
+            "{}.part",
+            final_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("np")
+        ));
+        let mut out_file = tokio::fs::File::create(&part_path).await.map_err(|e| {
+            let msg = format!("Failed creating local file copy: {e}");
+            emit_tx_error(&msg, size_bytes, 0);
+            msg
+        })?;
+        let mut tx_file = tokio::fs::File::open(file_path).await.map_err(|e| {
+            let _ = std::fs::remove_file(&part_path);
+            let msg = format!("Failed reopening file: {e}");
+            emit_tx_error(&msg, size_bytes, 0);
+            msg
+        })?;
+
+        deck_state
+            .broadcast_event(
+                &deck.deck_id,
+                DeckBroadcastEvent::FileOffer {
+                    deck_id: deck.deck_id.clone(),
+                    channel: channel.to_string(),
+                    transfer_id: transfer_id.clone(),
+                    message_id: message_id_str.clone(),
+                    file_name: clean_name.clone(),
+                    size_bytes,
+                    mime_type: resolved_mime.clone(),
+                    sha256_hex: sha256_hex.clone(),
+                    sender_pubkey: sender_pubkey.clone(),
+                    sender_alias: sender_alias.clone(),
+                },
+            )
+            .await;
+
+        let mut verify_hasher = Sha256::new();
+        let mut sent: u64 = 0;
+        let mut seq: u64 = 0;
+        loop {
+            let n = match tx_file.read(&mut buf).await {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    let msg = format!("File read error: {e}");
+                    emit_tx_error(&msg, size_bytes, sent);
+                    return Err(msg);
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            let chunk = &buf[..n];
+            if let Err(e) = out_file.write_all(chunk).await {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                let msg = format!("Local disk write error: {e}");
+                emit_tx_error(&msg, size_bytes, sent);
+                return Err(msg);
+            }
+            verify_hasher.update(chunk);
+            deck_state
+                .broadcast_event(
+                    &deck.deck_id,
+                    DeckBroadcastEvent::FileChunk {
+                        transfer_id: transfer_id.clone(),
+                        seq,
+                        data_b64: B64.encode(chunk),
+                    },
+                )
+                .await;
+            seq += 1;
+            sent += n as u64;
+            let _ = app.emit(
+                "file_transfer_progress",
+                FileTransferProgressEvent {
+                    transfer_id: transfer_id.clone(),
+                    message_id: msg_id_opt.clone(),
+                    direction: "tx".to_string(),
+                    file_name: clean_name.clone(),
+                    transferred_bytes: sent,
+                    total_bytes: size_bytes,
+                    status: "active".to_string(),
+                    saved_path: None,
+                    sha256_verified: false,
+                    sha256_hex: None,
+                    error: None,
+                    target_id: deck.deck_id.clone(),
+                },
+            );
+        }
+
+        let _ = out_file.flush().await;
+        drop(out_file);
+        let actual_sha = hex_lower(&verify_hasher.finalize());
+        if actual_sha != sha256_hex {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            let msg = "SHA-256 verification failed on local host copy.".to_string();
+            emit_tx_error(&msg, size_bytes, sent);
+            return Err(msg);
+        }
+        tokio::fs::rename(&part_path, &final_path)
+            .await
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&part_path);
+                let msg = format!("Failed finalizing local file copy: {e}");
+                emit_tx_error(&msg, size_bytes, sent);
+                msg
+            })?;
+
+        deck_state
+            .broadcast_event(
+                &deck.deck_id,
+                DeckBroadcastEvent::FileComplete {
+                    transfer_id: transfer_id.clone(),
+                    message_id: message_id_str.clone(),
+                },
+            )
+            .await;
+
+        let saved_str = final_path.to_string_lossy().to_string();
+        if !message_id_str.is_empty() {
+            let _ = vault.update_deck_attachment_state(
+                &message_id_str,
+                &deck.deck_id,
+                &transfer_id,
+                Some(&actual_sha),
+                Some(&saved_str),
+            );
+        }
+        let ev = FileTransferProgressEvent {
+            transfer_id,
+            message_id: msg_id_opt,
+            direction: "tx".to_string(),
+            file_name: clean_name,
+            transferred_bytes: sent,
+            total_bytes: size_bytes,
+            status: "completed".to_string(),
+            saved_path: Some(saved_str.clone()),
+            sha256_verified: true,
+            sha256_hex: Some(actual_sha),
+            error: None,
+            target_id: deck.deck_id.clone(),
+        };
+        let _ = app.emit("file_transfer_progress", &ev);
+        let _ = app.emit("file_transfer_complete", &ev);
+        return Ok(saved_str);
+    }
+
+    ensure_live_endpoint_ready(
+        &deck.transport_mode,
+        vault,
+        deck_state,
+        tor_client_holder,
+        Some(app.clone()),
+    )
+    .await
+    .map_err(|e| {
+        let msg = format!("Endpoint initialization failed: {e}");
+        emit_tx_error(&msg, size_bytes, 0);
+        msg
+    })?;
+
+    let (mut send, mut recv) = open_deck_bi_stream(
+        &deck.transport_mode,
+        &deck.host_endpoint_id,
+        deck.host_addr_ticket.as_deref(),
+        deck_state,
+        tor_client_holder,
+    )
+    .await
+    .map_err(|e| {
+        let msg = format!("Could not connect to Deck host: {e}");
+        emit_tx_error(&msg, size_bytes, 0);
+        msg
+    })?;
+
+    write_frame(
+        &mut send,
+        &DeckFrame::FileOffer {
+            deck_id: deck.deck_id.clone(),
+            invite_secret: deck.invite_secret.clone(),
+            transfer_id: transfer_id.clone(),
+            message_id: message_id_str.clone(),
+            channel: channel.to_string(),
+            file_name: clean_name.clone(),
+            size_bytes,
+            mime_type: resolved_mime,
+            sha256_hex: sha256_hex.clone(),
+            sender_pubkey,
+            sender_alias,
+        },
+    )
+    .await
+    .map_err(|e| {
+        let msg = format!("FileOffer send failed: {e}");
+        emit_tx_error(&msg, size_bytes, 0);
+        msg
+    })?;
+
+    let mut tx_file = tokio::fs::File::open(file_path).await.map_err(|e| {
+        let msg = format!("Failed reopening file: {e}");
+        emit_tx_error(&msg, size_bytes, 0);
+        msg
+    })?;
+    let mut sent: u64 = 0;
+    let mut seq: u64 = 0;
+    loop {
+        let n = tx_file.read(&mut buf).await.map_err(|e| {
+            let msg = format!("File read error: {e}");
+            emit_tx_error(&msg, size_bytes, sent);
+            msg
+        })?;
+        if n == 0 {
+            break;
+        }
+        write_frame(
+            &mut send,
+            &DeckFrame::FileChunk {
+                transfer_id: transfer_id.clone(),
+                seq,
+                data_b64: B64.encode(&buf[..n]),
+            },
+        )
+        .await
+        .map_err(|e| {
+            let msg = format!("FileChunk #{seq} send failed: {e}");
+            emit_tx_error(&msg, size_bytes, sent);
+            msg
+        })?;
+        seq += 1;
+        sent += n as u64;
+        let _ = app.emit(
+            "file_transfer_progress",
+            FileTransferProgressEvent {
+                transfer_id: transfer_id.clone(),
+                message_id: msg_id_opt.clone(),
+                direction: "tx".to_string(),
+                file_name: clean_name.clone(),
+                transferred_bytes: sent,
+                total_bytes: size_bytes,
+                status: "active".to_string(),
+                saved_path: None,
+                sha256_verified: false,
+                sha256_hex: None,
+                error: None,
+                target_id: deck.deck_id.clone(),
+            },
+        );
+    }
+
+    write_frame(
+        &mut send,
+        &DeckFrame::FileComplete {
+            transfer_id: transfer_id.clone(),
+            message_id: message_id_str.clone(),
+        },
+    )
+    .await
+    .map_err(|e| {
+        let msg = format!("FileComplete send failed: {e}");
+        emit_tx_error(&msg, size_bytes, sent);
+        msg
+    })?;
+    send.finish_stream().await;
+
+    match read_frame(&mut recv).await {
+        Ok(Some(DeckFrame::FileAck {
+            ok: true,
+            saved_path,
+            ..
+        })) => {
+            let effective_local = sender_local_path
+                .map(str::to_string)
+                .or_else(|| saved_path.clone());
+            if !message_id_str.is_empty() {
+                let _ = vault.update_deck_attachment_state(
+                    &message_id_str,
+                    &deck.deck_id,
+                    &transfer_id,
+                    Some(&sha256_hex),
+                    effective_local.as_deref(),
+                );
+            }
+            let ev = FileTransferProgressEvent {
+                transfer_id,
+                message_id: msg_id_opt,
+                direction: "tx".to_string(),
+                file_name: clean_name,
+                transferred_bytes: sent,
+                total_bytes: size_bytes,
+                status: "completed".to_string(),
+                saved_path: effective_local.clone(),
+                sha256_verified: true,
+                sha256_hex: Some(sha256_hex),
+                error: None,
+                target_id: deck.deck_id.clone(),
+            };
+            let _ = app.emit("file_transfer_progress", &ev);
+            let _ = app.emit("file_transfer_complete", &ev);
+            Ok(effective_local.unwrap_or_default())
+        }
+        Ok(Some(DeckFrame::FileAck { error, .. })) => {
+            let msg = error.unwrap_or_else(|| "Peer rejected file transfer.".to_string());
+            emit_tx_error(&msg, size_bytes, sent);
+            Err(msg)
+        }
+        Ok(other) => {
+            let msg = format!("Unexpected file ack response: {other:?}");
+            emit_tx_error(&msg, size_bytes, sent);
+            Err(msg)
+        }
+        Err(e) => {
+            let msg = format!("Failed reading FileAck: {e}");
+            emit_tx_error(&msg, size_bytes, sent);
+            Err(msg)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4522,5 +7079,251 @@ mod tests {
             .expect_err("ghost deck must reject voice");
         assert!(err.contains("Ghost Decks"));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_sanitize_download_filename_and_collision_path() {
+        assert_eq!(sanitize_download_filename("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_download_filename("my:weird*file?.png"), "my_weird_file_.png");
+        assert_eq!(sanitize_download_filename(""), "file.bin");
+
+        let dir = std::env::temp_dir().join(format!("np_dl_test_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = unique_download_path(&dir, "photo.png");
+        assert_eq!(p1.file_name().unwrap(), "photo.png");
+        std::fs::write(&p1, b"x").unwrap();
+        let p2 = unique_download_path(&dir, "photo.png");
+        assert_eq!(p2.file_name().unwrap(), "photo_1.png");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_remote_speaking_map_transitions_and_expiry() {
+        let mut map = RemoteSpeakingMap::default();
+        let t0 = Instant::now();
+
+        // Below silence threshold -> ignored
+        assert_eq!(map.record_frame("d1", "voice", "abc123", 1, t0), None);
+        assert!(map.is_empty());
+
+        // Non-silent frame transitions false -> true once
+        assert_eq!(map.record_frame("d1", "voice", "abc123", 12, t0), Some(true));
+        // Subsequent frames extend expiry without re-emitting
+        assert_eq!(
+            map.record_frame("d1", "voice", "ed25519_abc123", 15, t0 + Duration::from_millis(200)),
+            None
+        );
+        // Not expired yet at t0 + 400ms because expiry moved to t0 + 600ms
+        assert!(map.collect_expired(t0 + Duration::from_millis(400)).is_empty());
+        // Expired after t0 + 600ms
+        let exp = map.collect_expired(t0 + Duration::from_millis(610));
+        assert_eq!(
+            exp,
+            vec![("d1".to_string(), "voice".to_string(), "ed25519_abc123".to_string())]
+        );
+        assert!(map.is_empty());
+
+        // clear_peer removes matching canonical key immediately
+        assert_eq!(map.record_frame("d1", "voice", "xyz", 10, t0), Some(true));
+        let cleared = map.clear_peer("d1", "ed25519_xyz");
+        assert_eq!(cleared.len(), 1);
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn test_deck_frame_typing_serde_roundtrip() {
+        let frame = DeckFrame::Typing {
+            deck_id: "deck_1".to_string(),
+            invite_secret: "sec".to_string(),
+            channel: "general".to_string(),
+            sender_pubkey: "ed25519_abcd".to_string(),
+            sender_alias: "alice".to_string(),
+            is_typing: true,
+        };
+        let json = serde_json::to_string(&frame).expect("serialize Typing");
+        assert!(json.contains("\"type\":\"Typing\""));
+        let decoded: DeckFrame = serde_json::from_str(&json).expect("deserialize Typing");
+        match decoded {
+            DeckFrame::Typing {
+                deck_id,
+                invite_secret,
+                channel,
+                sender_pubkey,
+                sender_alias,
+                is_typing,
+            } => {
+                assert_eq!(deck_id, "deck_1");
+                assert_eq!(invite_secret, "sec");
+                assert_eq!(channel, "general");
+                assert_eq!(sender_pubkey, "ed25519_abcd");
+                assert_eq!(sender_alias, "alice");
+                assert!(is_typing);
+            }
+            other => panic!("Unexpected frame: {other:?}"),
+        }
+
+        // invite_secret defaults cleanly when omitted by host broadcast
+        let no_secret = r#"{"type":"Typing","deck_id":"d","channel":"c","sender_pubkey":"p","sender_alias":"a","is_typing":false}"#;
+        match serde_json::from_str::<DeckFrame>(no_secret).expect("deserialize without secret") {
+            DeckFrame::Typing {
+                invite_secret,
+                is_typing,
+                ..
+            } => {
+                assert_eq!(invite_secret, "");
+                assert!(!is_typing);
+            }
+            other => panic!("Unexpected frame: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_deck_frame_permissions_snapshot_roundtrip() {
+        let snap = DeckPermissionsSnapshot {
+            deck_id: "deck_p".to_string(),
+            roles: vec![VaultDeckRole {
+                deck_id: "deck_p".to_string(),
+                role_id: "role_dj".to_string(),
+                name: "DJ".to_string(),
+                color: "#10b981".to_string(),
+                position: 30,
+                permissions: DeckPermissions {
+                    connect_voice: true,
+                    speak_voice: true,
+                    ..DeckPermissions::default()
+                },
+            }],
+            member_roles: vec![VaultDeckMemberRole {
+                deck_id: "deck_p".to_string(),
+                pubkey: "ed25519_bob".to_string(),
+                role_id: "role_dj".to_string(),
+            }],
+            overrides: vec![],
+            allow_file_uploads: false,
+            voice_channels: vec!["voice-1".to_string(), "gaming".to_string()],
+        };
+        let frame = DeckFrame::PermissionsSnapshot { snapshot: snap.clone() };
+        let json = serde_json::to_string(&frame).expect("serialize PermissionsSnapshot");
+        assert!(json.contains("\"type\":\"PermissionsSnapshot\""));
+        match serde_json::from_str::<DeckFrame>(&json).expect("deserialize") {
+            DeckFrame::PermissionsSnapshot { snapshot } => assert_eq!(snapshot, snap),
+            other => panic!("Unexpected frame: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_is_local_deck_host_detection() {
+        let state = DeckState::new();
+        *state.endpoint_id.write().await = Some("EP_LOCAL_123".to_string());
+        state
+            .ghost_services
+            .lock()
+            .await
+            .insert("deck_g".to_string(), "abc123def.onion:9876".to_string());
+
+        let base = VaultDeck {
+            deck_id: "deck_t".to_string(),
+            name: "Test".to_string(),
+            host_endpoint_id: "ep_remote".to_string(),
+            invite_secret: "sec".to_string(),
+            is_host: false,
+            channels: vec!["general".to_string()],
+            created_at: 0,
+            transport_mode: "live".to_string(),
+            host_addr_ticket: None,
+            description: String::new(),
+            allow_file_uploads: true,
+            voice_channels: vec!["voice-1".to_string()],
+        };
+
+        // Explicit is_host flag
+        let mut host_deck = base.clone();
+        host_deck.is_host = true;
+        assert!(state.is_local_deck_host(&host_deck).await);
+
+        // Live EndpointId match (case-insensitive)
+        let mut self_live = base.clone();
+        self_live.host_endpoint_id = "ep_local_123".to_string();
+        assert!(state.is_local_deck_host(&self_live).await);
+
+        // Live non-match
+        assert!(!state.is_local_deck_host(&base).await);
+
+        // Ghost .onion match (with scheme/port normalization)
+        let mut self_ghost = base.clone();
+        self_ghost.transport_mode = "ghost".to_string();
+        self_ghost.host_endpoint_id = "nullpoint://alice@ABC123DEF.onion:9876".to_string();
+        assert!(state.is_local_deck_host(&self_ghost).await);
+
+        // Ghost non-match
+        let mut remote_ghost = self_ghost;
+        remote_ghost.host_endpoint_id = "other999.onion:9876".to_string();
+        assert!(!state.is_local_deck_host(&remote_ghost).await);
+    }
+
+    #[test]
+    fn test_infer_mime_type_and_file_frame_message_id_compat() {
+        assert_eq!(infer_mime_type("photo.PNG", None), "image/png");
+        assert_eq!(infer_mime_type("clip.mp4", None), "video/mp4");
+        assert_eq!(infer_mime_type("report.pdf", None), "application/pdf");
+        assert_eq!(infer_mime_type("notes.txt", None), "text/plain");
+        assert_eq!(infer_mime_type("archive.bin", None), "application/octet-stream");
+        assert_eq!(
+            infer_mime_type("upload.bin", Some("image/webp")),
+            "image/webp"
+        );
+
+        let offer = DeckFrame::FileOffer {
+            deck_id: "d1".to_string(),
+            invite_secret: "s1".to_string(),
+            transfer_id: "ft_1".to_string(),
+            message_id: "dmsg_1".to_string(),
+            channel: "general".to_string(),
+            file_name: "a.png".to_string(),
+            size_bytes: 123,
+            mime_type: "image/png".to_string(),
+            sha256_hex: "deadbeef".to_string(),
+            sender_pubkey: "ed25519_a".to_string(),
+            sender_alias: "alice".to_string(),
+        };
+        let json = serde_json::to_string(&offer).expect("serialize FileOffer");
+        match serde_json::from_str::<DeckFrame>(&json).expect("deserialize FileOffer") {
+            DeckFrame::FileOffer {
+                message_id,
+                mime_type,
+                ..
+            } => {
+                assert_eq!(message_id, "dmsg_1");
+                assert_eq!(mime_type, "image/png");
+            }
+            other => panic!("Unexpected frame: {other:?}"),
+        }
+
+        // Legacy FileComplete / FileAck without message_id still deserialize
+        let legacy_complete = r#"{"type":"FileComplete","transfer_id":"ft_old"}"#;
+        match serde_json::from_str::<DeckFrame>(legacy_complete).expect("legacy complete") {
+            DeckFrame::FileComplete {
+                transfer_id,
+                message_id,
+            } => {
+                assert_eq!(transfer_id, "ft_old");
+                assert_eq!(message_id, "");
+            }
+            other => panic!("Unexpected frame: {other:?}"),
+        }
+        let legacy_ack = r#"{"type":"FileAck","transfer_id":"ft_old","ok":true}"#;
+        match serde_json::from_str::<DeckFrame>(legacy_ack).expect("legacy ack") {
+            DeckFrame::FileAck {
+                transfer_id,
+                message_id,
+                ok,
+                ..
+            } => {
+                assert_eq!(transfer_id, "ft_old");
+                assert_eq!(message_id, "");
+                assert!(ok);
+            }
+            other => panic!("Unexpected frame: {other:?}"),
+        }
     }
 }

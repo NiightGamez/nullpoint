@@ -2,7 +2,7 @@
   <img src="public/nullpoint-icon.png" alt="NullPoint Emblem" width="128" height="128" />
   <h1>NullPoint</h1>
   <p><strong>Zero-server, metadata-resistant P2P communication platform powered by embedded Tor v3 (<code>arti</code>), <code>iroh</code> QUIC, and a local Argon2id + ChaCha20-Poly1305 cryptographic vault.</strong></p>
-  <p><em>Current Release: v0.2.2 • License: AGPL-3.0-or-later</em></p>
+  <p><em>Current Release: v0.2.4 • License: AGPL-3.0-or-later</em></p>
 </div>
 
 ---
@@ -46,12 +46,16 @@ NullPoint is a cross-platform (**Linux & Windows**) decentralized chat, communit
 ### Dual-Mode Decentralized Decks & E2EE Voice
 - **Ghost Decks (Tor v3, Text-Only):** Dedicated per-Deck `RunningOnionService` with `ipt_mgr`/`publisher` monitoring, 60s circuit join budget, automatic transient-error retries, and hard voice blocking.
 - **Live Decks (`iroh` QUIC P2P + E2EE Voice):** Direct `iroh` v1 QUIC streams with `?addr=` endpoint tickets, **Zero-DNS Strict Mode**, and low-latency **E2EE voice channels** (`join_voice_channel`, `leave_voice_channel`, `set_voice_mute`, `set_voice_deafen`) streaming `BLAKE3` + `ChaCha20-Poly1305` encrypted 16 kHz mono PCM16 datagrams with live speaking indicators and mute/deafen controls.
+- **Custom Roles, Granular Permissions & Multi-Voice Channels:** Custom colored roles, multi-role OR merging, per-member `Allow` / `Deny` / `Inherit` overrides, Deck-wide **Allow File Uploads** switch, and multiple named voice channels per Live Deck (Ghost Decks remain strictly text-only).
+- **Native Audio & Live Presence:** Cross-platform native `cpal` mic/output enumeration & capture (VAD / Push-to-Talk), active speaking indicators, and ephemeral typing indicators (zero persistence).
+- **Discord-style Message Attachments (up to 500 MB):** Chunked P2P file transfers with SHA-256 verification, `Ctrl+V` / drag-and-drop staging with optional captions, inline image/video previews & lightbox, Open / Show in Folder actions, host-local/self-DM loopback handling, and privacy-gated external media embeds for Ghost Decks / Zero-DNS mode.
 - **Signed Moderation & Rich Chat:** Host-enforced roles, timeouts, kicks, persistent `banned_pubkeys`, quote replies (`reply_to_id`), emoji reactions (`deck_reactions`), 500-message ring buffer + 7-day TTL pruning, and Tor-only OpenGraph link previews.
 - **Headless Daemon Mode (`--headless`):** Run standalone CLI/VPS Deck hosts (`--create-deck <name> [--ghost]`) without a GUI window.
 
 ### Desktop Experience & Diagnostics
 - **System Tray & Autostart:** Native tray icon backed by `app.default_window_icon()`, close-to-tray persistence so Tor hidden services stay online, `--minimized` startup flag, and OS login autostart toggle (`tauri-plugin-autostart`).
 - **Obsidian Telemetry UI & Icon Set:** Original SVG emblem (`src-tauri/icons/app-icon.svg`) rasterized across desktop, Windows, macOS, Android, iOS, and tray icons; inline SVG branding in the Sign-In header and top telemetry bar; native notifications with DND/keyword filters; verified `[DEV]` badge pinning; and `PORT` env + ephemeral UDP port fallback (`bind_udp_with_fallback`).
+- **UI & Polish:** Unified 6-tab Settings Hub, offline Web Audio notification presets, responsive window sizing (`min 820×560`), hover quick reactions, slash commands (`/shrug`, `/tableflip`, `/coinflip`, `/roll`, `/me`), and `Ctrl+K` quick switcher.
 
 ---
 
@@ -65,7 +69,7 @@ NullPoint is a cross-platform (**Linux & Windows**) decentralized chat, communit
 
 ## Roadmap
 
-- [ ] **Encrypted Media & File Attachments:** Chunked E2EE image/file transfer over Tor (DMs/Ghost Decks) and `iroh` QUIC (Live Decks) with explicit download consent and EXIF stripping.
+- [x] **Encrypted Media & File Attachments:** Chunked E2EE/SHA-256-verified image/video/file attachments (up to 500 MB) attached directly to messages over Tor DMs and Decks with inline previews and Open / Show in Folder actions *(automatic EXIF stripping planned in a follow-up)*.
 - [ ] **Video & Screen Sharing (Live Decks):** Opt-in E2EE camera and hardware-accelerated screen sharing over authenticated Live Deck QUIC sessions.
 - [ ] **Revocable Device Subkeys:** Delegated per-device signing keys so linked devices can be individually revoked without rotating your root Ed25519 identity.
 - [ ] **Federated Friend Blind Mailboxes:** Distributed offline caching across mutually trusted accepted friends when no shared Deck host is online.
@@ -76,8 +80,8 @@ NullPoint is a cross-platform (**Linux & Windows**) decentralized chat, communit
 
 ## Tech Stack
 
-- **Desktop & Runtime:** Tauri v2 (`tauri`, `tauri-plugin-autostart`, `tauri-plugin-notification`)
-- **Backend & Networking:** Rust (Edition 2024), Tokio, `arti-client` `0.47` (Tor v3), `tor-hsservice` / `tor-hscrypto`, `iroh` `1` (QUIC P2P + datagrams), `tokio-rustls`, `bytes`
+- **Desktop & Runtime:** Tauri v2 (`tauri` with `tray-icon` & `protocol-asset`, `tauri-plugin-autostart`, `tauri-plugin-notification`)
+- **Backend & Networking:** Rust (Edition 2024), Tokio, `arti-client` `0.47` (Tor v3), `tor-hsservice` / `tor-hscrypto`, `iroh` `1` (QUIC P2P + datagrams), `cpal` (native audio), `tokio-rustls`, `bytes`
 - **Cryptography & Storage:** `ed25519-dalek`, `x25519-dalek`, `blake3`, `argon2`, `chacha20poly1305`, `bip39`, `zeroize`, `rusqlite` `0.36` (bundled SQLite), `keyring`
 - **Frontend:** React 19, TypeScript, Tailwind CSS v4, Vite, `qrcode.react`, Web Audio API
 

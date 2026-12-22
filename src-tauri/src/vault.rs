@@ -58,6 +58,33 @@ pub struct VaultMailboxEnvelope {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MessageAttachment {
+    pub transfer_id: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub mime_type: String,
+    #[serde(default)]
+    pub sha256_hex: String,
+    #[serde(default)]
+    pub local_path: Option<String>,
+}
+
+pub fn parse_attachments_json(raw: &str) -> Vec<MessageAttachment> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "[]" {
+        return Vec::new();
+    }
+    serde_json::from_str::<Vec<MessageAttachment>>(trimmed).unwrap_or_default()
+}
+
+pub fn serialize_attachments_json(list: &[MessageAttachment]) -> String {
+    if list.is_empty() {
+        return "[]".to_string();
+    }
+    serde_json::to_string(list).unwrap_or_else(|_| "[]".to_string())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VaultMessage {
     pub id: String,
     pub peer_pubkey: String,
@@ -69,12 +96,22 @@ pub struct VaultMessage {
     pub reply_to_id: Option<String>,
     #[serde(default)]
     pub embed_json: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<MessageAttachment>,
 }
 
 #[derive(Debug, Clone)]
 pub struct QueuedOutboxItem {
     pub message: VaultMessage,
     pub onion_address: Option<String>,
+}
+
+fn default_true_vault() -> bool {
+    true
+}
+
+fn default_voice_channels() -> Vec<String> {
+    vec!["voice-1".to_string()]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -91,6 +128,10 @@ pub struct VaultDeck {
     pub host_addr_ticket: Option<String>,
     #[serde(default)]
     pub description: String,
+    #[serde(default = "default_true_vault")]
+    pub allow_file_uploads: bool,
+    #[serde(default = "default_voice_channels")]
+    pub voice_channels: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -111,6 +152,8 @@ pub struct VaultDeckMessage {
     pub reply_to_id: Option<String>,
     #[serde(default)]
     pub embed_json: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<MessageAttachment>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -145,6 +188,155 @@ pub fn role_rank(role: &str) -> u8 {
 
 pub fn is_valid_deck_role(role: &str) -> bool {
     matches!(role, "owner" | "admin" | "mod" | "member")
+}
+
+pub fn is_builtin_role_id(role_id: &str) -> bool {
+    matches!(role_id.trim(), "owner" | "admin" | "mod" | "member")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct DeckPermissions {
+    pub send_messages: bool,
+    pub upload_files: bool,
+    pub manage_messages: bool,
+    pub kick_members: bool,
+    pub ban_members: bool,
+    pub timeout_members: bool,
+    pub manage_channels: bool,
+    pub manage_roles: bool,
+    pub connect_voice: bool,
+    pub speak_voice: bool,
+}
+
+impl DeckPermissions {
+    pub fn all() -> Self {
+        Self {
+            send_messages: true,
+            upload_files: true,
+            manage_messages: true,
+            kick_members: true,
+            ban_members: true,
+            timeout_members: true,
+            manage_channels: true,
+            manage_roles: true,
+            connect_voice: true,
+            speak_voice: true,
+        }
+    }
+
+    pub fn default_mod() -> Self {
+        Self {
+            send_messages: true,
+            upload_files: true,
+            manage_messages: true,
+            kick_members: true,
+            ban_members: false,
+            timeout_members: true,
+            manage_channels: false,
+            manage_roles: false,
+            connect_voice: true,
+            speak_voice: true,
+        }
+    }
+
+    pub fn default_member() -> Self {
+        Self {
+            send_messages: true,
+            upload_files: true,
+            manage_messages: false,
+            kick_members: false,
+            ban_members: false,
+            timeout_members: false,
+            manage_channels: false,
+            manage_roles: false,
+            connect_voice: true,
+            speak_voice: true,
+        }
+    }
+
+    pub fn merge_or(&mut self, other: &Self) {
+        self.send_messages |= other.send_messages;
+        self.upload_files |= other.upload_files;
+        self.manage_messages |= other.manage_messages;
+        self.kick_members |= other.kick_members;
+        self.ban_members |= other.ban_members;
+        self.timeout_members |= other.timeout_members;
+        self.manage_channels |= other.manage_channels;
+        self.manage_roles |= other.manage_roles;
+        self.connect_voice |= other.connect_voice;
+        self.speak_voice |= other.speak_voice;
+    }
+
+    pub fn apply_overrides(&mut self, allow: &Self, deny: &Self) {
+        // Apply explicit allows first, then explicit denies (deny beats allow for this user).
+        self.merge_or(allow);
+        if deny.send_messages {
+            self.send_messages = false;
+        }
+        if deny.upload_files {
+            self.upload_files = false;
+        }
+        if deny.manage_messages {
+            self.manage_messages = false;
+        }
+        if deny.kick_members {
+            self.kick_members = false;
+        }
+        if deny.ban_members {
+            self.ban_members = false;
+        }
+        if deny.timeout_members {
+            self.timeout_members = false;
+        }
+        if deny.manage_channels {
+            self.manage_channels = false;
+        }
+        if deny.manage_roles {
+            self.manage_roles = false;
+        }
+        if deny.connect_voice {
+            self.connect_voice = false;
+        }
+        if deny.speak_voice {
+            self.speak_voice = false;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VaultDeckRole {
+    pub deck_id: String,
+    pub role_id: String,
+    pub name: String,
+    pub color: String,
+    pub position: i64,
+    pub permissions: DeckPermissions,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VaultDeckMemberRole {
+    pub deck_id: String,
+    pub pubkey: String,
+    pub role_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VaultDeckMemberOverride {
+    pub deck_id: String,
+    pub pubkey: String,
+    pub allow: DeckPermissions,
+    pub deny: DeckPermissions,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeckPermissionsSnapshot {
+    pub deck_id: String,
+    pub roles: Vec<VaultDeckRole>,
+    pub member_roles: Vec<VaultDeckMemberRole>,
+    pub overrides: Vec<VaultDeckMemberOverride>,
+    pub allow_file_uploads: bool,
+    pub voice_channels: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -639,7 +831,8 @@ impl VaultState {
                 sender_pubkey TEXT NOT NULL,
                 content TEXT NOT NULL,
                 timestamp INTEGER NOT NULL,
-                status TEXT NOT NULL CHECK (status IN ('sent', 'queued', 'delivered', 'received'))
+                status TEXT NOT NULL CHECK (status IN ('sent', 'queued', 'delivered', 'received')),
+                attachments_json TEXT NOT NULL DEFAULT '[]'
             );
 
             CREATE INDEX IF NOT EXISTS idx_messages_peer_ts
@@ -658,7 +851,34 @@ impl VaultState {
                 created_at INTEGER NOT NULL,
                 transport_mode TEXT NOT NULL DEFAULT 'live',
                 host_addr_ticket TEXT,
-                description TEXT NOT NULL DEFAULT ''
+                description TEXT NOT NULL DEFAULT '',
+                allow_file_uploads INTEGER NOT NULL DEFAULT 1,
+                voice_channels_json TEXT NOT NULL DEFAULT '[\"voice-1\"]'
+            );
+
+            CREATE TABLE IF NOT EXISTS deck_roles (
+                deck_id TEXT NOT NULL,
+                role_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                color TEXT NOT NULL DEFAULT '#38bdf8',
+                position INTEGER NOT NULL DEFAULT 0,
+                permissions_json TEXT NOT NULL,
+                PRIMARY KEY (deck_id, role_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS deck_member_roles (
+                deck_id TEXT NOT NULL,
+                pubkey TEXT NOT NULL,
+                role_id TEXT NOT NULL,
+                PRIMARY KEY (deck_id, pubkey, role_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS deck_member_overrides (
+                deck_id TEXT NOT NULL,
+                pubkey TEXT NOT NULL,
+                allow_json TEXT NOT NULL DEFAULT '{}',
+                deny_json TEXT NOT NULL DEFAULT '{}',
+                PRIMARY KEY (deck_id, pubkey)
             );
 
             CREATE TABLE IF NOT EXISTS deck_messages (
@@ -670,7 +890,8 @@ impl VaultState {
                 content TEXT NOT NULL,
                 timestamp INTEGER NOT NULL,
                 reply_to_id TEXT,
-                embed_json TEXT
+                embed_json TEXT,
+                attachments_json TEXT NOT NULL DEFAULT '[]'
             );
 
             CREATE INDEX IF NOT EXISTS idx_deck_messages_lookup
@@ -734,11 +955,15 @@ impl VaultState {
             ("contacts", "status", "TEXT NOT NULL DEFAULT 'accepted'"),
             ("messages", "reply_to_id", "TEXT"),
             ("messages", "embed_json", "TEXT"),
+            ("messages", "attachments_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("deck_messages", "reply_to_id", "TEXT"),
             ("deck_messages", "embed_json", "TEXT"),
+            ("deck_messages", "attachments_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("decks", "transport_mode", "TEXT NOT NULL DEFAULT 'live'"),
             ("decks", "host_addr_ticket", "TEXT"),
             ("decks", "description", "TEXT NOT NULL DEFAULT ''"),
+            ("decks", "allow_file_uploads", "INTEGER NOT NULL DEFAULT 1"),
+            ("decks", "voice_channels_json", "TEXT NOT NULL DEFAULT '[\"voice-1\"]'"),
         ] {
             if !table_has_column(&conn, table, col)? {
                 conn.execute(
@@ -1146,7 +1371,17 @@ impl VaultState {
         timestamp: i64,
         status: &str,
     ) -> Result<VaultMessage, String> {
-        self.save_message_rich(id, peer_pubkey, sender_pubkey, content, timestamp, status, None, None)
+        self.save_message_rich(
+            id,
+            peer_pubkey,
+            sender_pubkey,
+            content,
+            timestamp,
+            status,
+            None,
+            None,
+            &[],
+        )
     }
 
     pub fn save_message_rich(
@@ -1159,6 +1394,7 @@ impl VaultState {
         status: &str,
         reply_to_id: Option<&str>,
         embed_json: Option<&str>,
+        attachments: &[MessageAttachment],
     ) -> Result<VaultMessage, String> {
         if !is_valid_message_status(status) {
             return Err(format!("Invalid message status: {status}"));
@@ -1168,11 +1404,12 @@ impl VaultState {
         if clean_id.is_empty() || clean_peer.is_empty() {
             return Err("Message id and peer_pubkey cannot be empty.".to_string());
         }
+        let att_json = serialize_attachments_json(attachments);
 
         let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
         conn.execute(
-            "INSERT OR IGNORE INTO messages (id, peer_pubkey, sender_pubkey, content, timestamp, status, reply_to_id, embed_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT OR IGNORE INTO messages (id, peer_pubkey, sender_pubkey, content, timestamp, status, reply_to_id, embed_json, attachments_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 clean_id,
                 clean_peer,
@@ -1181,16 +1418,18 @@ impl VaultState {
                 timestamp,
                 status,
                 reply_to_id,
-                embed_json
+                embed_json,
+                att_json
             ],
         )
         .map_err(|e| format!("Failed to save message: {e}"))?;
 
         conn.query_row(
-            "SELECT id, peer_pubkey, sender_pubkey, content, timestamp, status, reply_to_id, embed_json
+            "SELECT id, peer_pubkey, sender_pubkey, content, timestamp, status, reply_to_id, embed_json, attachments_json
              FROM messages WHERE id = ?1",
             params![clean_id],
             |r| {
+                let raw_att: String = r.get::<_, Option<String>>(8)?.unwrap_or_else(|| "[]".to_string());
                 Ok(VaultMessage {
                     id: r.get(0)?,
                     peer_pubkey: r.get(1)?,
@@ -1200,10 +1439,60 @@ impl VaultState {
                     status: r.get(5)?,
                     reply_to_id: r.get(6)?,
                     embed_json: r.get(7)?,
+                    attachments: parse_attachments_json(&raw_att),
                 })
             },
         )
         .map_err(|e| format!("Failed to reload saved message: {e}"))
+    }
+
+    pub fn update_dm_attachment_state(
+        &self,
+        message_id: &str,
+        transfer_id: &str,
+        sha256_hex: Option<&str>,
+        local_path: Option<&str>,
+    ) -> Result<bool, String> {
+        let clean_mid = message_id.trim();
+        let clean_tid = transfer_id.trim();
+        if clean_mid.is_empty() || clean_tid.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        let raw_opt: Option<String> = conn
+            .query_row(
+                "SELECT attachments_json FROM messages WHERE id = ?1",
+                params![clean_mid],
+                |r| r.get(0),
+            )
+            .ok();
+        let Some(raw) = raw_opt else {
+            return Ok(false);
+        };
+        let mut atts = parse_attachments_json(&raw);
+        let mut changed = false;
+        for att in &mut atts {
+            if att.transfer_id == clean_tid {
+                if let Some(sha) = sha256_hex.filter(|s| !s.trim().is_empty()) {
+                    att.sha256_hex = sha.trim().to_ascii_lowercase();
+                    changed = true;
+                }
+                if let Some(path) = local_path.filter(|s| !s.trim().is_empty()) {
+                    att.local_path = Some(path.to_string());
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return Ok(false);
+        }
+        let updated_json = serialize_attachments_json(&atts);
+        conn.execute(
+            "UPDATE messages SET attachments_json = ?1 WHERE id = ?2",
+            params![updated_json, clean_mid],
+        )
+        .map_err(|e| format!("Failed to update DM attachment state: {e}"))?;
+        Ok(true)
     }
 
     pub fn load_messages(&self, peer_pubkey: &str, limit: u32) -> Result<Vec<VaultMessage>, String> {
@@ -1214,9 +1503,9 @@ impl VaultState {
         let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, peer_pubkey, sender_pubkey, content, timestamp, status, reply_to_id, embed_json
+                "SELECT id, peer_pubkey, sender_pubkey, content, timestamp, status, reply_to_id, embed_json, attachments_json
                  FROM (
-                     SELECT id, peer_pubkey, sender_pubkey, content, timestamp, status, reply_to_id, embed_json, rowid
+                     SELECT id, peer_pubkey, sender_pubkey, content, timestamp, status, reply_to_id, embed_json, attachments_json, rowid
                      FROM messages
                      WHERE peer_pubkey = ?1
                      ORDER BY timestamp DESC, rowid DESC
@@ -1228,6 +1517,7 @@ impl VaultState {
 
         let rows = stmt
             .query_map(params![peer_pubkey.trim(), capped], |r| {
+                let raw_att: String = r.get::<_, Option<String>>(8)?.unwrap_or_else(|| "[]".to_string());
                 Ok(VaultMessage {
                     id: r.get(0)?,
                     peer_pubkey: r.get(1)?,
@@ -1237,6 +1527,7 @@ impl VaultState {
                     status: r.get(5)?,
                     reply_to_id: r.get(6)?,
                     embed_json: r.get(7)?,
+                    attachments: parse_attachments_json(&raw_att),
                 })
             })
             .map_err(|e| format!("Failed to query messages: {e}"))?;
@@ -1266,7 +1557,7 @@ impl VaultState {
         let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
         let mut stmt = conn
             .prepare(
-                "SELECT m.id, m.peer_pubkey, m.sender_pubkey, m.content, m.timestamp, m.status, m.reply_to_id, m.embed_json, c.onion_address
+                "SELECT m.id, m.peer_pubkey, m.sender_pubkey, m.content, m.timestamp, m.status, m.reply_to_id, m.embed_json, m.attachments_json, c.onion_address
                  FROM messages m
                  LEFT JOIN contacts c
                    ON c.pubkey = m.peer_pubkey
@@ -1279,6 +1570,7 @@ impl VaultState {
 
         let rows = stmt
             .query_map([], |r| {
+                let raw_att: String = r.get::<_, Option<String>>(8)?.unwrap_or_else(|| "[]".to_string());
                 Ok(QueuedOutboxItem {
                     message: VaultMessage {
                         id: r.get(0)?,
@@ -1289,8 +1581,9 @@ impl VaultState {
                         status: r.get(5)?,
                         reply_to_id: r.get(6)?,
                         embed_json: r.get(7)?,
+                        attachments: parse_attachments_json(&raw_att),
                     },
-                    onion_address: r.get(8)?,
+                    onion_address: r.get(9)?,
                 })
             })
             .map_err(|e| format!("Failed to query queued outbox: {e}"))?;
@@ -1302,7 +1595,7 @@ impl VaultState {
         Ok(items)
     }
 
-    fn normalize_channel_slug(ch: &str) -> String {
+    pub fn normalize_channel_slug(ch: &str) -> String {
         ch.trim()
             .to_lowercase()
             .chars()
@@ -1330,6 +1623,15 @@ impl VaultState {
         } else {
             "live".to_string()
         };
+        let allow_file_uploads = r.get::<_, Option<i64>>(10)?.unwrap_or(1) != 0;
+        let vc_raw: String = r
+            .get::<_, Option<String>>(11)?
+            .unwrap_or_else(|| "[\"voice-1\"]".to_string());
+        let mut voice_channels: Vec<String> = serde_json::from_str(&vc_raw)
+            .unwrap_or_else(|_| vec!["voice-1".to_string()]);
+        if transport_mode == "ghost" {
+            voice_channels.clear();
+        }
         Ok(VaultDeck {
             deck_id: r.get(0)?,
             name: r.get(1)?,
@@ -1341,6 +1643,8 @@ impl VaultState {
             transport_mode,
             host_addr_ticket: r.get(8)?,
             description: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
+            allow_file_uploads,
+            voice_channels,
         })
     }
 
@@ -1528,12 +1832,19 @@ impl VaultState {
 
         let channels_json = serde_json::to_string(&norm_channels)
             .map_err(|e| format!("Channel JSON serialize error: {e}"))?;
+        let default_vcs: Vec<String> = if clean_mode == "ghost" {
+            Vec::new()
+        } else {
+            vec!["voice-1".to_string()]
+        };
+        let voice_channels_json = serde_json::to_string(&default_vcs)
+            .map_err(|e| format!("Voice channel JSON serialize error: {e}"))?;
         let now = now_unix_secs();
 
         let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
         conn.execute(
-            "INSERT INTO decks (deck_id, name, host_endpoint_id, invite_secret, is_host, channels_json, created_at, transport_mode)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO decks (deck_id, name, host_endpoint_id, invite_secret, is_host, channels_json, created_at, transport_mode, allow_file_uploads, voice_channels_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9)
              ON CONFLICT(deck_id) DO UPDATE SET
                  name = excluded.name,
                  host_endpoint_id = excluded.host_endpoint_id,
@@ -1548,13 +1859,16 @@ impl VaultState {
                 if is_host { 1i64 } else { 0i64 },
                 channels_json,
                 now,
-                clean_mode
+                clean_mode,
+                voice_channels_json
             ],
         )
         .map_err(|e| format!("Failed to save deck: {e}"))?;
 
+        Self::seed_default_roles_with_conn(&conn, clean_id)?;
+
         conn.query_row(
-            "SELECT deck_id, name, host_endpoint_id, invite_secret, is_host, channels_json, created_at, transport_mode, host_addr_ticket, description
+            "SELECT deck_id, name, host_endpoint_id, invite_secret, is_host, channels_json, created_at, transport_mode, host_addr_ticket, description, allow_file_uploads, voice_channels_json
              FROM decks WHERE deck_id = ?1",
             params![clean_id],
             Self::deck_from_row,
@@ -1605,7 +1919,7 @@ impl VaultState {
         let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
         let mut stmt = conn
             .prepare(
-                "SELECT deck_id, name, host_endpoint_id, invite_secret, is_host, channels_json, created_at, transport_mode, host_addr_ticket, description
+                "SELECT deck_id, name, host_endpoint_id, invite_secret, is_host, channels_json, created_at, transport_mode, host_addr_ticket, description, allow_file_uploads, voice_channels_json
                  FROM decks ORDER BY created_at ASC, rowid ASC",
             )
             .map_err(|e| format!("Failed to prepare load_decks: {e}"))?;
@@ -1624,7 +1938,7 @@ impl VaultState {
     pub fn get_deck(&self, deck_id: &str) -> Result<Option<VaultDeck>, String> {
         let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
         conn.query_row(
-            "SELECT deck_id, name, host_endpoint_id, invite_secret, is_host, channels_json, created_at, transport_mode, host_addr_ticket, description
+            "SELECT deck_id, name, host_endpoint_id, invite_secret, is_host, channels_json, created_at, transport_mode, host_addr_ticket, description, allow_file_uploads, voice_channels_json
              FROM decks WHERE deck_id = ?1",
             params![deck_id.trim()],
             Self::deck_from_row,
@@ -1683,6 +1997,9 @@ impl VaultState {
         for sql in [
             "DELETE FROM deck_reactions WHERE deck_id = ?1",
             "DELETE FROM deck_messages WHERE deck_id = ?1",
+            "DELETE FROM deck_member_roles WHERE deck_id = ?1",
+            "DELETE FROM deck_member_overrides WHERE deck_id = ?1",
+            "DELETE FROM deck_roles WHERE deck_id = ?1",
             "DELETE FROM deck_members WHERE deck_id = ?1",
             "DELETE FROM banned_pubkeys WHERE deck_id = ?1",
             "DELETE FROM deck_mailbox WHERE deck_id = ?1",
@@ -1735,12 +2052,13 @@ impl VaultState {
 
         const SEVEN_DAYS_MS: i64 = 7 * 24 * 60 * 60 * 1000;
         let cutoff_ms = now_ms.saturating_sub(SEVEN_DAYS_MS);
+        let att_json = serialize_attachments_json(&msg.attachments);
 
         let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
         conn.execute(
             "INSERT OR IGNORE INTO deck_messages
-             (id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             (id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json, attachments_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 clean_id,
                 clean_deck,
@@ -1751,6 +2069,7 @@ impl VaultState {
                 msg.timestamp,
                 msg.reply_to_id.as_deref(),
                 msg.embed_json.as_deref(),
+                att_json,
             ],
         )
         .map_err(|e| format!("Failed to save deck message: {e}"))?;
@@ -1795,7 +2114,83 @@ impl VaultState {
             timestamp: msg.timestamp,
             reply_to_id: msg.reply_to_id.clone(),
             embed_json: msg.embed_json.clone(),
+            attachments: msg.attachments.clone(),
         })
+    }
+
+    pub fn update_deck_attachment_state(
+        &self,
+        message_id: &str,
+        deck_id: &str,
+        transfer_id: &str,
+        sha256_hex: Option<&str>,
+        local_path: Option<&str>,
+    ) -> Result<bool, String> {
+        let clean_mid = message_id.trim();
+        let clean_did = deck_id.trim();
+        let clean_tid = transfer_id.trim();
+        if clean_mid.is_empty() || clean_did.is_empty() || clean_tid.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        let raw_opt: Option<String> = conn
+            .query_row(
+                "SELECT attachments_json FROM deck_messages WHERE id = ?1 AND deck_id = ?2",
+                params![clean_mid, clean_did],
+                |r| r.get(0),
+            )
+            .ok();
+        let Some(raw) = raw_opt else {
+            return Ok(false);
+        };
+        let mut atts = parse_attachments_json(&raw);
+        let mut changed = false;
+        for att in &mut atts {
+            if att.transfer_id == clean_tid {
+                if let Some(sha) = sha256_hex.filter(|s| !s.trim().is_empty()) {
+                    att.sha256_hex = sha.trim().to_ascii_lowercase();
+                    changed = true;
+                }
+                if let Some(path) = local_path.filter(|s| !s.trim().is_empty()) {
+                    att.local_path = Some(path.to_string());
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return Ok(false);
+        }
+        let updated_json = serialize_attachments_json(&atts);
+        conn.execute(
+            "UPDATE deck_messages SET attachments_json = ?1 WHERE id = ?2 AND deck_id = ?3",
+            params![updated_json, clean_mid, clean_did],
+        )
+        .map_err(|e| format!("Failed to update deck attachment state: {e}"))?;
+        Ok(true)
+    }
+
+    pub fn has_deck_attachment_saved(
+        &self,
+        message_id: &str,
+        deck_id: &str,
+        transfer_id: &str,
+    ) -> bool {
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        let raw_opt: Option<String> = conn
+            .query_row(
+                "SELECT attachments_json FROM deck_messages WHERE id = ?1 AND deck_id = ?2",
+                params![message_id.trim(), deck_id.trim()],
+                |r| r.get(0),
+            )
+            .ok();
+        let Some(raw) = raw_opt else {
+            return false;
+        };
+        parse_attachments_json(&raw)
+            .iter()
+            .any(|a| a.transfer_id == transfer_id.trim() && a.local_path.as_deref().map(|p| !p.is_empty()).unwrap_or(false))
     }
 
     pub fn load_deck_messages(
@@ -1812,9 +2207,9 @@ impl VaultState {
         let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json
+                "SELECT id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json, attachments_json
                  FROM (
-                     SELECT id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json, rowid
+                     SELECT id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json, attachments_json, rowid
                      FROM deck_messages
                      WHERE deck_id = ?1 AND channel = ?2
                      ORDER BY timestamp DESC, rowid DESC
@@ -1826,6 +2221,7 @@ impl VaultState {
 
         let rows = stmt
             .query_map(params![deck_id.trim(), clean_channel, capped], |r| {
+                let raw_att: String = r.get::<_, Option<String>>(9)?.unwrap_or_else(|| "[]".to_string());
                 Ok(VaultDeckMessage {
                     id: r.get(0)?,
                     deck_id: r.get(1)?,
@@ -1836,6 +2232,7 @@ impl VaultState {
                     timestamp: r.get(6)?,
                     reply_to_id: r.get(7)?,
                     embed_json: r.get(8)?,
+                    attachments: parse_attachments_json(&raw_att),
                 })
             })
             .map_err(|e| format!("Failed to query deck messages: {e}"))?;
@@ -1860,9 +2257,9 @@ impl VaultState {
         let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json
+                "SELECT id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json, attachments_json
                  FROM (
-                     SELECT id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json, rowid
+                     SELECT id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json, attachments_json, rowid
                      FROM deck_messages
                      WHERE deck_id = ?1 AND timestamp > ?2
                      ORDER BY timestamp DESC, rowid DESC
@@ -1874,6 +2271,7 @@ impl VaultState {
 
         let rows = stmt
             .query_map(params![deck_id.trim(), since_ts, capped], |r| {
+                let raw_att: String = r.get::<_, Option<String>>(9)?.unwrap_or_else(|| "[]".to_string());
                 Ok(VaultDeckMessage {
                     id: r.get(0)?,
                     deck_id: r.get(1)?,
@@ -1884,6 +2282,7 @@ impl VaultState {
                     timestamp: r.get(6)?,
                     reply_to_id: r.get(7)?,
                     embed_json: r.get(8)?,
+                    attachments: parse_attachments_json(&raw_att),
                 })
             })
             .map_err(|e| format!("Failed to query sync deck messages: {e}"))?;
@@ -2138,6 +2537,635 @@ impl VaultState {
         Ok(())
     }
 
+    // ---------------------------------------------------------------------
+    // Custom Roles, Granular Permissions, Overrides & Voice Channels
+    // ---------------------------------------------------------------------
+
+    fn sanitize_role_color(raw: &str) -> String {
+        let t = raw.trim();
+        if t.len() == 7 && t.starts_with('#') && t[1..].chars().all(|c| c.is_ascii_hexdigit()) {
+            t.to_ascii_lowercase()
+        } else {
+            "#38bdf8".to_string()
+        }
+    }
+
+    fn seed_default_roles_with_conn(conn: &Connection, deck_id: &str) -> Result<(), String> {
+        let defaults: [(&str, &str, &str, i64, DeckPermissions); 4] = [
+            ("owner", "Owner", "#f59e0b", 100, DeckPermissions::all()),
+            ("admin", "Admin", "#38bdf8", 80, DeckPermissions::all()),
+            ("mod", "Moderator", "#a78bfa", 50, DeckPermissions::default_mod()),
+            ("member", "@everyone", "#94a3b8", 0, DeckPermissions::default_member()),
+        ];
+        for (role_id, name, color, pos, perms) in defaults {
+            let perms_json = serde_json::to_string(&perms)
+                .map_err(|e| format!("Failed serializing default role perms: {e}"))?;
+            conn.execute(
+                "INSERT OR IGNORE INTO deck_roles (deck_id, role_id, name, color, position, permissions_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![deck_id, role_id, name, color, pos, perms_json],
+            )
+            .map_err(|e| format!("Failed seeding default role {role_id}: {e}"))?;
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn ensure_default_roles(&self, deck_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        Self::seed_default_roles_with_conn(&conn, deck_id.trim())
+    }
+
+    fn query_deck_roles_with_conn(
+        conn: &Connection,
+        deck_id: &str,
+    ) -> Result<Vec<VaultDeckRole>, String> {
+        Self::seed_default_roles_with_conn(conn, deck_id)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT deck_id, role_id, name, color, position, permissions_json
+                 FROM deck_roles WHERE deck_id = ?1
+                 ORDER BY position DESC, name ASC",
+            )
+            .map_err(|e| format!("Failed preparing load_deck_roles: {e}"))?;
+        let rows = stmt
+            .query_map(params![deck_id], |r| {
+                let perms_raw: String = r.get(5)?;
+                let permissions: DeckPermissions =
+                    serde_json::from_str(&perms_raw).unwrap_or_default();
+                Ok(VaultDeckRole {
+                    deck_id: r.get(0)?,
+                    role_id: r.get(1)?,
+                    name: r.get(2)?,
+                    color: r.get(3)?,
+                    position: r.get(4)?,
+                    permissions,
+                })
+            })
+            .map_err(|e| format!("Failed querying deck_roles: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    fn query_deck_member_roles_with_conn(
+        conn: &Connection,
+        deck_id: &str,
+    ) -> Result<Vec<VaultDeckMemberRole>, String> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT deck_id, pubkey, role_id FROM deck_member_roles
+                 WHERE deck_id = ?1 ORDER BY pubkey ASC, role_id ASC",
+            )
+            .map_err(|e| format!("Failed preparing deck_member_roles: {e}"))?;
+        let rows = stmt
+            .query_map(params![deck_id], |r| {
+                Ok(VaultDeckMemberRole {
+                    deck_id: r.get(0)?,
+                    pubkey: r.get(1)?,
+                    role_id: r.get(2)?,
+                })
+            })
+            .map_err(|e| format!("Failed querying deck_member_roles: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    fn query_deck_member_overrides_with_conn(
+        conn: &Connection,
+        deck_id: &str,
+    ) -> Result<Vec<VaultDeckMemberOverride>, String> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT deck_id, pubkey, allow_json, deny_json FROM deck_member_overrides
+                 WHERE deck_id = ?1 ORDER BY pubkey ASC",
+            )
+            .map_err(|e| format!("Failed preparing deck_member_overrides: {e}"))?;
+        let rows = stmt
+            .query_map(params![deck_id], |r| {
+                let allow_raw: String = r.get(2)?;
+                let deny_raw: String = r.get(3)?;
+                Ok(VaultDeckMemberOverride {
+                    deck_id: r.get(0)?,
+                    pubkey: r.get(1)?,
+                    allow: serde_json::from_str(&allow_raw).unwrap_or_default(),
+                    deny: serde_json::from_str(&deny_raw).unwrap_or_default(),
+                })
+            })
+            .map_err(|e| format!("Failed querying deck_member_overrides: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    fn resolve_member_permissions_with_conn(
+        conn: &Connection,
+        deck_id: &str,
+        pubkey: &str,
+    ) -> Result<DeckPermissions, String> {
+        let clean_deck = deck_id.trim();
+        let canon_pk = canonical_ed25519_pubkey(pubkey);
+        Self::seed_default_roles_with_conn(conn, clean_deck)?;
+
+        let allow_file_uploads: bool = conn
+            .query_row(
+                "SELECT COALESCE(allow_file_uploads, 1) FROM decks WHERE deck_id = ?1",
+                params![clean_deck],
+                |r| Ok(r.get::<_, i64>(0)? != 0),
+            )
+            .optional()
+            .map_err(|e| format!("Failed checking allow_file_uploads: {e}"))?
+            .unwrap_or(true);
+
+        let member_opt = Self::query_single_member_with_conn(conn, clean_deck, &canon_pk)?;
+        // 1. Owner always has all permissions (bypasses denies and global toggles).
+        if let Some(ref mem) = member_opt {
+            if mem.role == "owner" {
+                return Ok(DeckPermissions::all());
+            }
+            if mem.banned {
+                return Ok(DeckPermissions::default());
+            }
+        }
+
+        let roles = Self::query_deck_roles_with_conn(conn, clean_deck)?;
+        let role_map: std::collections::HashMap<&str, &VaultDeckRole> =
+            roles.iter().map(|r| (r.role_id.as_str(), r)).collect();
+
+        // 2. Start with @everyone / 'member' base role permissions.
+        let mut perms = role_map
+            .get("member")
+            .map(|r| r.permissions.clone())
+            .unwrap_or_else(DeckPermissions::default_member);
+
+        // 3. OR together legacy role row (if admin/mod) and all assigned custom roles.
+        if let Some(ref mem) = member_opt {
+            if mem.role != "member" {
+                if let Some(legacy_role) = role_map.get(mem.role.as_str()) {
+                    perms.merge_or(&legacy_role.permissions);
+                }
+            }
+        }
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT role_id FROM deck_member_roles WHERE deck_id = ?1 AND (pubkey = ?2 OR pubkey = ?3)",
+            )
+            .map_err(|e| format!("Failed preparing member role lookup: {e}"))?;
+        let assigned_rows = stmt
+            .query_map(params![clean_deck, &canon_pk, pubkey.trim()], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("Failed querying member roles: {e}"))?;
+        for row in assigned_rows {
+            if let Ok(rid) = row {
+                if let Some(r) = role_map.get(rid.as_str()) {
+                    perms.merge_or(&r.permissions);
+                }
+            }
+        }
+
+        // 4. Apply per-user allow and deny overrides (deny beats allow for that user).
+        let override_opt: Option<(String, String)> = conn
+            .query_row(
+                "SELECT allow_json, deny_json FROM deck_member_overrides
+                 WHERE deck_id = ?1 AND (pubkey = ?2 OR pubkey = ?3)",
+                params![clean_deck, &canon_pk, pubkey.trim()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("Failed querying member override: {e}"))?;
+        if let Some((allow_raw, deny_raw)) = override_opt {
+            let allow: DeckPermissions = serde_json::from_str(&allow_raw).unwrap_or_default();
+            let deny: DeckPermissions = serde_json::from_str(&deny_raw).unwrap_or_default();
+            perms.apply_overrides(&allow, &deny);
+        }
+
+        // 5. Enforce Deck-wide allow_file_uploads == false on all non-owners.
+        if !allow_file_uploads {
+            perms.upload_files = false;
+        }
+
+        Ok(perms)
+    }
+
+    pub fn resolve_member_permissions(
+        &self,
+        deck_id: &str,
+        pubkey: &str,
+    ) -> Result<DeckPermissions, String> {
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        Self::resolve_member_permissions_with_conn(&conn, deck_id, pubkey)
+    }
+
+    #[allow(dead_code)]
+    pub fn load_deck_roles(&self, deck_id: &str) -> Result<Vec<VaultDeckRole>, String> {
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        Self::query_deck_roles_with_conn(&conn, deck_id.trim())
+    }
+
+    pub fn create_deck_role(
+        &self,
+        deck_id: &str,
+        name: &str,
+        color: &str,
+        position: i64,
+        permissions: &DeckPermissions,
+    ) -> Result<VaultDeckRole, String> {
+        let clean_deck = deck_id.trim();
+        let clean_name = name.trim();
+        if clean_name.is_empty() {
+            return Err("Role name cannot be empty.".to_string());
+        }
+        let clean_color = Self::sanitize_role_color(color);
+        let role_id = format!("role_{}", rand::random::<u32>());
+        let perms_json = serde_json::to_string(permissions)
+            .map_err(|e| format!("Failed serializing role permissions: {e}"))?;
+
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        Self::seed_default_roles_with_conn(&conn, clean_deck)?;
+        conn.execute(
+            "INSERT INTO deck_roles (deck_id, role_id, name, color, position, permissions_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![clean_deck, &role_id, clean_name, &clean_color, position, perms_json],
+        )
+        .map_err(|e| format!("Failed creating role: {e}"))?;
+
+        Ok(VaultDeckRole {
+            deck_id: clean_deck.to_string(),
+            role_id,
+            name: clean_name.to_string(),
+            color: clean_color,
+            position,
+            permissions: permissions.clone(),
+        })
+    }
+
+    pub fn update_deck_role(
+        &self,
+        deck_id: &str,
+        role_id: &str,
+        name: &str,
+        color: &str,
+        position: i64,
+        permissions: &DeckPermissions,
+    ) -> Result<VaultDeckRole, String> {
+        let clean_deck = deck_id.trim();
+        let clean_role = role_id.trim();
+        let clean_name = name.trim();
+        if clean_name.is_empty() {
+            return Err("Role name cannot be empty.".to_string());
+        }
+        let clean_color = Self::sanitize_role_color(color);
+        let effective_perms = if clean_role == "owner" {
+            DeckPermissions::all()
+        } else {
+            permissions.clone()
+        };
+        let perms_json = serde_json::to_string(&effective_perms)
+            .map_err(|e| format!("Failed serializing role permissions: {e}"))?;
+
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        Self::seed_default_roles_with_conn(&conn, clean_deck)?;
+        let changed = conn
+            .execute(
+                "UPDATE deck_roles SET name = ?3, color = ?4, position = ?5, permissions_json = ?6
+                 WHERE deck_id = ?1 AND role_id = ?2",
+                params![clean_deck, clean_role, clean_name, &clean_color, position, perms_json],
+            )
+            .map_err(|e| format!("Failed updating role: {e}"))?;
+        if changed == 0 {
+            return Err(format!("Role not found: {clean_role}"));
+        }
+        Ok(VaultDeckRole {
+            deck_id: clean_deck.to_string(),
+            role_id: clean_role.to_string(),
+            name: clean_name.to_string(),
+            color: clean_color,
+            position,
+            permissions: effective_perms,
+        })
+    }
+
+    pub fn delete_deck_role(&self, deck_id: &str, role_id: &str) -> Result<(), String> {
+        let clean_deck = deck_id.trim();
+        let clean_role = role_id.trim();
+        if is_builtin_role_id(clean_role) {
+            return Err("Built-in roles (owner, admin, mod, member) cannot be deleted.".to_string());
+        }
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        conn.execute(
+            "DELETE FROM deck_member_roles WHERE deck_id = ?1 AND role_id = ?2",
+            params![clean_deck, clean_role],
+        )
+        .map_err(|e| format!("Failed clearing role assignments: {e}"))?;
+        conn.execute(
+            "DELETE FROM deck_roles WHERE deck_id = ?1 AND role_id = ?2",
+            params![clean_deck, clean_role],
+        )
+        .map_err(|e| format!("Failed deleting role: {e}"))?;
+        Ok(())
+    }
+
+    pub fn assign_member_role(
+        &self,
+        deck_id: &str,
+        pubkey: &str,
+        role_id: &str,
+        assigned: bool,
+    ) -> Result<Vec<VaultDeckMemberRole>, String> {
+        let clean_deck = deck_id.trim();
+        let canon_pk = canonical_ed25519_pubkey(pubkey);
+        let clean_role = role_id.trim();
+        if canon_pk.is_empty() || clean_role.is_empty() {
+            return Err("pubkey and role_id are required.".to_string());
+        }
+        if clean_role == "owner" {
+            return Err("Cannot manually assign or remove the 'owner' role.".to_string());
+        }
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        Self::seed_default_roles_with_conn(&conn, clean_deck)?;
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM deck_roles WHERE deck_id = ?1 AND role_id = ?2",
+                params![clean_deck, clean_role],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("Failed verifying role exists: {e}"))?;
+        if exists == 0 {
+            return Err(format!("Role not found: {clean_role}"));
+        }
+        if assigned {
+            conn.execute(
+                "INSERT OR IGNORE INTO deck_member_roles (deck_id, pubkey, role_id)
+                 VALUES (?1, ?2, ?3)",
+                params![clean_deck, &canon_pk, clean_role],
+            )
+            .map_err(|e| format!("Failed assigning role: {e}"))?;
+        } else {
+            conn.execute(
+                "DELETE FROM deck_member_roles WHERE deck_id = ?1 AND (pubkey = ?2 OR pubkey = ?3) AND role_id = ?4",
+                params![clean_deck, &canon_pk, pubkey.trim(), clean_role],
+            )
+            .map_err(|e| format!("Failed removing role: {e}"))?;
+        }
+        Self::query_deck_member_roles_with_conn(&conn, clean_deck)
+    }
+
+    pub fn set_member_override(
+        &self,
+        deck_id: &str,
+        pubkey: &str,
+        allow: &DeckPermissions,
+        deny: &DeckPermissions,
+    ) -> Result<Vec<VaultDeckMemberOverride>, String> {
+        let clean_deck = deck_id.trim();
+        let canon_pk = canonical_ed25519_pubkey(pubkey);
+        if canon_pk.is_empty() {
+            return Err("pubkey is required.".to_string());
+        }
+        let empty = DeckPermissions::default();
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        if allow == &empty && deny == &empty {
+            conn.execute(
+                "DELETE FROM deck_member_overrides WHERE deck_id = ?1 AND (pubkey = ?2 OR pubkey = ?3)",
+                params![clean_deck, &canon_pk, pubkey.trim()],
+            )
+            .map_err(|e| format!("Failed clearing member override: {e}"))?;
+        } else {
+            let allow_json = serde_json::to_string(allow)
+                .map_err(|e| format!("Failed serializing allow override: {e}"))?;
+            let deny_json = serde_json::to_string(deny)
+                .map_err(|e| format!("Failed serializing deny override: {e}"))?;
+            conn.execute(
+                "INSERT INTO deck_member_overrides (deck_id, pubkey, allow_json, deny_json)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(deck_id, pubkey) DO UPDATE SET
+                     allow_json = excluded.allow_json,
+                     deny_json = excluded.deny_json",
+                params![clean_deck, &canon_pk, allow_json, deny_json],
+            )
+            .map_err(|e| format!("Failed saving member override: {e}"))?;
+        }
+        Self::query_deck_member_overrides_with_conn(&conn, clean_deck)
+    }
+
+    pub fn update_deck_settings(
+        &self,
+        deck_id: &str,
+        name: &str,
+        description: &str,
+        allow_file_uploads: bool,
+    ) -> Result<VaultDeck, String> {
+        let clean_name = name.trim();
+        if clean_name.is_empty() {
+            return Err("Deck name cannot be empty.".to_string());
+        }
+        {
+            let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+            let changed = conn
+                .execute(
+                    "UPDATE decks SET name = ?2, description = ?3, allow_file_uploads = ?4 WHERE deck_id = ?1",
+                    params![
+                        deck_id.trim(),
+                        clean_name,
+                        description.trim(),
+                        if allow_file_uploads { 1i64 } else { 0i64 }
+                    ],
+                )
+                .map_err(|e| format!("Failed updating deck settings: {e}"))?;
+            if changed == 0 {
+                return Err(format!("Deck not found: {deck_id}"));
+            }
+        }
+        self.get_deck(deck_id)?
+            .ok_or_else(|| format!("Deck not found: {deck_id}"))
+    }
+
+    pub fn add_deck_voice_channel(
+        &self,
+        deck_id: &str,
+        channel: &str,
+    ) -> Result<VaultDeck, String> {
+        let deck = self
+            .get_deck(deck_id)?
+            .ok_or_else(|| format!("Deck not found: {deck_id}"))?;
+        if deck.transport_mode != "live" {
+            return Err("Voice channels are strictly disabled on Ghost Decks.".to_string());
+        }
+        let slug = Self::normalize_channel_slug(channel);
+        if slug.is_empty() {
+            return Err("Voice channel name cannot be empty.".to_string());
+        }
+        let mut vcs = deck.voice_channels;
+        if !vcs.contains(&slug) {
+            vcs.push(slug);
+        }
+        let vc_json = serde_json::to_string(&vcs)
+            .map_err(|e| format!("Voice channel JSON error: {e}"))?;
+        {
+            let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+            conn.execute(
+                "UPDATE decks SET voice_channels_json = ?2 WHERE deck_id = ?1",
+                params![deck.deck_id, vc_json],
+            )
+            .map_err(|e| format!("Failed saving voice channel: {e}"))?;
+        }
+        self.get_deck(deck_id)?
+            .ok_or_else(|| format!("Deck not found: {deck_id}"))
+    }
+
+    pub fn delete_deck_voice_channel(
+        &self,
+        deck_id: &str,
+        channel: &str,
+    ) -> Result<VaultDeck, String> {
+        let deck = self
+            .get_deck(deck_id)?
+            .ok_or_else(|| format!("Deck not found: {deck_id}"))?;
+        if deck.transport_mode != "live" {
+            return Err("Voice channels are strictly disabled on Ghost Decks.".to_string());
+        }
+        let slug = Self::normalize_channel_slug(channel);
+        let mut vcs = deck.voice_channels;
+        vcs.retain(|c| c != &slug);
+        if vcs.is_empty() {
+            return Err("A Live Deck must keep at least one voice channel.".to_string());
+        }
+        let vc_json = serde_json::to_string(&vcs)
+            .map_err(|e| format!("Voice channel JSON error: {e}"))?;
+        {
+            let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+            conn.execute(
+                "UPDATE decks SET voice_channels_json = ?2 WHERE deck_id = ?1",
+                params![deck.deck_id, vc_json],
+            )
+            .map_err(|e| format!("Failed removing voice channel: {e}"))?;
+        }
+        self.get_deck(deck_id)?
+            .ok_or_else(|| format!("Deck not found: {deck_id}"))
+    }
+
+    pub fn load_permissions_snapshot(
+        &self,
+        deck_id: &str,
+    ) -> Result<DeckPermissionsSnapshot, String> {
+        let clean_deck = deck_id.trim();
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        let (allow_file_uploads, voice_channels): (bool, Vec<String>) = conn
+            .query_row(
+                "SELECT COALESCE(allow_file_uploads, 1), COALESCE(voice_channels_json, '[\"voice-1\"]'), transport_mode
+                 FROM decks WHERE deck_id = ?1",
+                params![clean_deck],
+                |r| {
+                    let allow = r.get::<_, i64>(0)? != 0;
+                    let raw_vc: String = r.get(1)?;
+                    let mode: String = r.get(2)?;
+                    let mut vcs: Vec<String> = serde_json::from_str(&raw_vc)
+                        .unwrap_or_else(|_| vec!["voice-1".to_string()]);
+                    if mode.eq_ignore_ascii_case("ghost") {
+                        vcs.clear();
+                    }
+                    Ok((allow, vcs))
+                },
+            )
+            .optional()
+            .map_err(|e| format!("Failed loading deck settings for snapshot: {e}"))?
+            .ok_or_else(|| format!("Deck not found: {clean_deck}"))?;
+        let roles = Self::query_deck_roles_with_conn(&conn, clean_deck)?;
+        let member_roles = Self::query_deck_member_roles_with_conn(&conn, clean_deck)?;
+        let overrides = Self::query_deck_member_overrides_with_conn(&conn, clean_deck)?;
+        Ok(DeckPermissionsSnapshot {
+            deck_id: clean_deck.to_string(),
+            roles,
+            member_roles,
+            overrides,
+            allow_file_uploads,
+            voice_channels,
+        })
+    }
+
+    pub fn apply_permissions_snapshot(
+        &self,
+        snapshot: &DeckPermissionsSnapshot,
+    ) -> Result<(), String> {
+        let clean_deck = snapshot.deck_id.trim();
+        let mut conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Permissions snapshot tx error: {e}"))?;
+
+        tx.execute("DELETE FROM deck_roles WHERE deck_id = ?1", params![clean_deck])
+            .map_err(|e| format!("Failed clearing deck_roles: {e}"))?;
+        for r in &snapshot.roles {
+            let perms_json = serde_json::to_string(&r.permissions)
+                .map_err(|e| format!("Failed serializing role perms: {e}"))?;
+            tx.execute(
+                "INSERT OR REPLACE INTO deck_roles (deck_id, role_id, name, color, position, permissions_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![clean_deck, &r.role_id, &r.name, &r.color, r.position, perms_json],
+            )
+            .map_err(|e| format!("Failed inserting role: {e}"))?;
+        }
+        if snapshot.roles.is_empty() {
+            Self::seed_default_roles_with_conn(&tx, clean_deck)?;
+        }
+
+        tx.execute(
+            "DELETE FROM deck_member_roles WHERE deck_id = ?1",
+            params![clean_deck],
+        )
+        .map_err(|e| format!("Failed clearing deck_member_roles: {e}"))?;
+        for mr in &snapshot.member_roles {
+            tx.execute(
+                "INSERT OR IGNORE INTO deck_member_roles (deck_id, pubkey, role_id)
+                 VALUES (?1, ?2, ?3)",
+                params![clean_deck, canonical_ed25519_pubkey(&mr.pubkey), &mr.role_id],
+            )
+            .map_err(|e| format!("Failed inserting member role: {e}"))?;
+        }
+
+        tx.execute(
+            "DELETE FROM deck_member_overrides WHERE deck_id = ?1",
+            params![clean_deck],
+        )
+        .map_err(|e| format!("Failed clearing deck_member_overrides: {e}"))?;
+        for ov in &snapshot.overrides {
+            let allow_json = serde_json::to_string(&ov.allow)
+                .map_err(|e| format!("Failed serializing allow override: {e}"))?;
+            let deny_json = serde_json::to_string(&ov.deny)
+                .map_err(|e| format!("Failed serializing deny override: {e}"))?;
+            tx.execute(
+                "INSERT OR REPLACE INTO deck_member_overrides (deck_id, pubkey, allow_json, deny_json)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![clean_deck, canonical_ed25519_pubkey(&ov.pubkey), allow_json, deny_json],
+            )
+            .map_err(|e| format!("Failed inserting member override: {e}"))?;
+        }
+
+        let vc_json = serde_json::to_string(&snapshot.voice_channels)
+            .map_err(|e| format!("Voice channel JSON error: {e}"))?;
+        tx.execute(
+            "UPDATE decks SET allow_file_uploads = ?2, voice_channels_json = CASE WHEN transport_mode = 'ghost' THEN '[]' ELSE ?3 END
+             WHERE deck_id = ?1",
+            params![
+                clean_deck,
+                if snapshot.allow_file_uploads { 1i64 } else { 0i64 },
+                vc_json
+            ],
+        )
+        .map_err(|e| format!("Failed updating deck settings from snapshot: {e}"))?;
+
+        tx.commit()
+            .map_err(|e| format!("Permissions snapshot commit error: {e}"))?;
+        Ok(())
+    }
+
     pub fn set_member_role(
         &self,
         deck_id: &str,
@@ -2201,8 +3229,18 @@ impl VaultState {
         let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
         let actor = Self::query_single_member_with_conn(&conn, clean_deck, clean_actor)?
             .ok_or_else(|| "Actor is not a member of this Deck.".to_string())?;
-        if actor.banned || !matches!(actor.role.as_str(), "owner" | "admin" | "mod") {
-            return Err("Only 'owner', 'admin', or 'mod' can moderate members.".to_string());
+        if actor.banned {
+            return Err("Banned members cannot moderate.".to_string());
+        }
+        let perms = Self::resolve_member_permissions_with_conn(&conn, clean_deck, clean_actor)?;
+        let allowed = match action {
+            "kick" => perms.kick_members,
+            "ban" | "unban" => perms.ban_members,
+            "timeout" => perms.timeout_members,
+            _ => false,
+        };
+        if !allowed {
+            return Err(format!("Insufficient permissions to {action} members."));
         }
 
         let target_opt = Self::query_single_member_with_conn(&conn, clean_deck, clean_target)?;
@@ -2292,9 +3330,8 @@ impl VaultState {
         };
 
         if sender_pubkey != clean_actor {
-            let actor = Self::query_single_member_with_conn(&conn, clean_deck, clean_actor)?
-                .ok_or_else(|| "Only message authors or moderators can delete messages.".to_string())?;
-            if actor.banned || !matches!(actor.role.as_str(), "owner" | "admin" | "mod") {
+            let perms = Self::resolve_member_permissions_with_conn(&conn, clean_deck, clean_actor)?;
+            if !perms.manage_messages {
                 return Err("Insufficient permissions to delete another member's message.".to_string());
             }
         }
@@ -2558,12 +3595,13 @@ impl VaultState {
 
         let mut msg_stmt = conn
             .prepare(
-                "SELECT id, peer_pubkey, sender_pubkey, content, timestamp, status, reply_to_id, embed_json
+                "SELECT id, peer_pubkey, sender_pubkey, content, timestamp, status, reply_to_id, embed_json, attachments_json
                  FROM messages ORDER BY timestamp ASC, rowid ASC",
             )
             .map_err(|e| format!("Export messages prepare error: {e}"))?;
         let messages = msg_stmt
             .query_map([], |r| {
+                let raw_att: String = r.get::<_, Option<String>>(8)?.unwrap_or_else(|| "[]".to_string());
                 Ok(VaultMessage {
                     id: r.get(0)?,
                     peer_pubkey: r.get(1)?,
@@ -2573,6 +3611,7 @@ impl VaultState {
                     status: r.get(5)?,
                     reply_to_id: r.get(6)?,
                     embed_json: r.get(7)?,
+                    attachments: parse_attachments_json(&raw_att),
                 })
             })
             .map_err(|e| format!("Export messages query error: {e}"))?
@@ -2581,12 +3620,13 @@ impl VaultState {
 
         let mut dm_stmt = conn
             .prepare(
-                "SELECT id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json
+                "SELECT id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json, attachments_json
                  FROM deck_messages ORDER BY timestamp ASC, rowid ASC",
             )
             .map_err(|e| format!("Export deck_messages prepare error: {e}"))?;
         let deck_messages = dm_stmt
             .query_map([], |r| {
+                let raw_att: String = r.get::<_, Option<String>>(9)?.unwrap_or_else(|| "[]".to_string());
                 Ok(VaultDeckMessage {
                     id: r.get(0)?,
                     deck_id: r.get(1)?,
@@ -2597,6 +3637,7 @@ impl VaultState {
                     timestamp: r.get(6)?,
                     reply_to_id: r.get(7)?,
                     embed_json: r.get(8)?,
+                    attachments: parse_attachments_json(&raw_att),
                 })
             })
             .map_err(|e| format!("Export deck_messages query error: {e}"))?
@@ -2724,9 +3765,10 @@ impl VaultState {
                 if !is_valid_message_status(&m.status) {
                     continue;
                 }
+                let att_json = serialize_attachments_json(&m.attachments);
                 tx.execute(
-                    "INSERT OR REPLACE INTO messages (id, peer_pubkey, sender_pubkey, content, timestamp, status, reply_to_id, embed_json)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    "INSERT OR REPLACE INTO messages (id, peer_pubkey, sender_pubkey, content, timestamp, status, reply_to_id, embed_json, attachments_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                     params![
                         m.id,
                         m.peer_pubkey,
@@ -2735,7 +3777,8 @@ impl VaultState {
                         m.timestamp,
                         m.status,
                         m.reply_to_id,
-                        m.embed_json
+                        m.embed_json,
+                        att_json
                     ],
                 )
                 .map_err(|e| format!("Import message error: {e}"))?;
@@ -2765,9 +3808,10 @@ impl VaultState {
             }
 
             for dm in &bundle.deck_messages {
+                let att_json = serialize_attachments_json(&dm.attachments);
                 tx.execute(
-                    "INSERT OR REPLACE INTO deck_messages (id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    "INSERT OR REPLACE INTO deck_messages (id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json, attachments_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                     params![
                         dm.id,
                         dm.deck_id,
@@ -2777,7 +3821,8 @@ impl VaultState {
                         dm.content,
                         dm.timestamp,
                         dm.reply_to_id,
-                        dm.embed_json
+                        dm.embed_json,
+                        att_json
                     ],
                 )
                 .map_err(|e| format!("Import deck_message error: {e}"))?;
@@ -3032,6 +4077,7 @@ mod tests {
                     timestamp: base_now_ms - eight_days_ms,
                     reply_to_id: None,
                     embed_json: None,
+                    attachments: vec![],
                 },
                 base_now_ms,
             )
@@ -3051,6 +4097,7 @@ mod tests {
                         timestamp: base_now_ms + i,
                         reply_to_id: None,
                         embed_json: None,
+                        attachments: vec![],
                     },
                     base_now_ms + i,
                 )
@@ -3077,6 +4124,7 @@ mod tests {
                     timestamp: base_now_ms + 600,
                     reply_to_id: None,
                     embed_json: None,
+                    attachments: vec![],
                 },
                 base_now_ms + 600,
             )
@@ -3244,6 +4292,7 @@ mod tests {
                     timestamp: base_ms,
                     reply_to_id: None,
                     embed_json: Some(embed.to_string()),
+                    attachments: vec![],
                 },
                 base_ms,
             )
@@ -3262,6 +4311,7 @@ mod tests {
                     timestamp: base_ms + 1,
                     reply_to_id: Some("rm_1".to_string()),
                     embed_json: None,
+                    attachments: vec![],
                 },
                 base_ms + 1,
             )
@@ -3295,6 +4345,7 @@ mod tests {
                         timestamp: base_ms + 10 + i,
                         reply_to_id: None,
                         embed_json: None,
+                        attachments: vec![],
                     },
                     base_ms + 10 + i,
                 )
@@ -3324,6 +4375,7 @@ mod tests {
                 "queued",
                 Some("dm_orig"),
                 Some(embed),
+                &[],
             )
             .expect("save rich dm");
         assert_eq!(dm.reply_to_id.as_deref(), Some("dm_orig"));
@@ -3599,6 +4651,7 @@ mod tests {
             timestamp: now_unix_ms(),
             reply_to_id: None,
             embed_json: None,
+            attachments: vec![],
         })
         .expect("save deck msg");
         src.set_privacy_settings(false).expect("set privacy");
@@ -3625,5 +4678,329 @@ mod tests {
 
         let _ = std::fs::remove_file(src_path);
         let _ = std::fs::remove_file(dst_path);
+    }
+
+    #[test]
+    fn test_custom_role_crud_and_builtin_delete_guard() {
+        let path = temp_vault_path("custom_role_crud");
+        let vault = VaultState::new(path.clone()).expect("open vault");
+        vault
+            .save_deck("d_roles", "Role Deck", "ep", "sec", true, &["general".to_string()], "live")
+            .expect("save deck");
+
+        let seeded = vault.load_deck_roles("d_roles").expect("load seeded roles");
+        assert_eq!(seeded.len(), 4);
+        assert!(vault.delete_deck_role("d_roles", "owner").is_err());
+        assert!(vault.delete_deck_role("d_roles", "member").is_err());
+
+        let dj_perms = DeckPermissions {
+            connect_voice: true,
+            speak_voice: true,
+            ..DeckPermissions::default()
+        };
+        let dj = vault
+            .create_deck_role("d_roles", "DJ", "#10b981", 25, &dj_perms)
+            .expect("create custom role");
+        assert_eq!(dj.color, "#10b981");
+
+        let updated = vault
+            .update_deck_role(
+                "d_roles",
+                &dj.role_id,
+                "Head DJ",
+                "#22c55e",
+                30,
+                &DeckPermissions {
+                    manage_messages: true,
+                    ..dj_perms
+                },
+            )
+            .expect("update custom role");
+        assert_eq!(updated.name, "Head DJ");
+        assert!(updated.permissions.manage_messages);
+
+        vault.delete_deck_role("d_roles", &dj.role_id).expect("delete custom role");
+        assert_eq!(vault.load_deck_roles("d_roles").unwrap().len(), 4);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_multi_role_permission_or_merging() {
+        let path = temp_vault_path("multi_role_or");
+        let vault = VaultState::new(path.clone()).expect("open vault");
+        vault
+            .save_deck("d_or", "Merge Deck", "ep", "sec", true, &["general".to_string()], "live")
+            .expect("save deck");
+        vault
+            .upsert_deck_member("d_or", "ed25519_bob", "bob", "member")
+            .expect("add bob");
+
+        // Strip default member perms so we test pure OR merging
+        vault
+            .update_deck_role("d_or", "member", "@everyone", "#94a3b8", 0, &DeckPermissions::default())
+            .expect("strip member perms");
+
+        let r1 = vault
+            .create_deck_role(
+                "d_or",
+                "Speaker",
+                "#38bdf8",
+                10,
+                &DeckPermissions {
+                    connect_voice: true,
+                    speak_voice: true,
+                    ..DeckPermissions::default()
+                },
+            )
+            .unwrap();
+        let r2 = vault
+            .create_deck_role(
+                "d_or",
+                "Janitor",
+                "#a78bfa",
+                20,
+                &DeckPermissions {
+                    manage_messages: true,
+                    send_messages: true,
+                    ..DeckPermissions::default()
+                },
+            )
+            .unwrap();
+
+        vault.assign_member_role("d_or", "ed25519_bob", &r1.role_id, true).unwrap();
+        vault.assign_member_role("d_or", "ed25519_bob", &r2.role_id, true).unwrap();
+
+        let resolved = vault.resolve_member_permissions("d_or", "ed25519_bob").unwrap();
+        assert!(resolved.connect_voice);
+        assert!(resolved.speak_voice);
+        assert!(resolved.manage_messages);
+        assert!(resolved.send_messages);
+        assert!(!resolved.ban_members);
+        assert!(!resolved.manage_roles);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_member_allow_deny_override_precedence() {
+        let path = temp_vault_path("override_prec");
+        let vault = VaultState::new(path.clone()).expect("open vault");
+        vault
+            .save_deck("d_ov", "Override Deck", "ep", "sec", true, &["general".to_string()], "live")
+            .expect("save deck");
+        vault
+            .upsert_deck_member("d_ov", "ed25519_owner", "alice", "owner")
+            .unwrap();
+        vault
+            .upsert_deck_member("d_ov", "ed25519_bob", "bob", "member")
+            .unwrap();
+
+        // Allow manage_channels + send_messages, but ALSO deny send_messages & connect_voice.
+        // Deny must beat both role grant and explicit allow.
+        let allow = DeckPermissions {
+            manage_channels: true,
+            send_messages: true,
+            ..DeckPermissions::default()
+        };
+        let deny = DeckPermissions {
+            send_messages: true,
+            connect_voice: true,
+            ..DeckPermissions::default()
+        };
+        vault
+            .set_member_override("d_ov", "ed25519_bob", &allow, &deny)
+            .unwrap();
+
+        let bob_perms = vault.resolve_member_permissions("d_ov", "ed25519_bob").unwrap();
+        assert!(bob_perms.manage_channels, "explicit allow grants missing perm");
+        assert!(!bob_perms.send_messages, "explicit deny overrides role & allow");
+        assert!(!bob_perms.connect_voice, "explicit deny overrides role");
+
+        // Owner bypasses all denies
+        vault
+            .set_member_override("d_ov", "ed25519_owner", &DeckPermissions::default(), &DeckPermissions::all())
+            .unwrap();
+        let owner_perms = vault.resolve_member_permissions("d_ov", "ed25519_owner").unwrap();
+        assert_eq!(owner_perms, DeckPermissions::all());
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_allow_file_uploads_deck_setting_blocks_non_owners_only() {
+        let path = temp_vault_path("allow_uploads_setting");
+        let vault = VaultState::new(path.clone()).expect("open vault");
+        vault
+            .save_deck("d_up", "Upload Deck", "ep", "sec", true, &["general".to_string()], "live")
+            .unwrap();
+        vault
+            .upsert_deck_member("d_up", "ed25519_owner", "alice", "owner")
+            .unwrap();
+        vault
+            .upsert_deck_member("d_up", "ed25519_admin", "carol", "admin")
+            .unwrap();
+
+        // Even with explicit allow override on admin, global toggle blocks non-owner uploads
+        vault
+            .set_member_override(
+                "d_up",
+                "ed25519_admin",
+                &DeckPermissions {
+                    upload_files: true,
+                    ..DeckPermissions::default()
+                },
+                &DeckPermissions::default(),
+            )
+            .unwrap();
+        vault
+            .update_deck_settings("d_up", "Upload Deck", "no files", false)
+            .unwrap();
+
+        assert!(
+            !vault
+                .resolve_member_permissions("d_up", "ed25519_admin")
+                .unwrap()
+                .upload_files
+        );
+        assert!(
+            vault
+                .resolve_member_permissions("d_up", "ed25519_owner")
+                .unwrap()
+                .upload_files
+        );
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_message_attachments_roundtrip_and_state_update() {
+        let path = temp_vault_path("attachments_roundtrip");
+        let vault = VaultState::new(path.clone()).unwrap();
+
+        let att = MessageAttachment {
+            transfer_id: "ft_123".to_string(),
+            file_name: "diagram.png".to_string(),
+            size_bytes: 2048,
+            mime_type: "image/png".to_string(),
+            sha256_hex: String::new(),
+            local_path: None,
+        };
+
+        // DM with empty caption + attachment
+        let dm = vault
+            .save_message_rich(
+                "dm_att_1",
+                "ed25519_peer",
+                "ed25519_me",
+                "",
+                1000,
+                "queued",
+                None,
+                None,
+                std::slice::from_ref(&att),
+            )
+            .unwrap();
+        assert_eq!(dm.attachments, vec![att.clone()]);
+
+        let updated = vault
+            .update_dm_attachment_state(
+                "dm_att_1",
+                "ft_123",
+                Some("ABCDEF0123"),
+                Some("/tmp/diagram.png"),
+            )
+            .unwrap();
+        assert!(updated);
+
+        let loaded_dms = vault.load_messages("ed25519_peer", 10).unwrap();
+        assert_eq!(loaded_dms.len(), 1);
+        assert_eq!(loaded_dms[0].content, "");
+        assert_eq!(loaded_dms[0].attachments.len(), 1);
+        assert_eq!(loaded_dms[0].attachments[0].sha256_hex, "abcdef0123");
+        assert_eq!(
+            loaded_dms[0].attachments[0].local_path.as_deref(),
+            Some("/tmp/diagram.png")
+        );
+
+        // Deck message with caption + attachment
+        let dmsg = VaultDeckMessage {
+            id: "dmsg_att_1".to_string(),
+            deck_id: "deck_att".to_string(),
+            channel: "general".to_string(),
+            sender_pubkey: "ed25519_me".to_string(),
+            sender_alias: "alice".to_string(),
+            content: "check this out".to_string(),
+            timestamp: 2000,
+            reply_to_id: None,
+            embed_json: None,
+            attachments: vec![att],
+        };
+        vault.save_deck_message_at(&dmsg, 2000).unwrap();
+        assert!(!vault.has_deck_attachment_saved("dmsg_att_1", "deck_att", "ft_123"));
+
+        let d_updated = vault
+            .update_deck_attachment_state(
+                "dmsg_att_1",
+                "deck_att",
+                "ft_123",
+                Some("998877"),
+                Some("/tmp/deck_diagram.png"),
+            )
+            .unwrap();
+        assert!(d_updated);
+        assert!(vault.has_deck_attachment_saved("dmsg_att_1", "deck_att", "ft_123"));
+
+        let loaded_deck = vault.load_deck_messages("deck_att", "general", 10).unwrap();
+        assert_eq!(loaded_deck.len(), 1);
+        assert_eq!(loaded_deck[0].content, "check this out");
+        assert_eq!(loaded_deck[0].attachments[0].sha256_hex, "998877");
+        assert_eq!(
+            loaded_deck[0].attachments[0].local_path.as_deref(),
+            Some("/tmp/deck_diagram.png")
+        );
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_attachments_json_legacy_migration() {
+        let path = temp_vault_path("attachments_migration");
+        let _ = std::fs::remove_file(&path);
+        // Create legacy DB missing attachments_json on messages & deck_messages
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (
+                    id TEXT PRIMARY KEY,
+                    peer_pubkey TEXT NOT NULL,
+                    sender_pubkey TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    timestamp INTEGER NOT NULL,
+                    status TEXT NOT NULL
+                );
+                INSERT INTO messages (id, peer_pubkey, sender_pubkey, content, timestamp, status)
+                VALUES ('old_dm', 'ed25519_p', 'ed25519_m', 'legacy', 1, 'received');
+                CREATE TABLE deck_messages (
+                    id TEXT PRIMARY KEY,
+                    deck_id TEXT NOT NULL,
+                    channel TEXT NOT NULL,
+                    sender_pubkey TEXT NOT NULL,
+                    sender_alias TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    timestamp INTEGER NOT NULL
+                );
+                INSERT INTO deck_messages (id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp)
+                VALUES ('old_dmsg', 'd1', 'general', 'ed25519_m', 'alice', 'legacy deck', 2);",
+            )
+            .unwrap();
+        }
+        let vault = VaultState::new(path.clone()).unwrap();
+        let dms = vault.load_messages("ed25519_p", 10).unwrap();
+        assert_eq!(dms.len(), 1);
+        assert!(dms[0].attachments.is_empty());
+        let dmsgs = vault.load_deck_messages("d1", "general", 10).unwrap();
+        assert_eq!(dmsgs.len(), 1);
+        assert!(dmsgs[0].attachments.is_empty());
+        let _ = std::fs::remove_file(path);
     }
 }
