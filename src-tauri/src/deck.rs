@@ -1,8 +1,8 @@
 use crate::vault::{
     canonical_ed25519_pubkey, decode_ed25519_pubkey_bytes, now_unix_ms, now_unix_secs,
-    DeckPermissions, DeckPermissionsSnapshot, VaultDeck, VaultDeckMember, VaultDeckMemberOverride,
-    VaultDeckMemberRole, VaultDeckMessage, VaultDeckReaction, VaultDeckRole, VaultMailboxEnvelope,
-    VaultState,
+    DeckPermissions, DeckPermissionsSnapshot, DeviceSubkeyCert,
+    MessageAttachment, VaultDeck, VaultDeckMember, VaultDeckMemberOverride, VaultDeckMemberRole,
+    VaultDeckMessage, VaultDeckReaction, VaultDeckRole, VaultMailboxEnvelope, VaultState,
 };
 
 fn default_true_deck() -> bool {
@@ -15,9 +15,9 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit},
     ChaCha20Poly1305, Nonce,
 };
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use futures::StreamExt;
-use iroh::endpoint::{default_relay_mode, presets, RecvStream, SendStream};
+use iroh::endpoint::{presets, RecvStream, RelayMode, SendStream};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use rand::{rngs::OsRng, RngCore};
 use safelog::DisplayRedacted;
@@ -40,6 +40,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 pub const DECK_ALPN: &[u8] = b"nullpoint/deck/1";
 pub const GHOST_DECK_PORT: u16 = 9877;
 pub const VOICE_DATAGRAM_MAGIC: u8 = 0x56; // 'V'
+pub const VIDEO_STREAM_MAGIC: u8 = 0x57; // 'W'
+pub const MAX_VIDEO_FRAME_BYTES: usize = 512 * 1024;
 pub const REMOTE_SPEAKING_EXPIRY_MS: u64 = 400;
 pub const SPEAKING_MIN_EMIT_INTERVAL_MS: u64 = 200;
 pub const REMOTE_SPEAKING_SILENCE_LEVEL: u8 = 2;
@@ -424,10 +426,204 @@ pub enum DeckFrame {
         #[serde(default)]
         error: Option<String>,
     },
+    DeviceRevoked {
+        deck_id: String,
+        invite_secret: String,
+        cert: DeviceSubkeyCert,
+    },
     Ack,
     Error {
         reason: String,
     },
+}
+
+/// RAII guard that removes an incomplete `.part` file unless `commit()` is called after
+/// SHA-256 verification and atomic rename succeed.
+pub struct PartFileGuard {
+    path: Option<std::path::PathBuf>,
+}
+
+impl PartFileGuard {
+    pub fn new(path: std::path::PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    pub fn commit(mut self) {
+        self.path = None;
+    }
+
+    pub fn cleanup_now(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+impl Drop for PartFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Buffered attachment metadata for out-of-order `FileOffer` / `FileComplete` arrival
+/// before the owning `BroadcastMessage` or DM message is persisted.
+#[derive(Debug, Clone, Default)]
+pub struct PendingAttachmentPatch {
+    pub transfer_id: String,
+    pub file_name: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub mime_type: Option<String>,
+    pub sha256_hex: Option<String>,
+    pub local_path: Option<String>,
+}
+
+pub fn merge_pending_attachments(
+    attachments: &mut Vec<MessageAttachment>,
+    patches: Vec<PendingAttachmentPatch>,
+) -> bool {
+    let mut changed = false;
+    for patch in patches {
+        if patch.transfer_id.trim().is_empty() {
+            continue;
+        }
+        if let Some(existing) = attachments
+            .iter_mut()
+            .find(|a| a.transfer_id == patch.transfer_id)
+        {
+            if let Some(sha) = patch.sha256_hex.filter(|s| !s.trim().is_empty()) {
+                existing.sha256_hex = sha;
+                changed = true;
+            }
+            if let Some(lp) = patch.local_path.filter(|s| !s.trim().is_empty()) {
+                existing.local_path = Some(lp);
+                changed = true;
+            }
+            if existing.file_name.trim().is_empty() {
+                if let Some(fn_) = patch.file_name.filter(|s| !s.trim().is_empty()) {
+                    existing.file_name = fn_;
+                    changed = true;
+                }
+            }
+            if existing.size_bytes == 0 {
+                if let Some(sz) = patch.size_bytes {
+                    existing.size_bytes = sz;
+                    changed = true;
+                }
+            }
+        } else if let Some(fn_) = patch.file_name.filter(|s| !s.trim().is_empty()) {
+            let mime = patch
+                .mime_type
+                .unwrap_or_else(|| infer_mime_type(&fn_, None));
+            attachments.push(MessageAttachment {
+                transfer_id: patch.transfer_id,
+                file_name: fn_,
+                size_bytes: patch.size_bytes.unwrap_or(0),
+                mime_type: mime,
+                sha256_hex: patch.sha256_hex.unwrap_or_default(),
+                local_path: patch.local_path,
+            });
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Pure-Rust EXIF/metadata stripper for outgoing JPEG and PNG images.
+/// - JPEG: removes `APP1`–`APP15` (`0xE1`–`0xEF`) and `COM` (`0xFE`) segments.
+/// - PNG: removes `eXIf`, `tEXt`, `iTXt`, `zTXt`, `tIME`, `iCCP`, and `pHYs` ancillary chunks.
+pub fn strip_image_metadata(bytes: &[u8], mime_or_name: &str) -> Vec<u8> {
+    let lower = mime_or_name.to_ascii_lowercase();
+    let is_jpeg = bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8
+        || lower.contains("jpeg")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg");
+    if is_jpeg && bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut out = Vec::with_capacity(bytes.len());
+        out.extend_from_slice(&bytes[..2]);
+        let mut i = 2usize;
+        while i + 1 < bytes.len() {
+            if bytes[i] != 0xFF {
+                out.extend_from_slice(&bytes[i..]);
+                break;
+            }
+            // Skip fill bytes
+            while i < bytes.len() && bytes[i] == 0xFF {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let marker = bytes[i];
+            i += 1;
+            // Start of Scan (0xDA) or EOI (0xD9): copy remainder verbatim
+            if marker == 0xDA || marker == 0xD9 {
+                out.push(0xFF);
+                out.push(marker);
+                out.extend_from_slice(&bytes[i..]);
+                break;
+            }
+            // Standalone markers without length
+            if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+                out.push(0xFF);
+                out.push(marker);
+                continue;
+            }
+            if i + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+            if seg_len < 2 || i + seg_len > bytes.len() {
+                out.push(0xFF);
+                out.push(marker);
+                out.extend_from_slice(&bytes[i..]);
+                break;
+            }
+            // Strip APP1..APP15 (EXIF/XMP/IPTC/ICC) and COM (comments)
+            let strip = (0xE1..=0xEF).contains(&marker) || marker == 0xFE;
+            if !strip {
+                out.push(0xFF);
+                out.push(marker);
+                out.extend_from_slice(&bytes[i..i + seg_len]);
+            }
+            i += seg_len;
+        }
+        return out;
+    }
+
+    const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    let is_png = bytes.starts_with(&PNG_SIG) || lower.contains("png") || lower.ends_with(".png");
+    if is_png && bytes.starts_with(&PNG_SIG) {
+        let mut out = Vec::with_capacity(bytes.len());
+        out.extend_from_slice(&PNG_SIG);
+        let mut i = 8usize;
+        while i + 12 <= bytes.len() {
+            let len = u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as usize;
+            let chunk_type = &bytes[i + 4..i + 8];
+            let total = match 12usize.checked_add(len) {
+                Some(t) if i + t <= bytes.len() => t,
+                _ => {
+                    out.extend_from_slice(&bytes[i..]);
+                    break;
+                }
+            };
+            let strip = matches!(
+                chunk_type,
+                b"eXIf" | b"tEXt" | b"iTXt" | b"zTXt" | b"tIME" | b"iCCP" | b"pHYs"
+            );
+            if !strip {
+                out.extend_from_slice(&bytes[i..i + total]);
+            }
+            i += total;
+            if chunk_type == b"IEND" {
+                break;
+            }
+        }
+        return out;
+    }
+
+    bytes.to_vec()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -508,9 +704,25 @@ pub fn sanitize_download_filename(raw: &str) -> String {
         .collect();
     let trimmed = cleaned.trim().trim_matches('.');
     if trimmed.is_empty() {
-        "nullpoint-file.bin".to_string()
+        return "nullpoint-file.bin".to_string();
+    }
+    let truncated: String = trimmed.chars().take(180).collect();
+    let stem = truncated
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    let is_win_reserved = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    );
+    if is_win_reserved {
+        format!("_{truncated}")
     } else {
-        trimmed.chars().take(180).collect()
+        truncated
     }
 }
 
@@ -552,6 +764,197 @@ pub struct VoiceParticipant {
     pub channel: String,
     pub muted: bool,
     pub deafened: bool,
+    #[serde(default)]
+    pub camera_on: bool,
+    #[serde(default)]
+    pub screen_sharing: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoFrameEvent {
+    pub deck_id: String,
+    pub channel: String,
+    pub sender_pubkey: String,
+    pub sender_alias: String,
+    pub codec: String, // "jpeg" | "webm"
+    pub kind: String,  // "camera" | "screen"
+    pub width: u16,
+    pub height: u16,
+    pub seq: u32,
+    pub data_b64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct LiveConnTelemetry {
+    pub connected_peers: usize,
+    pub peer_rtt_ms: Option<u64>,
+    pub path_kind: String, // "direct" | "relay" | "none"
+    pub relay_url: Option<String>,
+}
+
+pub fn derive_video_key(invite_secret: &str, deck_id: &str, channel: &str) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_derive_key("nullpoint-live-video-v1");
+    hasher.update(invite_secret.trim().as_bytes());
+    hasher.update(b"|");
+    hasher.update(deck_id.trim().as_bytes());
+    hasher.update(b"|");
+    hasher.update(channel.trim().to_ascii_lowercase().as_bytes());
+    let mut key = [0u8; 32];
+    hasher.finalize_xof().fill(&mut key);
+    key
+}
+
+pub fn encrypt_video_frame_wire(
+    key: &[u8; 32],
+    deck_id: &str,
+    channel: &str,
+    sender_pubkey: &str,
+    codec: u8,
+    kind: u8,
+    width: u16,
+    height: u16,
+    seq: u32,
+    payload: &[u8],
+) -> Result<Vec<u8>, String> {
+    if payload.len() > MAX_VIDEO_FRAME_BYTES {
+        return Err("Video frame exceeds maximum frame size.".to_string());
+    }
+    let pk_bytes = sender_pubkey.as_bytes();
+    if pk_bytes.len() > 255 || deck_id.len() > 255 || channel.len() > 255 {
+        return Err("Video frame header field too large.".to_string());
+    }
+    let mut plain = Vec::with_capacity(1 + pk_bytes.len() + payload.len());
+    plain.push(pk_bytes.len() as u8);
+    plain.extend_from_slice(pk_bytes);
+    plain.extend_from_slice(payload);
+
+    let mut aad = Vec::with_capacity(1 + 1 + deck_id.len() + 1 + channel.len() + 1 + 1 + 2 + 2 + 4);
+    aad.push(VIDEO_STREAM_MAGIC);
+    aad.push(deck_id.len() as u8);
+    aad.extend_from_slice(deck_id.as_bytes());
+    aad.push(channel.len() as u8);
+    aad.extend_from_slice(channel.as_bytes());
+    aad.push(codec);
+    aad.push(kind);
+    aad.extend_from_slice(&width.to_be_bytes());
+    aad.extend_from_slice(&height.to_be_bytes());
+    aad.extend_from_slice(&seq.to_be_bytes());
+
+    let cipher = ChaCha20Poly1305::new_from_slice(key).map_err(|e| e.to_string())?;
+    let mut nonce_bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let nonce: Nonce = nonce_bytes.into();
+    let ct = cipher
+        .encrypt(
+            &nonce,
+            chacha20poly1305::aead::Payload {
+                msg: plain.as_slice(),
+                aad: &aad,
+            },
+        )
+        .map_err(|e| format!("Video encrypt error: {e}"))?;
+
+    let mut wire = Vec::with_capacity(aad.len() + 12 + 4 + ct.len());
+    wire.extend_from_slice(&aad);
+    wire.extend_from_slice(&nonce_bytes);
+    wire.extend_from_slice(&(ct.len() as u32).to_be_bytes());
+    wire.extend_from_slice(&ct);
+    Ok(wire)
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodedVideoFrameHeader {
+    pub deck_id: String,
+    pub channel: String,
+    pub codec: u8,
+    pub kind: u8,
+    pub width: u16,
+    pub height: u16,
+    pub seq: u32,
+    pub nonce: [u8; 12],
+    pub ciphertext: Vec<u8>,
+}
+
+pub fn parse_video_frame_wire(wire: &[u8]) -> Result<DecodedVideoFrameHeader, String> {
+    if wire.first().copied() != Some(VIDEO_STREAM_MAGIC) {
+        return Err("Invalid video frame magic byte.".to_string());
+    }
+    let mut pos = 1usize;
+    let dlen = *wire.get(pos).ok_or("Truncated deck_id len")? as usize;
+    pos += 1;
+    let deck_id = std::str::from_utf8(wire.get(pos..pos + dlen).ok_or("Truncated deck_id")?)
+        .map_err(|_| "Invalid UTF-8 deck_id")?
+        .to_string();
+    pos += dlen;
+    let clen = *wire.get(pos).ok_or("Truncated channel len")? as usize;
+    pos += 1;
+    let channel = std::str::from_utf8(wire.get(pos..pos + clen).ok_or("Truncated channel")?)
+        .map_err(|_| "Invalid UTF-8 channel")?
+        .to_string();
+    pos += clen;
+    if pos + 26 > wire.len() {
+        return Err("Truncated video frame header.".to_string());
+    }
+    let codec = wire[pos];
+    let kind = wire[pos + 1];
+    let width = u16::from_be_bytes([wire[pos + 2], wire[pos + 3]]);
+    let height = u16::from_be_bytes([wire[pos + 4], wire[pos + 5]]);
+    let seq = u32::from_be_bytes([wire[pos + 6], wire[pos + 7], wire[pos + 8], wire[pos + 9]]);
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&wire[pos + 10..pos + 22]);
+    let ct_len = u32::from_be_bytes([wire[pos + 22], wire[pos + 23], wire[pos + 24], wire[pos + 25]]) as usize;
+    pos += 26;
+    if ct_len > MAX_VIDEO_FRAME_BYTES + 1024 || pos + ct_len > wire.len() {
+        return Err("Invalid video ciphertext length.".to_string());
+    }
+    Ok(DecodedVideoFrameHeader {
+        deck_id,
+        channel,
+        codec,
+        kind,
+        width,
+        height,
+        seq,
+        nonce,
+        ciphertext: wire[pos..pos + ct_len].to_vec(),
+    })
+}
+
+pub fn decrypt_video_frame_payload(
+    key: &[u8; 32],
+    header: &DecodedVideoFrameHeader,
+) -> Result<(String, Vec<u8>), String> {
+    let mut aad = Vec::with_capacity(1 + 1 + header.deck_id.len() + 1 + header.channel.len() + 1 + 1 + 2 + 2 + 4);
+    aad.push(VIDEO_STREAM_MAGIC);
+    aad.push(header.deck_id.len() as u8);
+    aad.extend_from_slice(header.deck_id.as_bytes());
+    aad.push(header.channel.len() as u8);
+    aad.extend_from_slice(header.channel.as_bytes());
+    aad.push(header.codec);
+    aad.push(header.kind);
+    aad.extend_from_slice(&header.width.to_be_bytes());
+    aad.extend_from_slice(&header.height.to_be_bytes());
+    aad.extend_from_slice(&header.seq.to_be_bytes());
+
+    let cipher = ChaCha20Poly1305::new_from_slice(key).map_err(|e| e.to_string())?;
+    let nonce: Nonce = header.nonce.into();
+    let plain = cipher
+        .decrypt(
+            &nonce,
+            chacha20poly1305::aead::Payload {
+                msg: header.ciphertext.as_slice(),
+                aad: &aad,
+            },
+        )
+        .map_err(|_| "Video frame decryption failed.".to_string())?;
+    let pk_len = *plain.first().ok_or("Empty video frame plaintext")? as usize;
+    if 1 + pk_len > plain.len() {
+        return Err("Truncated sender pubkey in video frame.".to_string());
+    }
+    let sender_pubkey = std::str::from_utf8(&plain[1..1 + pk_len])
+        .map_err(|_| "Invalid sender pubkey UTF-8 in video frame.")?
+        .to_string();
+    Ok((sender_pubkey, plain[1 + pk_len..].to_vec()))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -724,24 +1127,33 @@ pub fn pack_voice_datagram(
     plaintext.push(level);
     plaintext.extend_from_slice(pcm_bytes);
 
+    let mut aad = Vec::with_capacity(1 + 1 + deck_b.len() + 1 + ch_b.len());
+    aad.push(VOICE_DATAGRAM_MAGIC);
+    aad.push(deck_b.len() as u8);
+    aad.extend_from_slice(deck_b);
+    aad.push(ch_b.len() as u8);
+    aad.extend_from_slice(ch_b);
+
     let mut nonce_bytes = [0u8; 12];
     OsRng.fill_bytes(&mut nonce_bytes);
     let cipher = ChaCha20Poly1305::new(key.into());
     let ciphertext = cipher
-        .encrypt(&Nonce::from(nonce_bytes), plaintext.as_slice())
+        .encrypt(
+            &Nonce::from(nonce_bytes),
+            chacha20poly1305::aead::Payload {
+                msg: plaintext.as_slice(),
+                aad: &aad,
+            },
+        )
         .map_err(|e| format!("Voice encryption error: {e}"))?;
 
-    let total = 1 + 1 + deck_b.len() + 1 + ch_b.len() + 12 + ciphertext.len();
+    let total = aad.len() + 12 + ciphertext.len();
     if total > MAX_VOICE_DATAGRAM_BYTES {
         return Err(format!("Voice datagram too large ({total} > {MAX_VOICE_DATAGRAM_BYTES} bytes)."));
     }
 
     let mut out = Vec::with_capacity(total);
-    out.push(VOICE_DATAGRAM_MAGIC);
-    out.push(deck_b.len() as u8);
-    out.extend_from_slice(deck_b);
-    out.push(ch_b.len() as u8);
-    out.extend_from_slice(ch_b);
+    out.extend_from_slice(&aad);
     out.extend_from_slice(&nonce_bytes);
     out.extend_from_slice(&ciphertext);
     Ok(out)
@@ -771,12 +1183,28 @@ pub fn unpack_voice_datagram_header(raw: &[u8]) -> Option<(&str, &str, &[u8; 12]
 
 pub fn decrypt_voice_datagram(
     key: &[u8; 32],
+    deck_id: &str,
+    channel: &str,
     nonce: &[u8; 12],
     ciphertext: &[u8],
 ) -> Result<(String, u8, Vec<u8>), String> {
+    let deck_b = deck_id.as_bytes();
+    let ch_b = channel.as_bytes();
+    let mut aad = Vec::with_capacity(1 + 1 + deck_b.len() + 1 + ch_b.len());
+    aad.push(VOICE_DATAGRAM_MAGIC);
+    aad.push(deck_b.len() as u8);
+    aad.extend_from_slice(deck_b);
+    aad.push(ch_b.len() as u8);
+    aad.extend_from_slice(ch_b);
     let cipher = ChaCha20Poly1305::new(key.into());
     let plain = cipher
-        .decrypt(&Nonce::from(*nonce), ciphertext)
+        .decrypt(
+            &Nonce::from(*nonce),
+            chacha20poly1305::aead::Payload {
+                msg: ciphertext,
+                aad: &aad,
+            },
+        )
         .map_err(|_| "Voice datagram decryption failed".to_string())?;
     if plain.len() < 2 {
         return Err("Malformed voice frame payload".to_string());
@@ -873,6 +1301,10 @@ pub enum DeckBroadcastEvent {
         transfer_id: String,
         message_id: String,
     },
+    DeviceRevoked {
+        deck_id: String,
+        cert: DeviceSubkeyCert,
+    },
 }
 
 pub struct DeckState {
@@ -890,6 +1322,7 @@ pub struct DeckState {
     pub voice_rosters: RwLock<HashMap<String, HashMap<String, VoiceParticipant>>>,
     pub remote_speaking: Arc<RwLock<RemoteSpeakingMap>>,
     pub speaking_reaper_running: Arc<AtomicBool>,
+    pub pending_attachments: RwLock<HashMap<(String, String), Vec<PendingAttachmentPatch>>>,
     pub started: AsyncMutex<bool>,
 }
 
@@ -910,7 +1343,116 @@ impl DeckState {
             voice_rosters: RwLock::new(HashMap::new()),
             remote_speaking: Arc::new(RwLock::new(RemoteSpeakingMap::default())),
             speaking_reaper_running: Arc::new(AtomicBool::new(false)),
+            pending_attachments: RwLock::new(HashMap::new()),
             started: AsyncMutex::new(false),
+        }
+    }
+
+    pub async fn buffer_pending_attachment(
+        &self,
+        deck_id: &str,
+        message_id: &str,
+        patch: PendingAttachmentPatch,
+    ) {
+        if deck_id.trim().is_empty() || message_id.trim().is_empty() {
+            return;
+        }
+        let mut guard = self.pending_attachments.write().await;
+        if guard.len() >= 256 && !guard.contains_key(&(deck_id.to_string(), message_id.to_string())) {
+            if let Some(k) = guard.keys().next().cloned() {
+                guard.remove(&k);
+            }
+        }
+        let list = guard
+            .entry((deck_id.to_string(), message_id.to_string()))
+            .or_default();
+        if list.len() < 32 {
+            list.push(patch);
+        }
+    }
+
+    pub async fn take_pending_attachments(
+        &self,
+        deck_id: &str,
+        message_id: &str,
+    ) -> Vec<PendingAttachmentPatch> {
+        let mut guard = self.pending_attachments.write().await;
+        guard
+            .remove(&(deck_id.to_string(), message_id.to_string()))
+            .unwrap_or_default()
+    }
+
+    pub async fn get_live_connection_telemetry(&self, deck_id: Option<&str>) -> LiveConnTelemetry {
+        let mut total_peers = 0usize;
+        let mut best_rtt: Option<u64> = None;
+        let mut path_kind = "none".to_string();
+        let mut relay_url: Option<String> = None;
+
+        let inspect_conn = |c: &iroh::endpoint::Connection| -> (Option<u64>, &'static str, Option<String>) {
+            let paths = c.paths();
+            let chosen = paths.iter().find(|p| p.is_selected()).or_else(|| paths.iter().next());
+            if let Some(p) = chosen {
+                let rtt_ms = p.rtt().as_millis() as u64;
+                if p.is_ip() {
+                    (Some(rtt_ms), "direct", None)
+                } else if p.is_relay() {
+                    let r_str = format!("{:?}", p.remote_addr());
+                    (Some(rtt_ms), "relay", Some(r_str))
+                } else {
+                    (Some(rtt_ms), "direct", None)
+                }
+            } else {
+                (None, "none", None)
+            }
+        };
+
+        if let Some(did) = deck_id.filter(|s| !s.trim().is_empty()) {
+            let client_conn = {
+                let guard = self.live_client_conns.read().await;
+                guard.get(did).cloned()
+            };
+            if let Some(c) = client_conn {
+                total_peers = total_peers.saturating_add(1);
+                let (rtt, kind, rurl) = inspect_conn(&c);
+                best_rtt = rtt;
+                path_kind = kind.to_string();
+                relay_url = rurl;
+            } else {
+                let host_conns = {
+                    let guard = self.live_host_conns.read().await;
+                    guard.get(did).cloned().unwrap_or_default()
+                };
+                total_peers = host_conns.len();
+                for (_, c) in host_conns {
+                    let (rtt, kind, rurl) = inspect_conn(&c);
+                    if let Some(ms) = rtt {
+                        best_rtt = Some(best_rtt.map_or(ms, |prev| prev.min(ms)));
+                    }
+                    if path_kind == "none" || kind == "direct" {
+                        path_kind = kind.to_string();
+                        if rurl.is_some() {
+                            relay_url = rurl;
+                        }
+                    }
+                }
+            }
+        } else {
+            let h = self.live_host_conns.read().await;
+            let cl = self.live_client_conns.read().await;
+            total_peers = h.values().map(|v| v.len()).sum::<usize>() + cl.len();
+            if let Some(c) = cl.values().next() {
+                let (rtt, kind, rurl) = inspect_conn(c);
+                best_rtt = rtt;
+                path_kind = kind.to_string();
+                relay_url = rurl;
+            }
+        }
+
+        LiveConnTelemetry {
+            connected_peers: total_peers,
+            peer_rtt_ms: best_rtt,
+            path_kind,
+            relay_url,
         }
     }
 
@@ -1017,6 +1559,36 @@ impl DeckState {
         for list in guard.values_mut() {
             list.retain(|(_, c)| c.stable_id() != stable_id && c.close_reason().is_none());
         }
+    }
+
+    pub async fn live_host_conns_in_channel(
+        &self,
+        deck_id: &str,
+        channel: &str,
+        exclude_pubkey: &str,
+    ) -> Vec<iroh::endpoint::Connection> {
+        let excluded = canonical_ed25519_pubkey(exclude_pubkey);
+        let roster_pks: HashSet<String> = {
+            let rg = self.voice_rosters.read().await;
+            rg.get(deck_id)
+                .map(|m| {
+                    m.values()
+                        .filter(|p| p.channel == channel && canonical_ed25519_pubkey(&p.pubkey) != excluded)
+                        .map(|p| canonical_ed25519_pubkey(&p.pubkey))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let guard = self.live_host_conns.read().await;
+        guard
+            .get(deck_id)
+            .map(|list| {
+                list.iter()
+                    .filter(|(pk, c)| roster_pks.contains(pk) && c.close_reason().is_none())
+                    .map(|(_, c)| c.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub async fn set_live_client_conn(&self, deck_id: &str, conn: iroh::endpoint::Connection) {
@@ -1530,7 +2102,7 @@ pub fn verify_deck_action(
     let sig = Signature::from_slice(&sig_raw)
         .map_err(|e| format!("DECK_UNAUTHORIZED: Invalid Ed25519 signature length: {e}"))?;
     let payload = deck_action_sign_payload(kind, fields);
-    vk.verify(&payload, &sig)
+    vk.verify_strict(&payload, &sig)
         .map_err(|_| "DECK_UNAUTHORIZED: Invalid Ed25519 signature".to_string())
 }
 
@@ -1838,22 +2410,34 @@ pub async fn start_ghost_deck_service(
     let accept_handle = tokio::spawn(async move {
         // Keep `Arc<RunningOnionService>` alive for the entire lifetime of this hosted Deck.
         let _service_guard: Arc<RunningOnionService> = service;
+        let stream_sem = Arc::new(tokio::sync::Semaphore::new(64));
         while let Some(rend_req) = rend_requests.next().await {
             let v = accept_vault.clone();
             let ds = accept_state.clone();
             let a = accept_app.clone();
             let did = owned_deck_id.clone();
+            let sem = stream_sem.clone();
             tokio::spawn(async move {
                 match rend_req.accept().await {
                     Ok(mut stream_requests) => {
                         while let Some(stream_req) = stream_requests.next().await {
+                            let Ok(permit) = sem.clone().try_acquire_owned() else {
+                                let _ = stream_req.reject(tor_cell::relaycell::msg::End::new_misc()).await;
+                                continue;
+                            };
                             let v_inner = v.clone();
                             let ds_inner = ds.clone();
                             let a_inner = a.clone();
                             let did_inner = did.clone();
                             tokio::spawn(async move {
-                                match stream_req.accept(Connected::new_empty()).await {
-                                    Ok(data_stream) => {
+                                let _permit = permit;
+                                match tokio::time::timeout(
+                                    Duration::from_secs(15),
+                                    stream_req.accept(Connected::new_empty()),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(data_stream)) => {
                                         let (recv_half, send_half) = tokio::io::split(data_stream);
                                         handle_deck_stream(
                                             DeckRecv::Tor(recv_half),
@@ -1867,8 +2451,11 @@ pub async fn start_ghost_deck_service(
                                         )
                                         .await;
                                     }
-                                    Err(e) => {
+                                    Ok(Err(e)) => {
                                         eprintln!("[GHOST DECK STREAM ACCEPT ERROR] {}", e);
+                                    }
+                                    Err(_) => {
+                                        eprintln!("[GHOST DECK STREAM ACCEPT TIMEOUT]");
                                     }
                                 }
                             });
@@ -1922,8 +2509,8 @@ pub async fn start_iroh_if_unlocked(
         .unwrap_or(true);
 
     let builder = if strict_no_dns {
-        println!("[IROH QUIC] Binding presets::Minimal + default relay (ZERO-DNS ticket mode)");
-        Endpoint::builder(presets::Minimal).relay_mode(default_relay_mode())
+        println!("[IROH QUIC] Binding presets::Minimal + RelayMode::Disabled (strict zero-DNS mode)");
+        Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
     } else {
         println!("[IROH QUIC] Binding presets::N0 (DNS/Pkarr + Relay discovery enabled)");
         Endpoint::builder(presets::N0)
@@ -2055,14 +2642,15 @@ fn spawn_live_datagram_reader(
                             .map(|(pk, _)| pk.clone())
                     })
                 };
-                if let Some(ref sender_pk) = sender_in_channel_pk {
-                    let can_speak = vault
-                        .resolve_member_permissions(deck_id, sender_pk)
-                        .map(|p| p.speak_voice)
-                        .unwrap_or(false);
-                    if !can_speak {
-                        continue;
-                    }
+                let Some(ref sender_pk) = sender_in_channel_pk else {
+                    continue;
+                };
+                let can_speak = vault
+                    .resolve_member_permissions(deck_id, sender_pk)
+                    .map(|p| p.speak_voice)
+                    .unwrap_or(false);
+                if !can_speak {
+                    continue;
                 }
                 let allowed_pubkeys: HashSet<String> = {
                     let roster_guard = deck_state.voice_rosters.read().await;
@@ -2108,7 +2696,7 @@ fn spawn_live_datagram_reader(
                 })
             };
             if let Some(key) = local_key_opt {
-                if let Ok((sender_pubkey, level, pcm)) = decrypt_voice_datagram(&key, nonce, ciphertext) {
+                if let Ok((sender_pubkey, level, pcm)) = decrypt_voice_datagram(&key, deck_id, channel, nonce, ciphertext) {
                     let canon_sender = canonical_ed25519_pubkey(&sender_pubkey);
                     deck_state
                         .note_remote_speaking(deck_id, channel, &canon_sender, level, &app)
@@ -2134,6 +2722,142 @@ fn spawn_live_datagram_reader(
     });
 }
 
+fn spawn_live_video_uni_reader(
+    conn: iroh::endpoint::Connection,
+    is_host_conn: bool,
+    vault: Arc<VaultState>,
+    deck_state: Arc<DeckState>,
+    app: Option<AppHandle>,
+) {
+    tokio::spawn(async move {
+        let uni_sem = Arc::new(tokio::sync::Semaphore::new(16));
+        let seen_seq: Arc<tokio::sync::Mutex<HashMap<(String, String, String, u8), u32>>> =
+            Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        while let Ok(mut recv) = conn.accept_uni().await {
+            let Ok(permit) = uni_sem.clone().try_acquire_owned() else {
+                continue;
+            };
+            let v = vault.clone();
+            let ds = deck_state.clone();
+            let a = app.clone();
+            let c = conn.clone();
+            let seq_map = seen_seq.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let Ok(Ok(wire)) = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    recv.read_to_end(MAX_VIDEO_FRAME_BYTES + 2048),
+                )
+                .await
+                else {
+                    return;
+                };
+                let Ok(hdr) = parse_video_frame_wire(&wire) else {
+                    return;
+                };
+                let Ok(Some(deck)) = v.get_deck(&hdr.deck_id) else {
+                    return;
+                };
+                // Ghost Decks are strictly text-only — never relay or render video frames.
+                if deck.transport_mode.eq_ignore_ascii_case("ghost") {
+                    return;
+                }
+                let video_key = derive_video_key(&deck.invite_secret, &deck.deck_id, &hdr.channel);
+                let Ok((sender_pubkey, payload)) = decrypt_video_frame_payload(&video_key, &hdr) else {
+                    return;
+                };
+                let canon_sender = canonical_ed25519_pubkey(&sender_pubkey);
+                if v.is_any_device_pubkey_revoked(&canon_sender) {
+                    return;
+                }
+                // Reject replayed or out-of-order duplicate sequence numbers per stream.
+                {
+                    let mut guard = seq_map.lock().await;
+                    let skey = (deck.deck_id.clone(), hdr.channel.clone(), canon_sender.clone(), hdr.kind);
+                    if let Some(&last) = guard.get(&skey) {
+                        if hdr.seq <= last && last.wrapping_sub(hdr.seq) < 10_000 {
+                            return;
+                        }
+                    }
+                    if guard.len() > 128 && !guard.contains_key(&skey) {
+                        guard.clear();
+                    }
+                    guard.insert(skey, hdr.seq);
+                }
+                if is_host_conn {
+                    let can_stream = v
+                        .resolve_member_permissions(&deck.deck_id, &canon_sender)
+                        .map(|p| p.stream_video)
+                        .unwrap_or(false);
+                    if !can_stream {
+                        return;
+                    }
+                    // Relay over separate uni streams with short timeout so slow peers never block audio
+                    let targets = ds
+                        .live_host_conns_in_channel(&deck.deck_id, &hdr.channel, &canon_sender)
+                        .await;
+                    let relay_bytes = Arc::new(wire);
+                    for peer_conn in targets {
+                        if peer_conn.stable_id() == c.stable_id() {
+                            continue;
+                        }
+                        let rb = relay_bytes.clone();
+                        tokio::spawn(async move {
+                            if let Ok(Ok(mut uni)) = tokio::time::timeout(
+                                Duration::from_millis(250),
+                                peer_conn.open_uni(),
+                            )
+                            .await
+                            {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(400),
+                                    uni.write_all(&rb),
+                                )
+                                .await;
+                                let _ = uni.finish();
+                            }
+                        });
+                    }
+                }
+                // Only emit locally if we're joined to this (deck_id, channel)
+                let joined_here = {
+                    let g = ds.voice_session.read().await;
+                    g.as_ref()
+                        .map(|s| s.deck_id == deck.deck_id && s.channel == hdr.channel)
+                        .unwrap_or(false)
+                };
+                if !joined_here {
+                    return;
+                }
+                let alias = {
+                    let g = ds.voice_rosters.read().await;
+                    g.get(&deck.deck_id)
+                        .and_then(|m| m.get(&canon_sender))
+                        .map(|p| p.alias.clone())
+                        .unwrap_or_else(|| "peer".to_string())
+                };
+                if let Some(handle) = a {
+                    let _ = handle.emit(
+                        "video_frame_received",
+                        VideoFrameEvent {
+                            deck_id: deck.deck_id,
+                            channel: hdr.channel,
+                            sender_pubkey: canon_sender,
+                            sender_alias: alias,
+                            codec: if hdr.codec == 2 { "webm" } else { "jpeg" }.to_string(),
+                            kind: if hdr.kind == 2 { "screen" } else { "camera" }.to_string(),
+                            width: hdr.width,
+                            height: hdr.height,
+                            seq: hdr.seq,
+                            data_b64: B64.encode(payload),
+                        },
+                    );
+                }
+            });
+        }
+    });
+}
+
 async fn handle_incoming_connection(
     conn: iroh::endpoint::Connection,
     vault: Arc<VaultState>,
@@ -2141,6 +2865,13 @@ async fn handle_incoming_connection(
     app: Option<AppHandle>,
 ) {
     spawn_live_datagram_reader(
+        conn.clone(),
+        true,
+        vault.clone(),
+        deck_state.clone(),
+        app.clone(),
+    );
+    spawn_live_video_uni_reader(
         conn.clone(),
         true,
         vault.clone(),
@@ -2545,6 +3276,14 @@ async fn handle_deck_stream(
                                 },
                                 false,
                             ),
+                            DeckBroadcastEvent::DeviceRevoked { deck_id, cert } => (
+                                DeckFrame::DeviceRevoked {
+                                    deck_id,
+                                    invite_secret: String::new(),
+                                    cert,
+                                },
+                                false,
+                            ),
                         };
                         if write_frame(&mut send, &frame).await.is_err() {
                             break;
@@ -2580,7 +3319,14 @@ async fn handle_deck_stream(
             };
 
             let canon_sender = canonical_ed25519_pubkey(&message.sender_pubkey);
+            if vault.is_any_device_pubkey_revoked(&canon_sender) {
+                send_error_and_finish(&mut send, "DECK_UNAUTHORIZED: Device subkey has been revoked.".to_string()).await;
+                return;
+            }
             let ts_str = message.timestamp.to_string();
+            let atts_json = serde_json::to_string(&message.attachments).unwrap_or_else(|_| "[]".to_string());
+            let exp_str = message.expires_at.map(|v| v.to_string()).unwrap_or_default();
+            let embed_str = message.embed_json.as_deref().unwrap_or("");
             if let Err(reason) = verify_deck_action(
                 &canon_sender,
                 "post_message",
@@ -2592,6 +3338,9 @@ async fn handle_deck_stream(
                     &canon_sender,
                     &ts_str,
                     &message.content,
+                    &atts_json,
+                    &exp_str,
+                    embed_str,
                 ],
                 &sig,
             ) {
@@ -2660,6 +3409,12 @@ async fn handle_deck_stream(
                 att.file_name = sanitize_download_filename(&att.file_name);
                 att.mime_type = infer_mime_type(&att.file_name, Some(&att.mime_type));
                 att.local_path = None;
+            }
+            let pending_patches = deck_state
+                .take_pending_attachments(&deck.deck_id, &sanitized.id)
+                .await;
+            if !pending_patches.is_empty() {
+                merge_pending_attachments(&mut sanitized.attachments, pending_patches);
             }
 
             match vault.save_deck_message(&sanitized) {
@@ -3237,6 +3992,8 @@ async fn handle_deck_stream(
                         channel: clean_voice_ch,
                         muted,
                         deafened,
+                        camera_on: false,
+                        screen_sharing: false,
                     },
                     joined,
                 )
@@ -3328,9 +4085,13 @@ async fn handle_deck_stream(
                 Err(reason) => { send_error_and_finish(&mut send, reason).await; return; }
             };
             let canon_actor = canonical_ed25519_pubkey(&actor_pubkey);
+            if vault.is_any_device_pubkey_revoked(&canon_actor) {
+                send_error_and_finish(&mut send, "DECK_UNAUTHORIZED: Device subkey has been revoked.".to_string()).await; return;
+            }
             let ts_str = auth_ts.to_string();
             let pos_str = position.to_string();
-            if let Err(reason) = verify_deck_action(&canon_actor, "create_role", &[&deck.deck_id, &invite_secret, &canon_actor, &name, &color, &pos_str, &ts_str], &sig) {
+            let perms_json = serde_json::to_string(&permissions).unwrap_or_default();
+            if let Err(reason) = verify_deck_action(&canon_actor, "create_role", &[&deck.deck_id, &invite_secret, &canon_actor, &name, &color, &pos_str, &perms_json, &ts_str], &sig) {
                 send_error_and_finish(&mut send, reason).await; return;
             }
             if !vault.resolve_member_permissions(&deck.deck_id, &canon_actor).map(|p| p.manage_roles).unwrap_or(false) {
@@ -3362,9 +4123,13 @@ async fn handle_deck_stream(
                 Err(reason) => { send_error_and_finish(&mut send, reason).await; return; }
             };
             let canon_actor = canonical_ed25519_pubkey(&actor_pubkey);
+            if vault.is_any_device_pubkey_revoked(&canon_actor) {
+                send_error_and_finish(&mut send, "DECK_UNAUTHORIZED: Device subkey has been revoked.".to_string()).await; return;
+            }
             let ts_str = auth_ts.to_string();
             let pos_str = position.to_string();
-            if let Err(reason) = verify_deck_action(&canon_actor, "update_role", &[&deck.deck_id, &invite_secret, &canon_actor, &role_id, &name, &color, &pos_str, &ts_str], &sig) {
+            let perms_json = serde_json::to_string(&permissions).unwrap_or_default();
+            if let Err(reason) = verify_deck_action(&canon_actor, "update_role", &[&deck.deck_id, &invite_secret, &canon_actor, &role_id, &name, &color, &pos_str, &perms_json, &ts_str], &sig) {
                 send_error_and_finish(&mut send, reason).await; return;
             }
             if !vault.resolve_member_permissions(&deck.deck_id, &canon_actor).map(|p| p.manage_roles).unwrap_or(false) {
@@ -3680,7 +4445,7 @@ async fn handle_deck_stream(
                 }
             }
             let can_upload = if canon_sender.is_empty() {
-                deck.allow_file_uploads
+                false
             } else {
                 vault
                     .resolve_member_permissions(&deck.deck_id, &canon_sender)
@@ -3739,7 +4504,30 @@ async fn handle_deck_stream(
                 "{}.part",
                 final_path.extension().and_then(|e| e.to_str()).unwrap_or("np")
             ));
-            let mut file = match tokio::fs::File::create(&part_path).await {
+            let mut part_guard = PartFileGuard::new(part_path.clone());
+            // Buffer offer metadata in case FileOffer arrives before PostMessage
+            if !message_id.trim().is_empty() {
+                deck_state
+                    .buffer_pending_attachment(
+                        &deck_id,
+                        &message_id,
+                        PendingAttachmentPatch {
+                            transfer_id: transfer_id.clone(),
+                            file_name: Some(clean_name.clone()),
+                            size_bytes: Some(size_bytes),
+                            mime_type: Some(resolved_mime.clone()),
+                            sha256_hex: Some(sha256_hex.clone()),
+                            local_path: None,
+                        },
+                    )
+                    .await;
+            }
+            let mut file = match tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&part_path)
+                .await
+            {
                 Ok(f) => f,
                 Err(e) => {
                     let _ = write_frame(
@@ -3827,7 +4615,7 @@ async fn handle_deck_stream(
             }
 
             if let Some(err) = failed_err {
-                let _ = tokio::fs::remove_file(&part_path).await;
+                part_guard.cleanup_now();
                 if let Some(ref handle) = app {
                     let _ = handle.emit(
                         "file_transfer_progress",
@@ -3858,17 +4646,48 @@ async fn handle_deck_stream(
                     },
                 )
                 .await;
+            } else if let Err(e) = tokio::fs::rename(&part_path, &final_path).await {
+                let err = format!("Failed to finalize received file: {e}");
+                let _ = write_frame(
+                    &mut send,
+                    &DeckFrame::FileAck {
+                        transfer_id,
+                        message_id,
+                        ok: false,
+                        saved_path: None,
+                        error: Some(err),
+                    },
+                )
+                .await;
             } else {
-                let _ = tokio::fs::rename(&part_path, &final_path).await;
+                part_guard.commit();
                 let saved_str = final_path.to_string_lossy().to_string();
                 if !message_id.trim().is_empty() {
-                    let _ = vault.update_deck_attachment_state(
-                        &message_id,
-                        &deck_id,
-                        &transfer_id,
-                        Some(&actual_hex),
-                        Some(&saved_str),
-                    );
+                    let updated = vault
+                        .update_deck_attachment_state(
+                            &message_id,
+                            &deck_id,
+                            &transfer_id,
+                            Some(&actual_hex),
+                            Some(&saved_str),
+                        )
+                        .unwrap_or(false);
+                    if !updated {
+                        deck_state
+                            .buffer_pending_attachment(
+                                &deck_id,
+                                &message_id,
+                                PendingAttachmentPatch {
+                                    transfer_id: transfer_id.clone(),
+                                    file_name: Some(clean_name.clone()),
+                                    size_bytes: Some(size_bytes),
+                                    mime_type: Some(resolved_mime.clone()),
+                                    sha256_hex: Some(actual_hex.clone()),
+                                    local_path: Some(saved_str.clone()),
+                                },
+                            )
+                            .await;
+                    }
                 }
                 if let Some(ref handle) = app {
                     let ev = FileTransferProgressEvent {
@@ -3880,7 +4699,8 @@ async fn handle_deck_stream(
                         total_bytes: size_bytes,
                         status: "completed".to_string(),
                         saved_path: Some(saved_str.clone()),
-                        sha256_verified: true,
+                        sha256_verified: !sha256_hex.trim().is_empty()
+                            && actual_hex == sha256_hex.trim().to_ascii_lowercase(),
                         sha256_hex: Some(actual_hex.clone()),
                         error: None,
                         target_id: deck_id.clone(),
@@ -3964,6 +4784,44 @@ async fn handle_deck_stream(
                 });
             }
             send.finish_stream().await;
+        }
+        DeckFrame::DeviceRevoked {
+            deck_id,
+            invite_secret,
+            cert,
+        } => {
+            let deck = match authorize_host_deck(
+                &vault,
+                &deck_id,
+                &invite_secret,
+                transport_tag,
+                pinned_deck_id,
+            ) {
+                Ok(d) => d,
+                Err(reason) => {
+                    send_error_and_finish(&mut send, reason).await;
+                    return;
+                }
+            };
+            match vault.record_remote_device_revocation(&cert) {
+                Ok(_) => {
+                    if let Some(ref handle) = app {
+                        let _ = handle.emit("device_revoked", &cert);
+                    }
+                    deck_state
+                        .broadcast_event(
+                            &deck.deck_id,
+                            DeckBroadcastEvent::DeviceRevoked {
+                                deck_id: deck.deck_id.clone(),
+                                cert,
+                            },
+                        )
+                        .await;
+                    let _ = write_frame(&mut send, &DeckFrame::Ack).await;
+                    send.finish_stream().await;
+                }
+                Err(e) => send_error_and_finish(&mut send, e).await,
+            }
         }
         _ => send_error_and_finish(&mut send, "Unexpected wire command").await,
     }
@@ -4237,6 +5095,13 @@ async fn open_deck_bi_stream_with_opt_conn(
         if prev_id != Some(conn.stable_id()) {
             deck_state.set_live_client_conn(did, conn.clone()).await;
             spawn_live_datagram_reader(
+                conn.clone(),
+                false,
+                v.clone(),
+                deck_state.clone(),
+                app.cloned(),
+            );
+            spawn_live_video_uni_reader(
                 conn.clone(),
                 false,
                 v.clone(),
@@ -4632,12 +5497,19 @@ fn verify_host_signed_frame(
     sig: &str,
 ) -> Result<(), String> {
     let canon_host = canonical_ed25519_pubkey(host_pubkey);
+    if vault.is_any_device_pubkey_revoked(&canon_host) {
+        return Err("DECK_UNAUTHORIZED: Host device subkey has been revoked".to_string());
+    }
     verify_deck_action(&canon_host, kind, fields, sig)?;
-    if let Ok(members) = vault.load_deck_members(deck_id) {
-        if let Some(owner) = members.into_iter().find(|m| m.role == "owner") {
-            if canonical_ed25519_pubkey(&owner.pubkey) != canon_host {
+    match vault.get_deck_owner_pubkey(deck_id) {
+        Some(owner_pk) => {
+            if canonical_ed25519_pubkey(&owner_pk) != canon_host {
                 return Err("DECK_UNAUTHORIZED: Frame signer is not the Deck owner".to_string());
             }
+        }
+        None => {
+            // Pin the first verified owner signer if not yet recorded (legacy upgraded Decks).
+            vault.pin_deck_owner_pubkey(deck_id, &canon_host);
         }
     }
     Ok(())
@@ -4728,10 +5600,12 @@ async fn apply_sync_and_stream(
     struct PendingRxFile {
         file: tokio::fs::File,
         part_path: std::path::PathBuf,
+        part_guard: PartFileGuard,
         final_path: std::path::PathBuf,
         hasher: Sha256,
         expected_sha: String,
         file_name: String,
+        mime_type: String,
         size_bytes: u64,
         received: u64,
         deck_id: String,
@@ -4747,11 +5621,30 @@ async fn apply_sync_and_stream(
                 message_id,
                 file_name,
                 size_bytes,
+                mime_type,
                 sha256_hex,
                 ..
             } => {
-                if size_bytes > MAX_FILE_TRANSFER_BYTES {
+                if f_deck_id != deck_id || size_bytes > MAX_FILE_TRANSFER_BYTES || active_rx_files.len() >= 8 {
                     continue;
+                }
+                let clean_name = sanitize_download_filename(&file_name);
+                let resolved_mime = infer_mime_type(&clean_name, Some(&mime_type));
+                if !message_id.trim().is_empty() {
+                    deck_state
+                        .buffer_pending_attachment(
+                            &f_deck_id,
+                            &message_id,
+                            PendingAttachmentPatch {
+                                transfer_id: transfer_id.clone(),
+                                file_name: Some(clean_name.clone()),
+                                size_bytes: Some(size_bytes),
+                                mime_type: Some(resolved_mime.clone()),
+                                sha256_hex: Some(sha256_hex.trim().to_ascii_lowercase()),
+                                local_path: None,
+                            },
+                        )
+                        .await;
                 }
                 // Skip if we already hold a saved local copy for this attachment (e.g., sender receiving host rebroadcast)
                 if !message_id.trim().is_empty()
@@ -4764,22 +5657,29 @@ async fn apply_sync_and_stream(
                     .and_then(|h| h.path().download_dir().ok())
                     .unwrap_or_else(std::env::temp_dir);
                 let _ = std::fs::create_dir_all(&dl_dir);
-                let clean_name = sanitize_download_filename(&file_name);
                 let final_path = unique_download_path(&dl_dir, &clean_name);
                 let part_path = final_path.with_extension(format!(
                     "{}.part",
                     final_path.extension().and_then(|e| e.to_str()).unwrap_or("np")
                 ));
-                if let Ok(file) = tokio::fs::File::create(&part_path).await {
+                if let Ok(file) = tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&part_path)
+                    .await
+                {
+                    let part_guard = PartFileGuard::new(part_path.clone());
                     active_rx_files.insert(
                         transfer_id,
                         PendingRxFile {
                             file,
                             part_path,
+                            part_guard,
                             final_path,
                             hasher: Sha256::new(),
                             expected_sha: sha256_hex.trim().to_ascii_lowercase(),
                             file_name: clean_name,
+                            mime_type: resolved_mime,
                             size_bytes,
                             received: 0,
                             deck_id: f_deck_id,
@@ -4849,15 +5749,34 @@ async fn apply_sync_and_stream(
                     let actual_sha = hex_lower(&rx.hasher.finalize());
                     let verified = actual_sha == rx.expected_sha;
                     if verified && tokio::fs::rename(&rx.part_path, &rx.final_path).await.is_ok() {
+                        rx.part_guard.commit();
                         let saved_str = rx.final_path.to_string_lossy().to_string();
                         if !eff_msg_id.trim().is_empty() {
-                            let _ = vault.update_deck_attachment_state(
-                                &eff_msg_id,
-                                &rx.deck_id,
-                                &transfer_id,
-                                Some(&actual_sha),
-                                Some(&saved_str),
-                            );
+                            let updated = vault
+                                .update_deck_attachment_state(
+                                    &eff_msg_id,
+                                    &rx.deck_id,
+                                    &transfer_id,
+                                    Some(&actual_sha),
+                                    Some(&saved_str),
+                                )
+                                .unwrap_or(false);
+                            if !updated {
+                                deck_state
+                                    .buffer_pending_attachment(
+                                        &rx.deck_id,
+                                        &eff_msg_id,
+                                        PendingAttachmentPatch {
+                                            transfer_id: transfer_id.clone(),
+                                            file_name: Some(rx.file_name.clone()),
+                                            size_bytes: Some(rx.size_bytes),
+                                            mime_type: Some(rx.mime_type.clone()),
+                                            sha256_hex: Some(actual_sha.clone()),
+                                            local_path: Some(saved_str.clone()),
+                                        },
+                                    )
+                                    .await;
+                            }
                         }
                         if let Some(handle) = app {
                             let ev = FileTransferProgressEvent {
@@ -4869,7 +5788,8 @@ async fn apply_sync_and_stream(
                                 total_bytes: rx.size_bytes,
                                 status: "completed".to_string(),
                                 saved_path: Some(saved_str),
-                                sha256_verified: true,
+                                sha256_verified: !rx.expected_sha.is_empty()
+                                    && actual_sha == rx.expected_sha,
                                 sha256_hex: Some(actual_sha),
                                 error: None,
                                 target_id: rx.deck_id,
@@ -4878,7 +5798,7 @@ async fn apply_sync_and_stream(
                             let _ = handle.emit("file_transfer_complete", &ev);
                         }
                     } else {
-                        let _ = tokio::fs::remove_file(&rx.part_path).await;
+                        rx.part_guard.cleanup_now();
                         if let Some(handle) = app {
                             let _ = handle.emit(
                                 "file_transfer_progress",
@@ -4901,7 +5821,13 @@ async fn apply_sync_and_stream(
                     }
                 }
             }
-            DeckFrame::BroadcastMessage { message } => {
+            DeckFrame::BroadcastMessage { mut message } => {
+                let pending = deck_state
+                    .take_pending_attachments(&message.deck_id, &message.id)
+                    .await;
+                if !pending.is_empty() {
+                    merge_pending_attachments(&mut message.attachments, pending);
+                }
                 if let Ok(saved) = vault.save_deck_message(&message) {
                     if let Some(handle) = app {
                         let _ = handle.emit("deck_message", &saved);
@@ -5122,8 +6048,19 @@ async fn apply_sync_and_stream(
                     }
                 }
             }
+            DeckFrame::DeviceRevoked { cert, .. } => {
+                if vault.record_remote_device_revocation(&cert).is_ok() {
+                    if let Some(handle) = app {
+                        let _ = handle.emit("device_revoked", &cert);
+                    }
+                }
+            }
             _ => {}
         }
+    }
+    // Drain any unfinished RX transfers so PartFileGuard removes lingering `.part` files on disconnect
+    for (_, mut rx) in active_rx_files.drain() {
+        rx.part_guard.cleanup_now();
     }
     StreamExit::Reconnect
 }
@@ -5277,6 +6214,9 @@ pub async fn post_message_to_remote_host(
 ) -> Result<(), String> {
     let canon_sender = canonical_ed25519_pubkey(&message.sender_pubkey);
     let ts_str = message.timestamp.to_string();
+    let atts_json = serde_json::to_string(&message.attachments).unwrap_or_else(|_| "[]".to_string());
+    let exp_str = message.expires_at.map(|v| v.to_string()).unwrap_or_default();
+    let embed_str = message.embed_json.as_deref().unwrap_or("");
     let sig = sign_with_vault(
         vault,
         "post_message",
@@ -5288,6 +6228,9 @@ pub async fn post_message_to_remote_host(
             &canon_sender,
             &ts_str,
             &message.content,
+            &atts_json,
+            &exp_str,
+            embed_str,
         ],
     )?;
     match send_frame_to_host(
@@ -5639,7 +6582,8 @@ pub async fn send_create_role_to_host(
     let auth_ts = now_unix_secs();
     let ts_str = auth_ts.to_string();
     let pos_str = position.to_string();
-    let sig = sign_with_vault(vault, "create_role", &[&deck.deck_id, &deck.invite_secret, &canon_actor, name, color, &pos_str, &ts_str])?;
+    let perms_json = serde_json::to_string(permissions).unwrap_or_default();
+    let sig = sign_with_vault(vault, "create_role", &[&deck.deck_id, &deck.invite_secret, &canon_actor, name, color, &pos_str, &perms_json, &ts_str])?;
     match send_frame_to_host(
         deck,
         DeckFrame::CreateRole {
@@ -5678,7 +6622,8 @@ pub async fn send_update_role_to_host(
     let auth_ts = now_unix_secs();
     let ts_str = auth_ts.to_string();
     let pos_str = position.to_string();
-    let sig = sign_with_vault(vault, "update_role", &[&deck.deck_id, &deck.invite_secret, &canon_actor, role_id, name, color, &pos_str, &ts_str])?;
+    let perms_json = serde_json::to_string(permissions).unwrap_or_default();
+    let sig = sign_with_vault(vault, "update_role", &[&deck.deck_id, &deck.invite_secret, &canon_actor, role_id, name, color, &pos_str, &perms_json, &ts_str])?;
     match send_frame_to_host(
         deck,
         DeckFrame::UpdateRole {
@@ -6067,6 +7012,8 @@ pub async fn join_voice_channel_inner(
                         channel: old.channel.clone(),
                         muted: true,
                         deafened: true,
+                        camera_on: false,
+                        screen_sharing: false,
                     },
                     false,
                 )
@@ -6120,6 +7067,8 @@ pub async fn join_voice_channel_inner(
                 channel: clean_channel.clone(),
                 muted: false,
                 deafened: false,
+                camera_on: false,
+                screen_sharing: false,
             },
             true,
         )
@@ -6190,6 +7139,8 @@ pub async fn leave_voice_channel_inner(
                 channel: session.channel.clone(),
                 muted: session.muted,
                 deafened: session.deafened,
+                camera_on: false,
+                screen_sharing: false,
             },
             false,
         )
@@ -6263,6 +7214,8 @@ async fn update_voice_flags_inner(
                 channel: channel.clone(),
                 muted,
                 deafened,
+                camera_on: false,
+                screen_sharing: false,
             },
             true,
         )
@@ -6532,13 +7485,14 @@ pub async fn send_file_over_deck_inner(
                 .and_then(|e| e.to_str())
                 .unwrap_or("np")
         ));
+        let mut part_guard = PartFileGuard::new(part_path.clone());
         let mut out_file = tokio::fs::File::create(&part_path).await.map_err(|e| {
             let msg = format!("Failed creating local file copy: {e}");
             emit_tx_error(&msg, size_bytes, 0);
             msg
         })?;
         let mut tx_file = tokio::fs::File::open(file_path).await.map_err(|e| {
-            let _ = std::fs::remove_file(&part_path);
+            part_guard.cleanup_now();
             let msg = format!("Failed reopening file: {e}");
             emit_tx_error(&msg, size_bytes, 0);
             msg
@@ -6629,11 +7583,12 @@ pub async fn send_file_over_deck_inner(
         tokio::fs::rename(&part_path, &final_path)
             .await
             .map_err(|e| {
-                let _ = std::fs::remove_file(&part_path);
+                part_guard.cleanup_now();
                 let msg = format!("Failed finalizing local file copy: {e}");
                 emit_tx_error(&msg, size_bytes, sent);
                 msg
             })?;
+        part_guard.commit();
 
         deck_state
             .broadcast_event(
@@ -6845,6 +7800,165 @@ pub async fn send_file_over_deck_inner(
     }
 }
 
+pub async fn send_live_video_frame_inner(
+    deck_id: &str,
+    channel: &str,
+    codec: &str,
+    kind: &str,
+    width: u16,
+    height: u16,
+    seq: u32,
+    data_b64: &str,
+    vault: &Arc<VaultState>,
+    deck_state: &Arc<DeckState>,
+) -> Result<(), String> {
+    let deck = vault
+        .get_deck(deck_id)?
+        .ok_or_else(|| "Deck not found.".to_string())?;
+    if deck.transport_mode.eq_ignore_ascii_case("ghost") {
+        return Err("Ghost Decks are strictly text-only; video/screen share is disabled.".to_string());
+    }
+    let (raw_pk, _) = current_identity_pair(vault);
+    let can_stream = vault
+        .resolve_member_permissions(&deck.deck_id, &raw_pk)
+        .map(|p| p.stream_video)
+        .unwrap_or(false);
+    if !can_stream {
+        return Err("DECK_FORBIDDEN: Missing Stream Video permission.".to_string());
+    }
+    let clean_channel = VaultState::normalize_channel_slug(channel);
+    let payload = B64
+        .decode(data_b64.trim())
+        .map_err(|_| "Invalid video frame base64.".to_string())?;
+    let codec_byte = if codec.eq_ignore_ascii_case("webm") { 2 } else { 1 };
+    let kind_byte = if kind.eq_ignore_ascii_case("screen") { 2 } else { 1 };
+    let key = derive_video_key(&deck.invite_secret, &deck.deck_id, &clean_channel);
+    let wire = Arc::new(encrypt_video_frame_wire(
+        &key,
+        &deck.deck_id,
+        &clean_channel,
+        &raw_pk,
+        codec_byte,
+        kind_byte,
+        width,
+        height,
+        seq,
+        &payload,
+    )?);
+
+    let targets: Vec<iroh::endpoint::Connection> = if deck.is_host {
+        deck_state
+            .live_host_conns_in_channel(&deck.deck_id, &clean_channel, &raw_pk)
+            .await
+    } else {
+        let g = deck_state.live_client_conns.read().await;
+        g.get(&deck.deck_id).cloned().into_iter().collect()
+    };
+    for conn in targets {
+        let rb = wire.clone();
+        tokio::spawn(async move {
+            if let Ok(Ok(mut uni)) =
+                tokio::time::timeout(Duration::from_millis(200), conn.open_uni()).await
+            {
+                let _ = tokio::time::timeout(Duration::from_millis(350), uni.write_all(&rb)).await;
+                let _ = uni.finish();
+            }
+        });
+    }
+    Ok(())
+}
+
+pub async fn update_voice_media_flags_inner(
+    camera_on: bool,
+    screen_sharing: bool,
+    vault: &Arc<VaultState>,
+    deck_state: &Arc<DeckState>,
+    app: Option<AppHandle>,
+) -> Result<(), String> {
+    let (deck_id, channel, muted, deafened, is_host) = {
+        let guard = deck_state.voice_session.read().await;
+        let Some(session) = guard.as_ref() else {
+            return Err("Not currently connected to a voice channel.".to_string());
+        };
+        (
+            session.deck_id.clone(),
+            session.channel.clone(),
+            session.muted,
+            session.deafened,
+            session.is_host,
+        )
+    };
+    let (raw_pk, alias) = current_identity_pair(vault);
+    let participants = deck_state
+        .update_voice_participant(
+            &deck_id,
+            VoiceParticipant {
+                pubkey: raw_pk,
+                alias,
+                channel,
+                muted,
+                deafened,
+                camera_on,
+                screen_sharing,
+            },
+            true,
+        )
+        .await;
+    emit_voice_roster(&app, &deck_id, &participants);
+    if is_host {
+        deck_state
+            .broadcast_event(
+                &deck_id,
+                DeckBroadcastEvent::VoiceRosterSync {
+                    deck_id: deck_id.clone(),
+                    participants,
+                },
+            )
+            .await;
+    }
+    Ok(())
+}
+
+pub async fn broadcast_device_revocation_to_deck(
+    deck: &VaultDeck,
+    cert: &DeviceSubkeyCert,
+    deck_state: &Arc<DeckState>,
+    tor_client_holder: Option<&TorClientHolder>,
+) -> Result<(), String> {
+    if deck.is_host {
+        deck_state
+            .broadcast_event(
+                &deck.deck_id,
+                DeckBroadcastEvent::DeviceRevoked {
+                    deck_id: deck.deck_id.clone(),
+                    cert: cert.clone(),
+                },
+            )
+            .await;
+        return Ok(());
+    }
+    let (mut send, mut recv) = open_deck_bi_stream(
+        &deck.transport_mode,
+        &deck.host_endpoint_id,
+        deck.host_addr_ticket.as_deref(),
+        deck_state,
+        tor_client_holder,
+    )
+    .await?;
+    write_frame(
+        &mut send,
+        &DeckFrame::DeviceRevoked {
+            deck_id: deck.deck_id.clone(),
+            invite_secret: deck.invite_secret.clone(),
+            cert: cert.clone(),
+        },
+    )
+    .await?;
+    send.finish_stream().await;
+    let _ = read_frame(&mut recv).await;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7029,18 +8143,19 @@ mod tests {
         assert_eq!(did, "deck_live_1");
         assert_eq!(ch, "general");
 
-        let (sender, level, out_pcm) = decrypt_voice_datagram(&key, nonce, ct).expect("decrypt");
+        let (sender, level, out_pcm) = decrypt_voice_datagram(&key, did, ch, nonce, ct).expect("decrypt");
         assert_eq!(sender, "ed25519_alice");
         assert_eq!(level, 77);
         assert_eq!(out_pcm, pcm);
 
-        assert!(decrypt_voice_datagram(&wrong_key, nonce, ct).is_err());
+        assert!(decrypt_voice_datagram(&wrong_key, did, ch, nonce, ct).is_err());
+        assert!(decrypt_voice_datagram(&key, "other_deck", ch, nonce, ct).is_err());
 
         let mut tampered = dg.clone();
         let last = tampered.len() - 1;
         tampered[last] ^= 0xAA;
-        let (_, _, t_nonce, t_ct) = unpack_voice_datagram_header(&tampered).expect("unpack tampered");
-        assert!(decrypt_voice_datagram(&key, t_nonce, t_ct).is_err());
+        let (t_did, t_ch, t_nonce, t_ct) = unpack_voice_datagram_header(&tampered).expect("unpack tampered");
+        assert!(decrypt_voice_datagram(&key, t_did, t_ch, t_nonce, t_ct).is_err());
     }
 
     #[test]
@@ -7325,5 +8440,125 @@ mod tests {
             }
             other => panic!("Unexpected frame: {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_strip_image_metadata_jpeg_and_png() {
+        // Minimal synthetic JPEG: SOI + APP0(JFIF) + APP1(EXIF) + COM + SOF0 + EOI
+        let mut jpeg = vec![0xFF, 0xD8];
+        jpeg.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x04, b'J', b'F']); // APP0 keep
+        jpeg.extend_from_slice(&[0xFF, 0xE1, 0x00, 0x08, b'E', b'x', b'i', b'f', 0x00, 0x00]); // APP1 strip
+        jpeg.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x05, b'G', b'P', b'S']); // COM strip
+        jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x02, 0x01, 0x02, 0xFF, 0xD9]); // SOS + EOI
+
+        let cleaned_jpeg = strip_image_metadata(&jpeg, "image/jpeg");
+        assert!(cleaned_jpeg.starts_with(&[0xFF, 0xD8]));
+        assert!(cleaned_jpeg.ends_with(&[0xFF, 0xD9]));
+        assert!(!cleaned_jpeg.windows(4).any(|w| w == b"Exif"));
+        assert!(!cleaned_jpeg.windows(3).any(|w| w == b"GPS"));
+        assert!(cleaned_jpeg.windows(2).any(|w| w == b"JF"));
+
+        // Minimal synthetic PNG: sig + IHDR + eXIf + tEXt + IDAT + IEND
+        let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        let push_chunk = |buf: &mut Vec<u8>, ctype: &[u8; 4], data: &[u8]| {
+            buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            buf.extend_from_slice(ctype);
+            buf.extend_from_slice(data);
+            buf.extend_from_slice(&[0, 0, 0, 0]); // dummy CRC
+        };
+        push_chunk(&mut png, b"IHDR", &[0; 4]);
+        push_chunk(&mut png, b"eXIf", b"SECRET_GPS");
+        push_chunk(&mut png, b"tEXt", b"Author=Alice");
+        push_chunk(&mut png, b"IDAT", b"PIXELS");
+        push_chunk(&mut png, b"IEND", b"");
+
+        let cleaned_png = strip_image_metadata(&png, "photo.png");
+        assert!(!cleaned_png.windows(10).any(|w| w == b"SECRET_GPS"));
+        assert!(!cleaned_png.windows(12).any(|w| w == b"Author=Alice"));
+        assert!(cleaned_png.windows(6).any(|w| w == b"PIXELS"));
+        assert!(cleaned_png.windows(4).any(|w| w == b"IEND"));
+    }
+
+    #[test]
+    fn test_part_file_guard_cleans_up_on_drop_and_keeps_on_commit() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let drop_path = dir.join(format!("np_part_drop_{pid}.part"));
+        let keep_path = dir.join(format!("np_part_keep_{pid}.part"));
+        std::fs::write(&drop_path, b"partial").unwrap();
+        std::fs::write(&keep_path, b"complete").unwrap();
+
+        {
+            let _g = PartFileGuard::new(drop_path.clone());
+        }
+        assert!(!drop_path.exists(), ".part file must be removed when dropped");
+
+        {
+            let g = PartFileGuard::new(keep_path.clone());
+            g.commit();
+        }
+        assert!(keep_path.exists(), "committed file must stay");
+        let _ = std::fs::remove_file(&keep_path);
+    }
+
+    #[test]
+    fn test_out_of_order_attachment_merge() {
+        let mut atts = Vec::new();
+        let patches = vec![
+            PendingAttachmentPatch {
+                transfer_id: "ft_ooo_1".into(),
+                file_name: Some("diagram.png".into()),
+                size_bytes: Some(2048),
+                mime_type: Some("image/png".into()),
+                sha256_hex: Some("abc".into()),
+                local_path: None,
+            },
+            PendingAttachmentPatch {
+                transfer_id: "ft_ooo_1".into(),
+                file_name: None,
+                size_bytes: None,
+                mime_type: None,
+                sha256_hex: Some("deadbeef".into()),
+                local_path: Some("/tmp/diagram.png".into()),
+            },
+        ];
+        assert!(merge_pending_attachments(&mut atts, patches));
+        assert_eq!(atts.len(), 1);
+        assert_eq!(atts[0].file_name, "diagram.png");
+        assert_eq!(atts[0].sha256_hex, "deadbeef");
+        assert_eq!(atts[0].local_path.as_deref(), Some("/tmp/diagram.png"));
+    }
+
+    #[test]
+    fn test_live_video_frame_encrypt_decrypt_roundtrip() {
+        let key = derive_video_key("sec123", "deck1", "voice-1");
+        let payload = b"\xFF\xD8FAKE_JPEG_BYTES\xFF\xD9";
+        let wire = encrypt_video_frame_wire(
+            &key,
+            "deck1",
+            "voice-1",
+            "ed25519_alice",
+            1,
+            2,
+            1280,
+            720,
+            42,
+            payload,
+        )
+        .unwrap();
+        let hdr = parse_video_frame_wire(&wire).unwrap();
+        assert_eq!(hdr.deck_id, "deck1");
+        assert_eq!(hdr.channel, "voice-1");
+        assert_eq!(hdr.codec, 1);
+        assert_eq!(hdr.kind, 2);
+        assert_eq!(hdr.width, 1280);
+        assert_eq!(hdr.height, 720);
+        assert_eq!(hdr.seq, 42);
+        let (sender, dec) = decrypt_video_frame_payload(&key, &hdr).unwrap();
+        assert_eq!(sender, "ed25519_alice");
+        assert_eq!(dec, payload);
+
+        let wrong_key = derive_video_key("other", "deck1", "voice-1");
+        assert!(decrypt_video_frame_payload(&wrong_key, &hdr).is_err());
     }
 }

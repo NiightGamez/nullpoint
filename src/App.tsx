@@ -141,6 +141,48 @@ interface VoiceParticipant {
   channel: string;
   muted: boolean;
   deafened: boolean;
+  camera_on?: boolean;
+  screen_sharing?: boolean;
+}
+
+interface VideoFrameEvent {
+  deck_id: string;
+  channel: string;
+  sender_pubkey: string;
+  sender_alias: string;
+  codec: string;
+  kind: string;
+  width: number;
+  height: number;
+  seq: number;
+  data_b64: string;
+}
+
+interface CircuitTelemetry {
+  tor_online: boolean;
+  tor_onion: string | null;
+  tor_hops: number;
+  iroh_online: boolean;
+  iroh_endpoint_id: string | null;
+  iroh_relay_url: string | null;
+  active_transport: string;
+  peer_rtt_ms: number | null;
+  path_kind: string;
+  connected_peers: number;
+  strict_no_dns: boolean;
+  ephemeral_session: boolean;
+}
+
+interface HardwareUnlockStatus {
+  feature_enabled: boolean;
+  cli_available: boolean;
+  enrolled: boolean;
+  label: string | null;
+}
+
+interface ExpiredPurgeEvent {
+  dm_ids: string[];
+  deck_messages: Array<[string, string, string]>;
 }
 
 interface VoiceSessionInfo {
@@ -366,6 +408,7 @@ type Packet =
       reply_to_id?: string | null;
       embed_json?: string | null;
       attachments?: MessageAttachment[];
+      expires_at?: number | null;
     }
   | {
       kind: "server";
@@ -379,6 +422,7 @@ type Packet =
       reply_to_id?: string | null;
       embed_json?: string | null;
       attachments?: MessageAttachment[];
+      expires_at?: number | null;
     };
 
 export type ContactStatus = "pending_outgoing" | "incoming_request" | "accepted";
@@ -407,6 +451,7 @@ interface VaultMessage {
   reply_to_id?: string | null;
   embed_json?: string | null;
   attachments?: MessageAttachment[];
+  expires_at?: number | null;
 }
 
 interface MessageStatusEvent {
@@ -514,6 +559,7 @@ interface DeckPermissions {
   manage_roles: boolean;
   connect_voice: boolean;
   speak_voice: boolean;
+  stream_video: boolean;
 }
 
 interface VaultDeckRole {
@@ -558,6 +604,7 @@ const PERMISSION_KEYS: Array<{ key: keyof DeckPermissions; label: string }> = [
   { key: "manage_roles", label: "Manage Roles" },
   { key: "connect_voice", label: "Connect Voice" },
   { key: "speak_voice", label: "Speak" },
+  { key: "stream_video", label: "Stream Video" },
 ];
 
 const EMPTY_DECK_PERMS: DeckPermissions = {
@@ -571,6 +618,7 @@ const EMPTY_DECK_PERMS: DeckPermissions = {
   manage_roles: false,
   connect_voice: false,
   speak_voice: false,
+  stream_video: false,
 };
 
 const ALL_DECK_PERMS: DeckPermissions = {
@@ -584,6 +632,7 @@ const ALL_DECK_PERMS: DeckPermissions = {
   manage_roles: true,
   connect_voice: true,
   speak_voice: true,
+  stream_video: true,
 };
 
 const DEFAULT_MEMBER_PERMS: DeckPermissions = {
@@ -597,6 +646,7 @@ const DEFAULT_MEMBER_PERMS: DeckPermissions = {
   manage_roles: false,
   connect_voice: true,
   speak_voice: true,
+  stream_video: true,
 };
 
 const BUILTIN_ROLE_IDS = new Set(["owner", "admin", "mod", "member"]);
@@ -742,6 +792,7 @@ interface VaultDeckMessage {
   reply_to_id?: string | null;
   embed_json?: string | null;
   attachments?: MessageAttachment[];
+  expires_at?: number | null;
 }
 
 const QUICK_EMOJIS = ["👍", "🔥", "⚡", "👀", "✅", "💀"];
@@ -756,6 +807,8 @@ function parseEmbed(embedJson?: string | null): LinkPreview | null {
   try {
     const parsed = JSON.parse(embedJson) as LinkPreview;
     if (parsed && parsed.url && (parsed.title || parsed.description || parsed.site_name)) {
+      const u = new URL(parsed.url);
+      if (u.protocol !== "http:" && u.protocol !== "https:") return null;
       return parsed;
     }
   } catch {
@@ -913,6 +966,20 @@ export default function App() {
     previewUrl?: string;
   } | null>(null);
   const [localPreviewUrls, setLocalPreviewUrls] = useState<Record<string, string>>({});
+  const localPreviewUrlsRef = useRef<Record<string, string>>({});
+  useEffect(() => {
+    localPreviewUrlsRef.current = localPreviewUrls;
+  }, [localPreviewUrls]);
+  const revokeAllLocalPreviews = () => {
+    Object.values(localPreviewUrlsRef.current).forEach((u) => {
+      try {
+        URL.revokeObjectURL(u);
+      } catch {
+        // ignore
+      }
+    });
+    setLocalPreviewUrls({});
+  };
   const [lightboxAttachment, setLightboxAttachment] = useState<{
     src: string;
     fileName: string;
@@ -922,6 +989,46 @@ export default function App() {
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [fileTransferBusy, setFileTransferBusy] = useState(false);
   const [fileTransfers, setFileTransfers] = useState<Record<string, FileTransferProgressEvent>>({});
+  const [stripExifStaged, setStripExifStaged] = useState(false);
+  const [failedFileRetries, setFailedFileRetries] = useState<
+    Record<
+      string,
+      {
+        targetMode: "dm" | "deck";
+        targetId: string;
+        channel: string | null;
+        messageId: string;
+        transferId: string;
+        staged: { file: File; name: string; size: number; mimeType: string; previewUrl?: string };
+        stripExif: boolean;
+      }
+    >
+  >({});
+  const [ephemeralLinkOnly, setEphemeralLinkOnly] = useState(false);
+  const [hwUnlockStatus, setHwUnlockStatus] = useState<HardwareUnlockStatus | null>(null);
+  const [circuitTelemetry, setCircuitTelemetry] = useState<CircuitTelemetry | null>(null);
+  const [messageExpirySecs, setMessageExpirySecs] = useState<number>(0);
+  const [expiryNowMs, setExpiryNowMs] = useState<number>(() => Date.now());
+  const [cameraOn, setCameraOn] = useState(false);
+  const cameraOnRef = useRef(false);
+  const [screenSharing, setScreenSharing] = useState(false);
+  const [remoteVideoFrames, setRemoteVideoFrames] = useState<Record<string, VideoFrameEvent>>({});
+  const [localScreenPreview, setLocalScreenPreview] = useState<{
+    deck_id: string;
+    channel: string;
+    width: number;
+    height: number;
+    data_b64: string;
+  } | null>(null);
+  const [localScreenError, setLocalScreenError] = useState<string>("");
+  const localScreenGotFrameRef = useRef<boolean>(false);
+  const localScreenWatchdogRef = useRef<number | null>(null);
+  const videoSeqRef = useRef<number>(1);
+  const cameraStreamRef = useRef<MediaStream | null>(null);
+  const screenStreamRef = useRef<MediaStream | null>(null);
+  const nativeScreenShareRef = useRef<boolean>(false);
+  const cameraTimerRef = useRef<number | null>(null);
+  const screenTimerRef = useRef<number | null>(null);
   const [unlockedMediaUrls, setUnlockedMediaUrls] = useState<Record<string, boolean>>({});
   const [showQuickSwitcher, setShowQuickSwitcher] = useState(false);
   const [quickSwitcherQuery, setQuickSwitcherQuery] = useState("");
@@ -969,6 +1076,20 @@ export default function App() {
   const [newChannelName, setNewChannelName] = useState("");
   const [copiedKey, setCopiedKey] = useState(false);
   const [appVersion, setAppVersion] = useState<string>("...");
+  const [updateInfo, setUpdateInfo] = useState<{
+    current_version: string;
+    latest_version: string;
+    update_available: boolean;
+    release_notes: string;
+    html_url: string;
+    published_at: string;
+    policy: string;
+    skipped: boolean;
+  } | null>(null);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+  const [showReleaseNotesModal, setShowReleaseNotesModal] = useState(false);
+  const [updateInstallBusy, setUpdateInstallBusy] = useState(false);
+  const didAutoCheckUpdateRef = useRef(false);
   const [revokedDecks, setRevokedDecks] = useState<
     Record<string, { action: string; reason: string }>
   >({});
@@ -1119,6 +1240,10 @@ export default function App() {
         }
       );
       unsubs.push(u1, u2);
+      if (!active) {
+        unsubs.forEach((fn) => fn());
+        unsubs.length = 0;
+      }
     })();
     return () => {
       active = false;
@@ -1259,6 +1384,21 @@ export default function App() {
             ? { ...prev, participants: ev.payload.participants }
             : prev
         );
+        const activeVoiceKeys = new Set(
+          ev.payload.participants.map((p) => canonPubkey(p.pubkey))
+        );
+        setRemoteVideoFrames((prev) => {
+          let changed = false;
+          const next: Record<string, VideoFrameEvent> = {};
+          for (const [k, f] of Object.entries(prev)) {
+            if (f.deck_id === ev.payload.deck_id && !activeVoiceKeys.has(canonPubkey(f.sender_pubkey))) {
+              changed = true;
+              continue;
+            }
+            next[k] = f;
+          }
+          return changed ? next : prev;
+        });
         if (voiceSessionRef.current?.deck_id === ev.payload.deck_id) {
           const activeSpeakersAllowed = new Set(
             ev.payload.participants
@@ -1365,6 +1505,10 @@ export default function App() {
         });
       });
       unsubs.push(u1, u2, u3, u4);
+      if (!active) {
+        unsubs.forEach((fn) => fn());
+        unsubs.length = 0;
+      }
     })();
     return () => {
       active = false;
@@ -1449,11 +1593,107 @@ export default function App() {
           kind: "dm",
         });
       }
-    }).then((fn) => unsubs.push(fn));
+    }).then((fn) => {
+      if (!active) fn();
+      else unsubs.push(fn);
+    });
     listen<FileTransferProgressEvent>("file_transfer_complete", (ev) => {
       if (!active) return;
       applyAttachmentPatch(ev.payload);
-    }).then((fn) => unsubs.push(fn));
+    }).then((fn) => {
+      if (!active) fn();
+      else unsubs.push(fn);
+    });
+    listen<ExpiredPurgeEvent>("messages_expired", (ev) => {
+      if (!active) return;
+      const dmSet = new Set(ev.payload.dm_ids || []);
+      if (dmSet.size > 0) {
+        setMessages((prev) => prev.filter((m) => !dmSet.has(m.id)));
+      }
+      const deckPairs = ev.payload.deck_messages || [];
+      if (deckPairs.length > 0) {
+        const deckKeySet = new Set(deckPairs.map(([did, ch, id]) => `${did}:${ch}:${id}`));
+        setDeckMessages((prev) =>
+          prev.filter((m) => !deckKeySet.has(`${m.deck_id}:${m.channel}:${m.id}`))
+        );
+      }
+    }).then((fn) => {
+      if (!active) fn();
+      else unsubs.push(fn);
+    });
+    listen<VideoFrameEvent>("video_frame_received", (ev) => {
+      if (!active) return;
+      const f = ev.payload;
+      const key = `${canonPubkey(f.sender_pubkey)}:${f.kind}`;
+      setRemoteVideoFrames((prev) => ({ ...prev, [key]: f }));
+    }).then((fn) => {
+      if (!active) fn();
+      else unsubs.push(fn);
+    });
+    listen<{
+      deck_id: string;
+      channel: string;
+      width: number;
+      height: number;
+      data_b64: string;
+    }>("local_screen_frame", (ev) => {
+      if (!active) return;
+      localScreenGotFrameRef.current = true;
+      if (localScreenWatchdogRef.current !== null) {
+        window.clearTimeout(localScreenWatchdogRef.current);
+        localScreenWatchdogRef.current = null;
+      }
+      setLocalScreenError("");
+      setLocalScreenPreview(ev.payload);
+    }).then((fn) => {
+      if (!active) fn();
+      else unsubs.push(fn);
+    });
+    listen("local_screen_stopped", () => {
+      if (!active) return;
+      nativeScreenShareRef.current = false;
+      if (localScreenWatchdogRef.current !== null) {
+        window.clearTimeout(localScreenWatchdogRef.current);
+        localScreenWatchdogRef.current = null;
+      }
+      setLocalScreenPreview(null);
+      setLocalScreenError("");
+      setScreenSharing(false);
+    }).then((fn) => {
+      if (!active) fn();
+      else unsubs.push(fn);
+    });
+    listen<string>("local_screen_error", (ev) => {
+      if (!active) return;
+      nativeScreenShareRef.current = false;
+      if (localScreenWatchdogRef.current !== null) {
+        window.clearTimeout(localScreenWatchdogRef.current);
+        localScreenWatchdogRef.current = null;
+      }
+      const errText = ev.payload || "Native screen capture failed to produce frames.";
+      setLocalScreenPreview(null);
+      setLocalScreenError(errText);
+      pushToast({
+        title: "SCREEN SHARE ERROR",
+        body: errText,
+        kind: "server",
+      });
+    }).then((fn) => {
+      if (!active) fn();
+      else unsubs.push(fn);
+    });
+    listen<{ device_name?: string; device_id?: string }>("device_revoked", (ev) => {
+      if (!active) return;
+      const label = ev.payload?.device_name || ev.payload?.device_id || "device";
+      pushToast({
+        title: "DEVICE SUBKEY REVOKED",
+        body: `Revocation certificate recorded for ${label}.`,
+        kind: "dm",
+      });
+    }).then((fn) => {
+      if (!active) fn();
+      else unsubs.push(fn);
+    });
     return () => {
       active = false;
       unsubs.forEach((u) => u());
@@ -1645,6 +1885,7 @@ export default function App() {
           reply_to_id: vm.reply_to_id ?? null,
           embed_json: vm.embed_json ?? null,
           attachments: vm.attachments ?? [],
+          expires_at: vm.expires_at ?? null,
         };
       });
     };
@@ -2246,6 +2487,349 @@ export default function App() {
     }
   };
 
+  const handleUnlockWithHardwareKey = async () => {
+    setAuthError("");
+    setAuthBusy(true);
+    try {
+      const profile = await invoke<VaultProfile>("unlock_vault_with_hardware_key");
+      setAccount({
+        username: profile.username,
+        secret_key: "[LOCKED_IN_RUST_VAULT]",
+        pubkey: profile.public_key.startsWith("ed25519_")
+          ? profile.public_key
+          : `ed25519_${profile.public_key}`,
+        account_tag: profile.account_tag,
+      });
+      setPasswordInput("");
+      setShowAuthModal(false);
+      pushToast({
+        title: "HARDWARE UNLOCK",
+        body: `Unlocked ${profile.account_tag} with FIDO2 key.`,
+        kind: "dm",
+      });
+    } catch (err: any) {
+      setAuthError(String(err));
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleLockVaultSession = async () => {
+    if (!isTauri) return;
+    stopLocalVideoCapture();
+    try {
+      await invoke("lock_vault_session");
+    } catch {
+      // ignore
+    }
+    setAccount(null);
+    setCircuitTelemetry(null);
+    setMessages([]);
+    setDeckMessages([]);
+    setVoiceSession(null);
+    setRemoteVideoFrames({});
+    revokeAllLocalPreviews();
+    setTempSignupSecret("");
+    setShowAuthModal(true);
+    setAuthTab("unlock");
+  };
+
+  useEffect(() => {
+    cameraOnRef.current = cameraOn;
+  }, [cameraOn]);
+
+  useEffect(() => {
+    return () => {
+      stopLocalVideoCapture();
+      Object.values(localPreviewUrlsRef.current).forEach((u) => {
+        try {
+          URL.revokeObjectURL(u);
+        } catch {
+          // ignore
+        }
+      });
+    };
+  }, []);
+
+  const stopVideoKind = (kind: "camera" | "screen") => {
+    const timerRef = kind === "camera" ? cameraTimerRef : screenTimerRef;
+    const streamRef = kind === "camera" ? cameraStreamRef : screenStreamRef;
+    if (timerRef.current !== null) {
+      window.clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+    if (kind === "camera") setCameraOn(false);
+    else {
+      if (nativeScreenShareRef.current) {
+        nativeScreenShareRef.current = false;
+        void invoke("stop_native_screen_share").catch(() => {});
+      }
+      if (localScreenWatchdogRef.current !== null) {
+        window.clearTimeout(localScreenWatchdogRef.current);
+        localScreenWatchdogRef.current = null;
+      }
+      localScreenGotFrameRef.current = false;
+      setLocalScreenPreview(null);
+      setLocalScreenError("");
+      setScreenSharing(false);
+    }
+  };
+
+  const stopLocalVideoCapture = () => {
+    stopVideoKind("camera");
+    stopVideoKind("screen");
+  };
+
+  const startVideoCaptureLoop = (
+    kind: "camera" | "screen",
+    stream: MediaStream,
+    deckId: string,
+    channel: string
+  ) => {
+    const preset = appPrefsRef.current.privacy.videoPreset || "720p15";
+    const targetWidth = preset === "480p15" ? 640 : 1280;
+    const targetHeight = preset === "480p15" ? 360 : 720;
+    const fps = preset === "720p30" ? 30 : 15;
+    const video = document.createElement("video");
+    video.srcObject = stream;
+    video.muted = true;
+    video.playsInline = true;
+    void video.play().catch(() => {});
+    const canvas = document.createElement("canvas");
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+    const ctx = canvas.getContext("2d");
+    let busy = false;
+    const timerRef = kind === "camera" ? cameraTimerRef : screenTimerRef;
+    timerRef.current = window.setInterval(() => {
+      if (busy || !ctx || video.readyState < 2) return;
+      busy = true;
+      try {
+        ctx.drawImage(video, 0, 0, targetWidth, targetHeight);
+        const dataUrl = canvas.toDataURL("image/jpeg", 0.55);
+        const comma = dataUrl.indexOf(",");
+        if (comma > 0) {
+          const dataB64 = dataUrl.slice(comma + 1);
+          if (kind === "screen") {
+            setLocalScreenPreview({
+              deck_id: deckId,
+              channel,
+              width: targetWidth,
+              height: targetHeight,
+              data_b64: dataB64,
+            });
+          }
+          const seq = videoSeqRef.current++;
+          void invoke("send_live_video_frame", {
+            deckId,
+            channel,
+            codec: "jpeg",
+            kind,
+            width: targetWidth,
+            height: targetHeight,
+            seq,
+            dataB64,
+          }).catch(() => {});
+        }
+      } finally {
+        busy = false;
+      }
+    }, Math.max(66, Math.round(1000 / Math.min(fps, 15))));
+  };
+
+  const toggleCameraShare = async () => {
+    if (!voiceSession) return;
+    const vDeck = decks.find((d) => d.deck_id === voiceSession.deck_id);
+    if (!vDeck || vDeck.transport_mode === "ghost") {
+      pushToast({ title: "VIDEO DISABLED", body: "Ghost Decks are strictly text-only.", kind: "server" });
+      return;
+    }
+    if (cameraOn) {
+      stopVideoKind("camera");
+      await invoke("update_voice_media_state", { cameraOn: false, screenSharing }).catch(() => {});
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 360 } });
+      cameraStreamRef.current = stream;
+      setCameraOn(true);
+      await invoke("update_voice_media_state", { cameraOn: true, screenSharing }).catch(() => {});
+      startVideoCaptureLoop("camera", stream, voiceSession.deck_id, voiceSession.channel);
+    } catch (err: any) {
+      const msg = String(err?.message || err || "");
+      const name = String(err?.name || "");
+      const lower = `${name} ${msg}`.toLowerCase();
+      const friendly =
+        name === "NotFoundError" ||
+        lower.includes("notfounderror") ||
+        lower.includes("requested device not found") ||
+        lower.includes("no camera") ||
+        lower.includes("0 device")
+          ? "No camera detected on this device"
+          : name === "NotAllowedError" || lower.includes("notallowederror")
+            ? "Camera permission was denied. Check your OS/WebKitGTK camera permissions."
+            : msg;
+      pushToast({ title: "CAMERA ERROR", body: friendly, kind: "server" });
+    }
+  };
+
+  const toggleScreenShare = async () => {
+    if (!voiceSession) return;
+    const vDeck = decks.find((d) => d.deck_id === voiceSession.deck_id);
+    if (!vDeck || vDeck.transport_mode === "ghost") {
+      pushToast({ title: "SCREEN SHARE DISABLED", body: "Ghost Decks are strictly text-only.", kind: "server" });
+      return;
+    }
+    if (screenSharing) {
+      stopVideoKind("screen");
+      await invoke("update_voice_media_state", { cameraOn, screenSharing: false }).catch(() => {});
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      screenStreamRef.current = stream;
+      setScreenSharing(true);
+      stream.getVideoTracks()[0]?.addEventListener("ended", () => {
+        stopVideoKind("screen");
+        void invoke("update_voice_media_state", { cameraOn: cameraOnRef.current, screenSharing: false }).catch(() => {});
+      });
+      await invoke("update_voice_media_state", { cameraOn, screenSharing: true }).catch(() => {});
+      startVideoCaptureLoop("screen", stream, voiceSession.deck_id, voiceSession.channel);
+    } catch (err: any) {
+      const rawMsg = String(err?.message || err || "");
+      const errName = String(err?.name || "");
+      const lower = `${errName} ${rawMsg}`.toLowerCase();
+      const isDeniedOrUnsupported =
+        errName === "NotAllowedError" ||
+        lower.includes("notallowederror") ||
+        lower.includes("permission denied") ||
+        lower.includes("not supported") ||
+        lower.includes("gstwebrtc") ||
+        lower.includes("webrtc") ||
+        lower.includes("gst-plugins-bad");
+      if (isTauri && isDeniedOrUnsupported) {
+        try {
+          const preset = appPrefsRef.current.privacy.videoPreset || "720p15";
+          const targetW = preset === "480p15" ? 640 : 1280;
+          const targetH = preset === "480p15" ? 360 : 720;
+          localScreenGotFrameRef.current = false;
+          setLocalScreenError("");
+          if (localScreenWatchdogRef.current !== null) {
+            window.clearTimeout(localScreenWatchdogRef.current);
+          }
+          const backend = await invoke<string>("start_native_screen_share", {
+            deckId: voiceSession.deck_id,
+            channel: voiceSession.channel,
+            width: targetW,
+            height: targetH,
+            fps: preset === "720p30" ? 10 : 5,
+          });
+          nativeScreenShareRef.current = true;
+          setScreenSharing(true);
+          localScreenWatchdogRef.current = window.setTimeout(() => {
+            if (!localScreenGotFrameRef.current) {
+              setLocalScreenError((prev) =>
+                prev ||
+                `No screen frame arrived within 5s from native backend (${backend}). Check app stdout/stderr logs for capture errors.`
+              );
+            }
+          }, 5000);
+          await invoke("update_voice_media_state", { cameraOn, screenSharing: true }).catch(() => {});
+          pushToast({
+            title: "SCREEN SHARE (NATIVE)",
+            body: `WebKitGTK denied getDisplayMedia(); switched to native capture (${backend}).`,
+            kind: "server",
+          });
+          return;
+        } catch (fallbackErr: any) {
+          pushToast({
+            title: "SCREEN SHARE ERROR",
+            body: `Browser error: ${rawMsg} | Native fallback failed: ${String(fallbackErr?.message || fallbackErr)}`,
+            kind: "server",
+          });
+          return;
+        }
+      }
+      pushToast({ title: "SCREEN SHARE ERROR", body: rawMsg, kind: "server" });
+    }
+  };
+
+  // Query hardware unlock status when auth modal is on unlock tab
+  useEffect(() => {
+    if (!isTauri || !showAuthModal || authTab !== "unlock") return;
+    invoke<HardwareUnlockStatus>("get_hardware_unlock_status")
+      .then(setHwUnlockStatus)
+      .catch(() => setHwUnlockStatus(null));
+  }, [showAuthModal, authTab]);
+
+  // Poll circuit/transport telemetry every 5s when unlocked
+  useEffect(() => {
+    if (!isTauri || !account) return;
+    let cancelled = false;
+    const poll = () => {
+      invoke<CircuitTelemetry>("get_circuit_telemetry", {
+        activeDeckId: navMode === "server" && activeDeckId ? activeDeckId : null,
+      })
+        .then((t) => {
+          if (!cancelled) setCircuitTelemetry(t);
+        })
+        .catch(() => {});
+    };
+    poll();
+    const timer = window.setInterval(poll, 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [account, navMode, activeDeckId]);
+
+  // Run one quiet Tor-routed update check per session (backend skips if update_policy == "manual").
+  useEffect(() => {
+    if (!isTauri || !account || !circuitTelemetry?.tor_online || didAutoCheckUpdateRef.current) {
+      return;
+    }
+    didAutoCheckUpdateRef.current = true;
+    invoke<{
+      current_version: string;
+      latest_version: string;
+      update_available: boolean;
+      release_notes: string;
+      html_url: string;
+      published_at: string;
+      policy: string;
+      skipped: boolean;
+    }>("check_for_update", { force: false })
+      .then((res) => {
+        if (!res.skipped && res.update_available) {
+          setUpdateInfo(res);
+          setUpdateBannerDismissed(false);
+        }
+      })
+      .catch(() => {});
+  }, [account, circuitTelemetry?.tor_online]);
+
+  // Lightweight 1s countdown ticker only when expiring messages are present
+  const hasExpiringMessages =
+    messages.some((m) => Boolean(m.expires_at)) || deckMessages.some((m) => Boolean(m.expires_at));
+  useEffect(() => {
+    if (!hasExpiringMessages) return;
+    setExpiryNowMs(Date.now());
+    const timer = window.setInterval(() => setExpiryNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [hasExpiringMessages]);
+
+  const formatExpiryCountdown = (expiresAt?: number | null): string | null => {
+    if (!expiresAt) return null;
+    const diffSec = Math.max(0, Math.ceil((expiresAt - expiryNowMs) / 1000));
+    if (diffSec < 60) return `${diffSec}s`;
+    if (diffSec < 3600) return `${Math.ceil(diffSec / 60)}m`;
+    return `${Math.ceil(diffSec / 3600)}h`;
+  };
+
   const handleCreateAccount = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError("");
@@ -2365,12 +2949,15 @@ export default function App() {
     try {
       const profile = await invoke<VaultProfile>("finalize_linked_vault", {
         localPassword: linkLocalPassword,
+        ephemeralOnly: ephemeralLinkOnly,
       });
-      await invoke("set_keyring_remember", {
-        username: profile.username,
-        password: linkLocalPassword,
-        remember: rememberOnDevice,
-      }).catch(() => {});
+      if (!ephemeralLinkOnly) {
+        await invoke("set_keyring_remember", {
+          username: profile.username,
+          password: linkLocalPassword,
+          remember: rememberOnDevice,
+        }).catch(() => {});
+      }
       setAccount({
         username: profile.username,
         secret_key: "[LOCKED_IN_RUST_VAULT]",
@@ -2384,10 +2971,14 @@ export default function App() {
       setLinkReceiverBundle(null);
       setLinkLocalPassword("");
       setLinkLocalPasswordConfirm("");
+      const wasEphemeral = ephemeralLinkOnly;
+      setEphemeralLinkOnly(false);
       setShowAuthModal(false);
       pushToast({
-        title: "DEVICE LINKED",
-        body: `Synced encrypted vault for ${profile.account_tag}.`,
+        title: wasEphemeral ? "EPHEMERAL SESSION ACTIVE" : "DEVICE LINKED",
+        body: wasEphemeral
+          ? `RAM-only vault loaded for ${profile.account_tag}. Wiped on lock/exit.`
+          : `Synced encrypted vault for ${profile.account_tag}.`,
         kind: "dm",
       });
     } catch (err: any) {
@@ -2466,6 +3057,8 @@ export default function App() {
 
   const handleLeaveVoice = async () => {
     if (!isTauri) return;
+    stopLocalVideoCapture();
+    setRemoteVideoFrames({});
     try {
       await invoke("leave_voice_channel");
     } catch {
@@ -2607,6 +3200,10 @@ export default function App() {
             text: vm.content,
             timestamp: String(vm.timestamp),
             status: vm.status,
+            reply_to_id: vm.reply_to_id ?? null,
+            embed_json: vm.embed_json ?? null,
+            attachments: vm.attachments ?? [],
+            expires_at: vm.expires_at ?? null,
           };
         });
         setMessages((prev) => {
@@ -2780,6 +3377,8 @@ export default function App() {
         : undefined;
       return { file, name, size: file.size, mimeType, previewUrl };
     });
+    const isGhost = navMode === "server" && activeDeck?.transport_mode === "ghost";
+    setStripExifStaged(isGhost ? true : Boolean(appPrefsRef.current.privacy?.stripExifDefaultLive));
   };
 
   const handleComposerPaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
@@ -2829,29 +3428,58 @@ export default function App() {
     channel: string | null,
     messageId: string,
     transferId: string,
-    staged: { file: File; name: string; size: number; mimeType: string; previewUrl?: string }
+    staged: { file: File; name: string; size: number; mimeType: string; previewUrl?: string },
+    stripExif = false
   ) => {
     if (!isTauri) return;
     setFileTransferBusy(true);
+    let stagedPath: string | null = null;
     try {
-      const buf = new Uint8Array(await staged.file.arrayBuffer());
-      let bin = "";
-      const step = 0x8000;
-      for (let i = 0; i < buf.length; i += step) {
-        bin += String.fromCharCode(...buf.subarray(i, i + step));
+      stagedPath = await invoke<string>("begin_chunked_file_upload", {
+        fileName: staged.name,
+        totalBytes: staged.size,
+      });
+      const CHUNK_SIZE = 2 * 1024 * 1024;
+      for (let offset = 0; offset < staged.file.size; offset += CHUNK_SIZE) {
+        const slice = staged.file.slice(offset, offset + CHUNK_SIZE);
+        const buf = new Uint8Array(await slice.arrayBuffer());
+        let bin = "";
+        const step = 0x8000;
+        for (let i = 0; i < buf.length; i += step) {
+          bin += String.fromCharCode(...buf.subarray(i, i + step));
+        }
+        await invoke("append_chunked_file_upload", {
+          stagedPath,
+          chunkB64: btoa(bin),
+        });
       }
-      await invoke("send_file_bytes_transfer", {
+      await invoke("commit_chunked_file_upload", {
+        stagedPath,
         targetMode,
         targetId,
         channel,
         fileName: staged.name,
-        bytesB64: btoa(bin),
         messageId,
         transferId,
         mimeType: staged.mimeType,
+        stripExif,
+      });
+      stagedPath = null;
+      setFailedFileRetries((prev) => {
+        if (!prev[transferId]) return prev;
+        const next = { ...prev };
+        delete next[transferId];
+        return next;
       });
     } catch (err: any) {
+      if (stagedPath) {
+        void invoke("abort_chunked_file_upload", { stagedPath }).catch(() => {});
+      }
       const msg = String(err);
+      setFailedFileRetries((prev) => ({
+        ...prev,
+        [transferId]: { targetMode, targetId, channel, messageId, transferId, staged, stripExif },
+      }));
       const lower = msg.toLowerCase();
       const title =
         lower.includes("disabled in this deck") ||
@@ -2917,15 +3545,22 @@ export default function App() {
 
     emitTyping(false);
 
+    const sendNavMode = navMode;
+    const sendContact = activeContact;
+    const sendDeckId = activeDeckId;
+    const sendChannel = activeChannel;
+
     const nowMs = Date.now();
     const messageId =
-      navMode === "server"
+      sendNavMode === "server"
         ? `dmsg_${nowMs}_${Math.random().toString(16).slice(2, 10)}`
         : generateId();
     const textToSend = hasText
       ? expandSlashCommand(inputText, account?.username || identity.alias || "operator")
       : "";
     const replyId = replyingTo?.id ?? null;
+    const expiresAt = messageExpirySecs > 0 ? nowMs + messageExpirySecs * 1000 : null;
+    const stripExifForUpload = stripExifStaged;
 
     let transferId: string | null = null;
     const attachments: MessageAttachment[] = [];
@@ -2963,23 +3598,24 @@ export default function App() {
       }
     }
 
-    if (navMode === "dm" && activeContact) {
-      const targetAddr = (!activeContact.addr || activeContact.addr === "inbound_circuit")
+    if (sendNavMode === "dm" && sendContact) {
+      const targetAddr = (!sendContact.addr || sendContact.addr === "inbound_circuit")
         ? "127.0.0.1:9877"
-        : activeContact.addr;
+        : sendContact.addr;
 
       const optimisticPacket: Packet = {
         kind: "dm",
         id: messageId,
         sender_pubkey: identity.pubkey,
         sender_alias: identity.alias,
-        recipient_pubkey: activeContact.pubkey || "pending",
+        recipient_pubkey: sendContact.pubkey || "pending",
         text: textToSend,
         timestamp: String(nowMs),
         status: "queued",
         reply_to_id: replyId,
         embed_json: embedJson,
         attachments,
+        expires_at: expiresAt,
       };
 
       setMessages((prev) => [...prev, optimisticPacket]);
@@ -2987,7 +3623,7 @@ export default function App() {
       if (isTauri) {
         const savedOk = await invoke("send_message", {
           id: messageId,
-          peerPubkey: activeContact.pubkey || "pending",
+          peerPubkey: sendContact.pubkey || "pending",
           targetAddr,
           senderPubkey: identity.pubkey,
           senderAlias: identity.alias,
@@ -2996,6 +3632,7 @@ export default function App() {
           replyToId: replyId,
           embedJson,
           attachments: attachments.length > 0 ? attachments : null,
+          expiresAt,
         })
           .then(() => true)
           .catch((err) => {
@@ -3009,16 +3646,17 @@ export default function App() {
         if (savedOk && staged && transferId) {
           void uploadStagedAttachment(
             "dm",
-            activeContact.pubkey || "pending",
+            sendContact.pubkey || "pending",
             null,
             messageId,
             transferId,
-            staged
+            staged,
+            stripExifForUpload
           );
         }
       }
-    } else if (navMode === "server") {
-      const deck = decks.find((d) => d.deck_id === activeDeckId);
+    } else if (sendNavMode === "server") {
+      const deck = decks.find((d) => d.deck_id === sendDeckId);
       if (!deck) return;
       if (revokedDecks[deck.deck_id]) {
         pushToast({
@@ -3035,11 +3673,12 @@ export default function App() {
           const saved = await invoke<VaultDeckMessage>("send_deck_message", {
             id: messageId,
             deckId: deck.deck_id,
-            channel: activeChannel,
+            channel: sendChannel,
             content: textToSend,
             replyToId: replyId,
             embedJson,
             attachments: attachments.length > 0 ? attachments : null,
+            expiresAt,
           });
           setDeckMessages((prev) => {
             if (prev.some((m) => m.id === saved.id)) return prev;
@@ -3049,10 +3688,11 @@ export default function App() {
             void uploadStagedAttachment(
               "deck",
               deck.deck_id,
-              activeChannel,
+              sendChannel,
               saved.id,
               transferId,
-              staged
+              staged,
+              stripExifForUpload
             );
           }
         } catch (err) {
@@ -3601,6 +4241,7 @@ export default function App() {
             reply_to_id: dm.reply_to_id ?? null,
             embed_json: dm.embed_json ?? null,
             attachments: dm.attachments ?? [],
+            expires_at: dm.expires_at ?? null,
           }))
       : [];
 
@@ -3666,7 +4307,13 @@ export default function App() {
               </span>
               <span className="text-[9px] font-mono text-slate-500 uppercase">NOW</span>
             </div>
-            <p className="text-xs text-slate-300 line-clamp-2 break-words">{toast.body}</p>
+            <p
+              className={`text-xs text-slate-300 break-words whitespace-pre-wrap ${
+                /error|failed|denied|blocked/i.test(toast.title) ? "" : "line-clamp-2"
+              }`}
+            >
+              {toast.body}
+            </p>
           </div>
         ))}
       </div>
@@ -3700,7 +4347,19 @@ export default function App() {
                 }`}
               />
               <span className={isTorOnline ? "text-emerald-300" : "text-amber-300"}>
-                {isTorOnline ? "Tor v3" : "Bootstrapping"}
+                {circuitTelemetry
+                  ? circuitTelemetry.active_transport === "ghost-tor-v3"
+                    ? "GHOST TOR"
+                    : circuitTelemetry.active_transport === "iroh-quic"
+                      ? circuitTelemetry.path_kind === "direct"
+                        ? `QUIC DIRECT${circuitTelemetry.peer_rtt_ms != null ? ` · ${circuitTelemetry.peer_rtt_ms}ms` : ""}`
+                        : `QUIC RELAY${circuitTelemetry.peer_rtt_ms != null ? ` · ${circuitTelemetry.peer_rtt_ms}ms` : ""}`
+                      : circuitTelemetry.tor_online
+                        ? `TOR ${circuitTelemetry.tor_hops || 3}-HOP`
+                        : "Bootstrapping"
+                  : isTorOnline
+                    ? "TOR 3-HOP"
+                    : "Bootstrapping"}
               </span>
             </button>
 
@@ -3756,7 +4415,26 @@ export default function App() {
           </div>
         </div>
 
-        {/* Right: Single Clean Settings Gear Button */}
+        {/* Right: Ephemeral Badge, Lock Button & Settings Gear */}
+        <div className="flex items-center gap-2">
+          {circuitTelemetry?.ephemeral_session && (
+            <span
+              className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/40 text-[9px] font-mono font-bold text-amber-300 uppercase tracking-wider"
+              title="RAM-only session: vault is never written to disk and is wiped on lock or exit"
+            >
+              RAM-ONLY
+            </span>
+          )}
+          {account && (
+            <button
+              type="button"
+              onClick={handleLockVaultSession}
+              className="px-2 py-1 rounded bg-white/[0.03] hover:bg-rose-500/15 border border-white/[0.08] hover:border-rose-400/40 text-[10px] font-mono text-slate-300 hover:text-rose-200 uppercase tracking-wider cursor-pointer transition-colors"
+              title="Lock vault & zeroize session keys"
+            >
+              LOCK
+            </button>
+          )}
         <button
           type="button"
           onClick={() => {
@@ -3782,7 +4460,108 @@ export default function App() {
           </svg>
           <span className="text-[11px] font-mono hidden sm:inline">Settings</span>
         </button>
+        </div>
       </header>
+
+      {/* Subtle Dismissible Single-Track Update Banner */}
+      {updateInfo?.update_available && !updateBannerDismissed && (
+        <div className="flex-shrink-0 px-3 sm:px-4 py-1.5 bg-cyan-950/50 border-b border-cyan-500/30 flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] z-10">
+          <div className="inline-flex items-center gap-2 text-cyan-200 font-bold uppercase tracking-wider">
+            <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 shadow-[0_0_8px_#22d3ee]" />
+            <span>v{updateInfo.latest_version} Available</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setShowReleaseNotesModal(true)}
+              className="px-2 py-0.5 rounded bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.12] text-slate-200 uppercase cursor-pointer"
+            >
+              What's New
+            </button>
+            <button
+              type="button"
+              disabled={updateInstallBusy}
+              onClick={async () => {
+                setUpdateInstallBusy(true);
+                try {
+                  const res = await invoke<{
+                    installed: boolean;
+                    manual_required: boolean;
+                    html_url: string;
+                    message: string;
+                  }>("install_update", { htmlUrl: updateInfo.html_url });
+                  pushToast({
+                    title: res.manual_required ? "MANUAL UPDATE" : "UPDATING",
+                    body: res.message,
+                    kind: "dm",
+                  });
+                } catch (e) {
+                  pushToast({ title: "UPDATE ERROR", body: String(e), kind: "dm" });
+                } finally {
+                  setUpdateInstallBusy(false);
+                }
+              }}
+              className="px-2.5 py-0.5 rounded bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold uppercase cursor-pointer disabled:opacity-50"
+            >
+              {updateInstallBusy ? "Checking…" : "Update & Restart"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setUpdateBannerDismissed(true)}
+              className="px-2 py-0.5 rounded bg-white/[0.03] hover:bg-white/[0.08] border border-white/[0.08] text-slate-400 hover:text-slate-200 uppercase cursor-pointer"
+            >
+              Stay on v{updateInfo.current_version}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: RELEASE NOTES ("What's New") */}
+      {showReleaseNotesModal && updateInfo && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-lg max-h-[80vh] flex flex-col p-5 rounded-xl bg-[#0b0e15] border border-cyan-500/35 shadow-2xl space-y-3 font-mono">
+            <div className="flex items-center justify-between gap-2 border-b border-white/[0.08] pb-2">
+              <div>
+                <div className="text-xs font-bold text-cyan-300 uppercase tracking-wider">
+                  What's New — NullPoint v{updateInfo.latest_version}
+                </div>
+                {updateInfo.published_at && (
+                  <div className="text-[10px] text-slate-500">
+                    Published {updateInfo.published_at.slice(0, 10)}
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowReleaseNotesModal(false)}
+                className="text-xs text-slate-400 hover:text-white cursor-pointer"
+              >
+                [ESC]
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-3 rounded bg-black/60 border border-white/[0.08] text-xs font-sans text-slate-200 whitespace-pre-wrap break-words leading-relaxed">
+              {updateInfo.release_notes || "No release notes provided for this version."}
+            </div>
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <a
+                href={updateInfo.html_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[10px] text-cyan-300 underline"
+              >
+                Open on GitHub
+              </a>
+              <button
+                type="button"
+                onClick={() => setShowReleaseNotesModal(false)}
+                className="px-3 py-1.5 rounded bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-[10px] text-slate-200 uppercase cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* MAIN WORKSPACE */}
       <div className="flex flex-1 min-h-0 min-w-0 overflow-hidden">
@@ -4424,6 +5203,7 @@ export default function App() {
                           const inThisVoice =
                             voiceSession?.deck_id === activeDeck.deck_id;
                           return (
+                          <>
                           <button
                             type="button"
                             disabled={!inThisVoice && !myDeckPerms.connect_voice}
@@ -4453,6 +5233,13 @@ export default function App() {
                               ? `● #${voiceSession?.channel}`
                               : `🔊 JOIN #${defaultVoiceCh}`}
                           </button>
+                          {inThisVoice && screenSharing && (
+                            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-rose-500/20 border border-rose-400/50 text-[9px] font-mono font-bold text-rose-200 uppercase tracking-wider flex-shrink-0 animate-pulse">
+                              <span className="w-1.5 h-1.5 rounded-full bg-rose-400 shadow-[0_0_6px_#fb7185]" />
+                              SHARING SCREEN
+                            </span>
+                          )}
+                          </>
                           );
                         })() : (
                           <span
@@ -4829,6 +5616,88 @@ export default function App() {
               </div>
 
               {/* Signed Packet Stream */}
+              {/* Live Deck Screen-Share & Video Stage (Discord-style self-preview + remote tiles) */}
+              {navMode === "server" &&
+                activeDeck &&
+                activeDeck.transport_mode === "live" &&
+                voiceSession?.deck_id === activeDeck.deck_id &&
+                (() => {
+                  const stageRemote = Object.values(remoteVideoFrames).filter(
+                    (f) => f.deck_id === voiceSession.deck_id && f.channel === voiceSession.channel
+                  );
+                  const showSelf = screenSharing;
+                  const selfFrame =
+                    localScreenPreview && localScreenPreview.deck_id === voiceSession.deck_id
+                      ? localScreenPreview
+                      : null;
+                  if (!showSelf && stageRemote.length === 0) return null;
+                  return (
+                    <div className="flex-shrink-0 border-b border-white/[0.08] bg-[#06080d]/95 px-3 sm:px-5 py-3">
+                      <div className="flex items-center justify-between gap-2 mb-2 font-mono">
+                        <div className="flex items-center gap-2 text-[10px] uppercase tracking-wider text-slate-300">
+                          <span className="w-2 h-2 rounded-full bg-rose-400 animate-pulse shadow-[0_0_8px_#fb7185]" />
+                          <span>LIVE STAGE // #{voiceSession.channel}</span>
+                        </div>
+                        {screenSharing && (
+                          <button
+                            type="button"
+                            onClick={toggleScreenShare}
+                            className="px-2.5 py-1 rounded bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/50 text-[10px] font-bold text-rose-200 uppercase cursor-pointer"
+                          >
+                            Stop Sharing
+                          </button>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 max-w-5xl mx-auto">
+                        {showSelf && (
+                          <div className="relative rounded-lg overflow-hidden border border-rose-400/50 bg-black shadow-[0_0_20px_rgba(244,63,94,0.12)] min-h-[144px] flex items-center justify-center">
+                            {selfFrame ? (
+                              <img
+                                src={`data:image/jpeg;base64,${selfFrame.data_b64}`}
+                                alt="Your shared screen preview"
+                                className="w-full max-h-60 object-contain bg-black"
+                              />
+                            ) : localScreenError ? (
+                              <span className="px-4 text-center text-[11px] font-mono text-rose-300 break-words">
+                                {localScreenError}
+                              </span>
+                            ) : (
+                              <span className="text-[11px] font-mono text-slate-400 animate-pulse">
+                                Capturing screen frame…
+                              </span>
+                            )}
+                            <div className="absolute top-2 left-2 inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-black/80 border border-rose-400/50 text-[9px] font-mono font-bold text-rose-200 uppercase animate-pulse">
+                              <span className="w-1.5 h-1.5 rounded-full bg-rose-400" />
+                              YOU · SHARING SCREEN
+                            </div>
+                            <button
+                              type="button"
+                              onClick={toggleScreenShare}
+                              className="absolute top-2 right-2 px-2 py-0.5 rounded bg-rose-600/90 hover:bg-rose-500 border border-rose-300/60 text-[9px] font-mono font-bold text-white uppercase cursor-pointer shadow-lg"
+                            >
+                              Stop Sharing
+                            </button>
+                          </div>
+                        )}
+                        {stageRemote.map((tile) => (
+                          <div
+                            key={`${tile.sender_pubkey}:${tile.kind}`}
+                            className="relative rounded-lg overflow-hidden border border-cyan-500/35 bg-black"
+                          >
+                            <img
+                              src={`data:image/jpeg;base64,${tile.data_b64}`}
+                              alt={`${tile.sender_alias} ${tile.kind}`}
+                              className="w-full max-h-60 object-contain bg-black"
+                            />
+                            <div className="absolute bottom-2 left-2 px-2 py-0.5 rounded bg-black/80 border border-white/[0.12] text-[9px] font-mono text-cyan-200 uppercase">
+                              {tile.sender_alias} · {tile.kind}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })()}
               <div className="flex-1 overflow-y-auto px-3 sm:px-5 py-4 min-w-0">
                 <div className="w-full max-w-5xl mx-auto space-y-3 min-w-0">
                 {currentMessages.length === 0 ? (
@@ -5044,6 +5913,18 @@ export default function App() {
                                 [{m.status.toUpperCase()}]
                               </span>
                             )}
+                            {m.expires_at && (() => {
+                              const expLabel = formatExpiryCountdown(m.expires_at);
+                              if (!expLabel) return null;
+                              return (
+                                <span
+                                  className="text-[9px] font-mono font-bold uppercase px-1.5 py-0.5 rounded border bg-amber-500/15 text-amber-300 border-amber-500/35"
+                                  title="Burn-after-read / expiring message"
+                                >
+                                  ⏱ {expLabel}
+                                </span>
+                              );
+                            })()}
                             <span className="text-[10px] font-mono text-slate-500">
                               {formatMessageTimestamp(m.timestamp)}
                             </span>
@@ -5223,8 +6104,30 @@ export default function App() {
                                           </span>
                                         )}
                                         {isError && (
-                                          <span className="text-rose-400 truncate">
-                                            {ft?.error || "Transfer failed"}
+                                          <span className="inline-flex items-center gap-1.5 text-rose-400 truncate">
+                                            <span className="truncate">{ft?.error || "Transfer failed"}</span>
+                                            {failedFileRetries[att.transfer_id] && (
+                                              <button
+                                                type="button"
+                                                onClick={() => {
+                                                  const r = failedFileRetries[att.transfer_id];
+                                                  if (r) {
+                                                    void uploadStagedAttachment(
+                                                      r.targetMode,
+                                                      r.targetId,
+                                                      r.channel,
+                                                      r.messageId,
+                                                      r.transferId,
+                                                      r.staged,
+                                                      r.stripExif
+                                                    );
+                                                  }
+                                                }}
+                                                className="px-1.5 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/40 text-[9px] font-bold uppercase text-rose-200 cursor-pointer flex-shrink-0"
+                                              >
+                                                Retry
+                                              </button>
+                                            )}
                                           </span>
                                         )}
                                         {!isActive && !isComplete && !isError && (
@@ -5461,8 +6364,28 @@ export default function App() {
                         <div className="text-cyan-200 truncate max-w-[240px]">
                           {pendingAttachment.name}
                         </div>
-                        <div className="text-[10px] text-slate-400">
-                          {formatBytes(pendingAttachment.size)} · Ready to send with message
+                        <div className="text-[10px] text-slate-400 flex items-center gap-2">
+                          <span>{formatBytes(pendingAttachment.size)} · Ready to send</span>
+                          {pendingAttachment.mimeType.startsWith("image/") && (() => {
+                            const isGhostStaged = navMode === "server" && activeDeck?.transport_mode === "ghost";
+                            return (
+                            <label
+                              className={`inline-flex items-center gap-1 select-none ${
+                                isGhostStaged ? "text-emerald-300/80 cursor-not-allowed" : "text-emerald-300 cursor-pointer"
+                              }`}
+                              title={isGhostStaged ? "EXIF stripping is always enforced on Ghost Decks" : "Strip image metadata (EXIF/tEXt/eXIf) before sending"}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={isGhostStaged ? true : stripExifStaged}
+                                disabled={isGhostStaged}
+                                onChange={(e) => setStripExifStaged(e.target.checked)}
+                                className="accent-emerald-400"
+                              />
+                              <span>STRIP EXIF</span>
+                            </label>
+                            );
+                          })()}
                         </div>
                       </div>
                       <button
@@ -5562,6 +6485,22 @@ export default function App() {
                     }
                     className="flex-1 bg-black/50 border border-white/[0.1] rounded-md px-3.5 py-2 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400 font-sans"
                   />
+                  <select
+                    value={messageExpirySecs}
+                    onChange={(e) => setMessageExpirySecs(Number(e.target.value))}
+                    title="Auto-expire message timer"
+                    className={`px-2 py-2 rounded border font-mono text-[10px] uppercase cursor-pointer focus:outline-none ${
+                      messageExpirySecs > 0
+                        ? "bg-amber-500/15 border-amber-400/45 text-amber-300"
+                        : "bg-white/[0.03] border-white/[0.08] text-slate-400"
+                    }`}
+                  >
+                    <option value={0} className="bg-[#0b0e15] text-slate-300">⏱ Off</option>
+                    <option value={30} className="bg-[#0b0e15] text-amber-300">⏱ 30s</option>
+                    <option value={300} className="bg-[#0b0e15] text-amber-300">⏱ 5m</option>
+                    <option value={3600} className="bg-[#0b0e15] text-amber-300">⏱ 1h</option>
+                    <option value={86400} className="bg-[#0b0e15] text-amber-300">⏱ 24h</option>
+                  </select>
                   <button
                     type="submit"
                     disabled={(!inputText.trim() && !pendingAttachment) || (Boolean(pendingAttachment) && fileTransferBusy)}
@@ -6357,6 +7296,113 @@ export default function App() {
               {voiceSession.deafened ? "UNDEAFEN" : "DEAFEN"}
             </button>
           </div>
+          {(() => {
+            const vDeck = decks.find((d) => d.deck_id === voiceSession.deck_id);
+            const isGhostVoice = !vDeck || vDeck.transport_mode === "ghost";
+            const snap = deckPermissionsByDeck[voiceSession.deck_id];
+            const mems = deckMembers[voiceSession.deck_id] || [];
+            const perms = resolveEffectivePermissions(vDeck, snap, mems, myPubkeyNormalized);
+            const canStream = !isGhostVoice && perms.stream_video;
+            const streamTip = isGhostVoice
+              ? "Ghost Decks are strictly text-only"
+              : !perms.stream_video
+                ? "Missing Stream Video permission"
+                : undefined;
+            const remoteTiles = Object.values(remoteVideoFrames).filter(
+              (f) => f.deck_id === voiceSession.deck_id && f.channel === voiceSession.channel
+            );
+            return (
+              <>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    disabled={!canStream && !cameraOn}
+                    onClick={toggleCameraShare}
+                    title={streamTip || (cameraOn ? "Stop Camera" : "Share Camera (E2EE)")}
+                    className={`flex-1 py-1.5 rounded border text-[10px] font-bold uppercase ${
+                      cameraOn
+                        ? "bg-cyan-500/20 border-cyan-400/50 text-cyan-200 cursor-pointer"
+                        : !canStream
+                          ? "bg-white/[0.02] border-white/[0.06] text-slate-600 cursor-not-allowed"
+                          : "bg-white/[0.05] hover:bg-white/[0.1] border-white/[0.1] text-slate-200 cursor-pointer"
+                    }`}
+                  >
+                    {cameraOn ? "CAM ON" : "CAM"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canStream && !screenSharing}
+                    onClick={toggleScreenShare}
+                    title={streamTip || (screenSharing ? "Stop Screen Share" : "Share Screen (E2EE)")}
+                    className={`flex-1 py-1.5 rounded border text-[10px] font-bold uppercase inline-flex items-center justify-center gap-1.5 ${
+                      screenSharing
+                        ? "bg-rose-500/20 border-rose-400/60 text-rose-200 cursor-pointer animate-pulse"
+                        : !canStream
+                          ? "bg-white/[0.02] border-white/[0.06] text-slate-600 cursor-not-allowed"
+                          : "bg-white/[0.05] hover:bg-white/[0.1] border-white/[0.1] text-slate-200 cursor-pointer"
+                    }`}
+                  >
+                    {screenSharing ? (
+                      <>
+                        <span className="w-1.5 h-1.5 rounded-full bg-rose-400 shadow-[0_0_6px_#fb7185]" />
+                        <span>SHARING SCREEN</span>
+                      </>
+                    ) : (
+                      "SCREEN"
+                    )}
+                  </button>
+                </div>
+                {(remoteTiles.length > 0 || screenSharing) && (
+                  <div className="grid grid-cols-1 gap-1.5 pt-1">
+                    {screenSharing && (
+                      <div className="relative rounded-lg overflow-hidden border border-rose-400/50 bg-black min-h-[112px] flex items-center justify-center">
+                        {localScreenPreview && localScreenPreview.deck_id === voiceSession.deck_id ? (
+                          <img
+                            src={`data:image/jpeg;base64,${localScreenPreview.data_b64}`}
+                            alt="Your shared screen preview"
+                            className="w-full h-36 object-contain bg-black"
+                          />
+                        ) : localScreenError ? (
+                          <span className="px-2 text-center text-[9px] font-mono text-rose-300 break-words">
+                            {localScreenError}
+                          </span>
+                        ) : (
+                          <span className="text-[10px] font-mono text-slate-400 animate-pulse">
+                            Capturing screen frame…
+                          </span>
+                        )}
+                        <div className="absolute bottom-1 left-1.5 px-1.5 py-0.5 rounded bg-black/80 border border-rose-400/40 text-[9px] text-rose-200 uppercase">
+                          YOU · SCREEN
+                        </div>
+                        <button
+                          type="button"
+                          onClick={toggleScreenShare}
+                          className="absolute top-1 right-1.5 px-1.5 py-0.5 rounded bg-rose-600/90 hover:bg-rose-500 border border-rose-300/50 text-[8px] font-bold text-white uppercase cursor-pointer"
+                        >
+                          Stop Sharing
+                        </button>
+                      </div>
+                    )}
+                    {remoteTiles.map((tile) => (
+                      <div
+                        key={`${tile.sender_pubkey}:${tile.kind}`}
+                        className="relative rounded-lg overflow-hidden border border-cyan-500/30 bg-black"
+                      >
+                        <img
+                          src={`data:image/jpeg;base64,${tile.data_b64}`}
+                          alt={`${tile.sender_alias} ${tile.kind}`}
+                          className="w-full h-36 object-contain bg-black"
+                        />
+                        <div className="absolute bottom-1 left-1.5 px-1.5 py-0.5 rounded bg-black/75 border border-white/[0.1] text-[9px] text-cyan-200 uppercase">
+                          {tile.sender_alias} · {tile.kind}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </>
+            );
+          })()}
         </div>
         );
       })()}
@@ -6677,6 +7723,16 @@ export default function App() {
                 >
                   {authBusy ? "DERIVING KEY (ARGON2ID)..." : "UNLOCK VAULT"}
                 </button>
+                {hwUnlockStatus?.enrolled && (
+                  <button
+                    type="button"
+                    disabled={authBusy}
+                    onClick={handleUnlockWithHardwareKey}
+                    className="w-full py-2 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/40 disabled:opacity-50 text-emerald-200 font-bold text-[11px] uppercase tracking-wider cursor-pointer"
+                  >
+                    UNLOCK WITH {hwUnlockStatus.label || "YUBIKEY / FIDO2"}
+                  </button>
+                )}
               </form>
             )}
 
@@ -6866,10 +7922,24 @@ export default function App() {
                         required
                       />
                     </div>
-                    <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer select-none">
+                    <label className="flex items-center gap-2 text-[11px] text-amber-300 cursor-pointer select-none">
                       <input
                         type="checkbox"
-                        checked={rememberOnDevice}
+                        checked={ephemeralLinkOnly}
+                        onChange={(e) => setEphemeralLinkOnly(e.target.checked)}
+                        className="accent-amber-400"
+                      />
+                      Ephemeral Session (RAM-only — do not write vault to disk)
+                    </label>
+                    <label
+                      className={`flex items-center gap-2 text-[11px] cursor-pointer select-none ${
+                        ephemeralLinkOnly ? "text-slate-500 opacity-60" : "text-slate-300"
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        disabled={ephemeralLinkOnly}
+                        checked={ephemeralLinkOnly ? false : rememberOnDevice}
                         onChange={(e) => setRememberOnDevice(e.target.checked)}
                         className="accent-cyan-400"
                       />
@@ -6882,7 +7952,9 @@ export default function App() {
                     >
                       {linkReceiverBusy
                         ? "ENCRYPTING & UNLOCKING..."
-                        : "ENCRYPT & ENTER NULLPOINT"}
+                        : ephemeralLinkOnly
+                          ? "OPEN RAM-ONLY SESSION"
+                          : "ENCRYPT & ENTER NULLPOINT"}
                     </button>
                   </form>
                 ) : linkReceiverSas ? (

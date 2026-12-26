@@ -1,5 +1,13 @@
 export type SoundPreset = "telemetry" | "chime" | "pulse" | "sonar" | "classic" | "none";
 export type InputMode = "vad" | "ptt";
+export type VideoPreset = "480p15" | "720p15" | "720p30";
+export type VideoCodec = "jpeg" | "webm";
+
+export interface PrivacyPrefs {
+  stripExifDefaultLive: boolean;
+  videoPreset: VideoPreset;
+  videoCodec: VideoCodec;
+}
 
 export interface AudioSettings {
   inputDeviceId: string;
@@ -27,6 +35,7 @@ export interface NotificationSettings {
 export interface NullPointSettings {
   audio: AudioSettings;
   notifications: NotificationSettings;
+  privacy: PrivacyPrefs;
 }
 
 export const SETTINGS_STORAGE_KEY = "nullpoint_settings";
@@ -53,6 +62,11 @@ export const DEFAULT_NULLPOINT_SETTINGS: NullPointSettings = {
     deckMentionEnabled: true,
     voiceJoinLeaveEnabled: true,
   },
+  privacy: {
+    stripExifDefaultLive: false,
+    videoPreset: "720p15",
+    videoCodec: "jpeg",
+  },
 };
 
 const VALID_PRESETS: ReadonlySet<string> = new Set([
@@ -76,11 +90,14 @@ export function loadNullPointSettings(): NullPointSettings {
     const parsed = JSON.parse(raw) as Partial<{
       audio: Partial<AudioSettings>;
       notifications: Partial<NotificationSettings>;
+      privacy: Partial<PrivacyPrefs>;
     }>;
     const a = parsed?.audio ?? {};
     const n = parsed?.notifications ?? {};
+    const p = parsed?.privacy ?? {};
     const defA = DEFAULT_NULLPOINT_SETTINGS.audio;
     const defN = DEFAULT_NULLPOINT_SETTINGS.notifications;
+    const defP = DEFAULT_NULLPOINT_SETTINGS.privacy;
     const preset: SoundPreset =
       typeof n.soundPreset === "string" && VALID_PRESETS.has(n.soundPreset)
         ? (n.soundPreset as SoundPreset)
@@ -120,6 +137,17 @@ export function loadNullPointSettings(): NullPointSettings {
           typeof n.voiceJoinLeaveEnabled === "boolean"
             ? n.voiceJoinLeaveEnabled
             : defN.voiceJoinLeaveEnabled,
+      },
+      privacy: {
+        stripExifDefaultLive:
+          typeof p.stripExifDefaultLive === "boolean"
+            ? p.stripExifDefaultLive
+            : defP.stripExifDefaultLive,
+        videoPreset:
+          p.videoPreset === "480p15" || p.videoPreset === "720p30" || p.videoPreset === "720p15"
+            ? p.videoPreset
+            : defP.videoPreset,
+        videoCodec: p.videoCodec === "webm" ? "webm" : "jpeg",
       },
     };
   } catch {

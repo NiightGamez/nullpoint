@@ -121,6 +121,215 @@ export default function SettingsModal(props: SettingsModalProps) {
   const [capturingPtt, setCapturingPtt] = useState(false);
   const [copiedPub, setCopiedPub] = useState(false);
 
+  // Blind Mailbox Relay state
+  const [mailboxCfg, setMailboxCfg] = useState<{
+    hosting_enabled: boolean;
+    max_disk_bytes: number;
+    ttl_seconds: number;
+    trusted_relays: string[];
+  }>({ hosting_enabled: false, max_disk_bytes: 67108864, ttl_seconds: 604800, trusted_relays: [] });
+  const [mailboxStats, setMailboxStats] = useState<{ count: number; bytes: number }>({ count: 0, bytes: 0 });
+  const [newRelayUri, setNewRelayUri] = useState("");
+  const [mailboxBusy, setMailboxBusy] = useState(false);
+  const [mailboxMsg, setMailboxMsg] = useState("");
+
+  // Hardware Unlock (YubiKey / FIDO2) state
+  const [hwStatus, setHwStatus] = useState<{
+    feature_enabled: boolean;
+    cli_available: boolean;
+    enrolled: boolean;
+    label: string | null;
+  } | null>(null);
+  const [hwLabel, setHwLabel] = useState("YubiKey 5");
+  const [hwBusy, setHwBusy] = useState(false);
+  const [hwMsg, setHwMsg] = useState("");
+
+  // Single-track Updater state (About tab)
+  const [updatePolicy, setUpdatePolicy] = useState<"notify" | "manual">("notify");
+  const [updateBusy, setUpdateBusy] = useState(false);
+  const [updateStatusMsg, setUpdateStatusMsg] = useState("");
+  const [updateReleaseUrl, setUpdateReleaseUrl] = useState("");
+
+  // Password Manager / Recovery Token Re-Export state
+  const [recoveryPass, setRecoveryPass] = useState("");
+  const [vaultLoginPass, setVaultLoginPass] = useState("");
+  const [exportedToken, setExportedToken] = useState("");
+  const [exportMsg, setExportMsg] = useState("");
+  const [exportBusy, setExportBusy] = useState(false);
+
+  // Device Subkeys & Revocation state
+  const [deviceSubkeys, setDeviceSubkeys] = useState<
+    Array<{
+      device_id: string;
+      owner_pubkey: string;
+      device_name: string;
+      device_pubkey: string;
+      created_at: number;
+      revoked_at?: number | null;
+      master_sig: string;
+      revocation_sig?: string | null;
+    }>
+  >([]);
+  const [localDeviceId, setLocalDeviceId] = useState<string | null>(null);
+  const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
+  const [deviceBusy, setDeviceBusy] = useState(false);
+  const [deviceMsg, setDeviceMsg] = useState("");
+
+  const loadAccountSecurityExtras = async () => {
+    if (!isTauriEnv) return;
+    try {
+      const mStatus = await invoke<{
+        config: typeof mailboxCfg;
+        stored_count: number;
+        stored_bytes: number;
+      }>("get_mailbox_relay_status");
+      setMailboxCfg(mStatus.config);
+      setMailboxStats({ count: mStatus.stored_count, bytes: mStatus.stored_bytes });
+    } catch {
+      // ignore
+    }
+    try {
+      const hw = await invoke<{
+        feature_enabled: boolean;
+        cli_available: boolean;
+        enrolled: boolean;
+        label: string | null;
+      }>("get_hardware_unlock_status");
+      setHwStatus(hw);
+    } catch {
+      // ignore
+    }
+  };
+
+  const loadDeviceSubkeys = async () => {
+    if (!isTauriEnv) return;
+    try {
+      const [list, myId] = await invoke<[typeof deviceSubkeys, string | null]>("list_device_subkeys");
+      setDeviceSubkeys(list);
+      setLocalDeviceId(myId);
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    if (activeTab === "account") {
+      loadAccountSecurityExtras();
+    } else if (activeTab === "linking") {
+      loadDeviceSubkeys();
+    }
+  }, [open, activeTab]);
+
+  const handleSaveMailboxConfig = async (nextCfg: typeof mailboxCfg) => {
+    setMailboxBusy(true);
+    setMailboxMsg("");
+    try {
+      const res = await invoke<{
+        config: typeof mailboxCfg;
+        stored_count: number;
+        stored_bytes: number;
+      }>("set_mailbox_relay_config", { config: nextCfg });
+      setMailboxCfg(res.config);
+      setMailboxStats({ count: res.stored_count, bytes: res.stored_bytes });
+      setMailboxMsg("Mailbox relay settings saved.");
+    } catch (e) {
+      setMailboxMsg(String(e));
+    } finally {
+      setMailboxBusy(false);
+    }
+  };
+
+  const handleSyncMailboxes = async () => {
+    setMailboxBusy(true);
+    setMailboxMsg("");
+    try {
+      const pulled = await invoke<number>("sync_trusted_mailboxes");
+      setMailboxMsg(`Synced relays · pulled ${pulled} encrypted envelope${pulled === 1 ? "" : "s"}.`);
+    } catch (e) {
+      setMailboxMsg(String(e));
+    } finally {
+      setMailboxBusy(false);
+    }
+  };
+
+  const handleEnrollHwKey = async () => {
+    setHwBusy(true);
+    setHwMsg("");
+    try {
+      const st = await invoke<NonNullable<typeof hwStatus>>("enroll_hardware_unlock", {
+        label: hwLabel.trim() || "YubiKey / FIDO2",
+      });
+      setHwStatus(st);
+      setHwMsg("Hardware unlock enrolled.");
+    } catch (e) {
+      setHwMsg(String(e));
+    } finally {
+      setHwBusy(false);
+    }
+  };
+
+  const handleRemoveHwKey = async () => {
+    setHwBusy(true);
+    setHwMsg("");
+    try {
+      await invoke("remove_hardware_unlock");
+      await loadAccountSecurityExtras();
+      setHwMsg("Hardware unlock slot removed.");
+    } catch (e) {
+      setHwMsg(String(e));
+    } finally {
+      setHwBusy(false);
+    }
+  };
+
+  const handleGenerateRecoveryToken = async () => {
+    if (recoveryPass.length < 10) {
+      setExportMsg("Enter a passphrase of at least 10 characters.");
+      return;
+    }
+    setExportBusy(true);
+    setExportMsg("");
+    try {
+      const tok = await invoke<string>("export_recovery_token", { exportPassword: recoveryPass });
+      setExportedToken(tok);
+      setExportMsg("Fresh encrypted recovery token generated.");
+    } catch (e) {
+      setExportMsg(String(e));
+    } finally {
+      setExportBusy(false);
+    }
+  };
+
+  const handleRevokeDevice = async (deviceId: string) => {
+    setDeviceBusy(true);
+    setDeviceMsg("");
+    try {
+      await invoke("revoke_device_subkey", { deviceId });
+      setConfirmRevokeId(null);
+      await loadDeviceSubkeys();
+      setDeviceMsg("Signed revocation notice broadcast to contacts & Decks.");
+    } catch (e) {
+      setDeviceMsg(String(e));
+    } finally {
+      setDeviceBusy(false);
+    }
+  };
+
+  const handleRegisterCurrentDevice = async () => {
+    setDeviceBusy(true);
+    setDeviceMsg("");
+    try {
+      await invoke("register_current_device_subkey", { deviceName: null });
+      await loadDeviceSubkeys();
+      setDeviceMsg("Local Ed25519 device subkey certified by master identity.");
+    } catch (e) {
+      setDeviceMsg(String(e));
+    } finally {
+      setDeviceBusy(false);
+    }
+  };
+
   const micStreamRef = useRef<MediaStream | null>(null);
   const micCtxRef = useRef<AudioContext | null>(null);
   const micRafRef = useRef<number | null>(null);
@@ -249,7 +458,11 @@ export default function SettingsModal(props: SettingsModalProps) {
       if (!active || !nativeMicActiveRef.current) return;
       setMicLevel(ev.payload.level);
     }).then((fn) => {
-      unsub = fn;
+      if (!active) {
+        fn();
+      } else {
+        unsub = fn;
+      }
     });
     return () => {
       active = false;
@@ -258,6 +471,20 @@ export default function SettingsModal(props: SettingsModalProps) {
   }, []);
 
   useEffect(() => {
+    if (!open) {
+      setRecoveryPass("");
+      setVaultLoginPass("");
+      setExportedToken("");
+      setExportMsg("");
+    }
+  }, [open]);
+
+  useEffect(() => {
+    if (open && activeTab === "about" && isTauriEnv) {
+      invoke<string>("get_update_policy")
+        .then((p) => setUpdatePolicy(p === "manual" ? "manual" : "notify"))
+        .catch(() => {});
+    }
     if (open && activeTab === "audio") {
       refreshDevices();
     } else {
@@ -502,6 +729,263 @@ export default function SettingsModal(props: SettingsModalProps) {
                     activeColor="emerald"
                     onToggle={onToggleStrictNoDns}
                   />
+                  <ToggleRow
+                    label="Strip EXIF on Live/DM Images"
+                    description="Automatically removes JPEG/PNG EXIF, GPS, and comment metadata (always ON by default for Ghost Decks)."
+                    checked={settings.privacy.stripExifDefaultLive}
+                    activeColor="cyan"
+                    onToggle={() =>
+                      onUpdateSettings((prev) => ({
+                        ...prev,
+                        privacy: {
+                          ...prev.privacy,
+                          stripExifDefaultLive: !prev.privacy.stripExifDefaultLive,
+                        },
+                      }))
+                    }
+                  />
+                </div>
+
+                {/* BLIND STORE-AND-FORWARD MAILBOX RELAY */}
+                <div className="p-4 rounded-xl bg-white/[0.02] border border-white/[0.07] space-y-3 font-mono text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] uppercase tracking-wider text-violet-300">
+                      Blind Store-and-Forward Mailbox Relay
+                    </span>
+                    <button
+                      type="button"
+                      disabled={mailboxBusy}
+                      onClick={handleSyncMailboxes}
+                      className="px-2.5 py-1 rounded bg-violet-500/15 hover:bg-violet-500/25 border border-violet-500/35 text-[10px] text-violet-200 uppercase cursor-pointer disabled:opacity-50"
+                    >
+                      Sync Now
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-slate-400 font-sans">
+                    Opt in to hold opaque E2EE envelopes tagged only with <code className="text-cyan-300">recipient_pubkey</code> (zero plaintext, zero sender IP/metadata, {Math.round(mailboxCfg.ttl_seconds / 86400)}d TTL auto-purge).
+                  </p>
+                  <ToggleRow
+                    label="Host Blind Drop-Box on This Node"
+                    description={`Disk used: ${(mailboxStats.bytes / 1024).toFixed(1)} KB / ${Math.round(mailboxCfg.max_disk_bytes / (1024 * 1024))} MB · ${mailboxStats.count} queued`}
+                    checked={mailboxCfg.hosting_enabled}
+                    disabled={mailboxBusy}
+                    activeColor="emerald"
+                    onToggle={() =>
+                      handleSaveMailboxConfig({
+                        ...mailboxCfg,
+                        hosting_enabled: !mailboxCfg.hosting_enabled,
+                      })
+                    }
+                  />
+                  <div className="space-y-2 pt-1">
+                    <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                      Trusted Peer Mailbox Relays (.onion)
+                    </div>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        value={newRelayUri}
+                        onChange={(e) => setNewRelayUri(e.target.value)}
+                        placeholder="abc...xyz.onion"
+                        className="flex-1 px-2.5 py-1.5 rounded bg-black/60 border border-white/[0.1] text-[11px] text-cyan-300"
+                      />
+                      <button
+                        type="button"
+                        disabled={mailboxBusy || !newRelayUri.trim()}
+                        onClick={() => {
+                          const raw = newRelayUri.trim();
+                          const stripped = raw
+                            .replace(/^nullpoint-mailbox:\/\//i, "")
+                            .replace(/^nullpoint:\/\//i, "")
+                            .split(":")[0]
+                            .toLowerCase();
+                          if (!/^[a-z2-7]{56}\.onion$/.test(stripped) && !/^[a-z2-7]{16}\.onion$/.test(stripped)) {
+                            setMailboxMsg("Invalid Tor v3 relay address. Expected a valid <56-char>.onion hostname.");
+                            return;
+                          }
+                          handleSaveMailboxConfig({
+                            ...mailboxCfg,
+                            trusted_relays: [...mailboxCfg.trusted_relays, raw],
+                          });
+                          setNewRelayUri("");
+                        }}
+                        className="px-3 py-1.5 rounded bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-[10px] text-cyan-300 uppercase cursor-pointer disabled:opacity-50"
+                      >
+                        Add
+                      </button>
+                    </div>
+                    {mailboxCfg.trusted_relays.length > 0 && (
+                      <div className="space-y-1">
+                        {mailboxCfg.trusted_relays.map((r) => (
+                          <div
+                            key={r}
+                            className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-black/50 border border-white/[0.06] text-[10px]"
+                          >
+                            <span className="text-emerald-300 truncate">{r}</span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleSaveMailboxConfig({
+                                  ...mailboxCfg,
+                                  trusted_relays: mailboxCfg.trusted_relays.filter((x) => x !== r),
+                                })
+                              }
+                              className="text-rose-400 hover:text-rose-300 uppercase cursor-pointer"
+                            >
+                              Remove
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {mailboxMsg && <div className="text-[10px] text-cyan-300">{mailboxMsg}</div>}
+                  </div>
+                </div>
+
+                {/* HARDWARE UNLOCK (YUBIKEY / FIDO2) */}
+                <div className="p-4 rounded-xl bg-white/[0.02] border border-white/[0.07] space-y-2.5 font-mono text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] uppercase tracking-wider text-amber-300">
+                      Hardware Unlock (YubiKey / FIDO2)
+                    </span>
+                    <span
+                      className={`text-[10px] px-2 py-0.5 rounded border ${
+                        hwStatus?.enrolled
+                          ? "bg-emerald-500/15 border-emerald-400/40 text-emerald-300"
+                          : "bg-white/[0.04] border-white/[0.1] text-slate-400"
+                      }`}
+                    >
+                      {hwStatus?.enrolled ? `ENROLLED · ${hwStatus.label || "FIDO2"}` : hwStatus?.feature_enabled ? "READY" : "BUILD FLAG OFF"}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 font-sans">
+                    Wrap the vault unlock key via FIDO2 <code className="text-amber-300">hmac-secret</code> so a hardware touch unlocks your vault without typing your password.
+                    {!hwStatus?.feature_enabled && (
+                      <> Compile with <code className="text-cyan-300">--features yubikey</code> (requires <code className="text-cyan-300">libfido2-tools</code>).</>
+                    )}
+                  </p>
+                  {hwStatus?.enrolled ? (
+                    <button
+                      type="button"
+                      disabled={hwBusy}
+                      onClick={handleRemoveHwKey}
+                      className="px-3 py-1.5 rounded bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-[10px] text-rose-300 uppercase cursor-pointer"
+                    >
+                      Remove Hardware Key Slot
+                    </button>
+                  ) : (
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        value={hwLabel}
+                        onChange={(e) => setHwLabel(e.target.value)}
+                        placeholder="YubiKey 5C NFC"
+                        className="flex-1 px-2.5 py-1.5 rounded bg-black/60 border border-white/[0.1] text-[11px] text-slate-200"
+                      />
+                      <button
+                        type="button"
+                        disabled={hwBusy || !hwStatus?.feature_enabled || !hwStatus?.cli_available}
+                        onClick={handleEnrollHwKey}
+                        className="px-3 py-1.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-[10px] text-amber-300 uppercase cursor-pointer disabled:opacity-40"
+                      >
+                        Enroll Touch
+                      </button>
+                    </div>
+                  )}
+                  {hwMsg && <div className="text-[10px] text-amber-300">{hwMsg}</div>}
+                </div>
+
+                {/* PASSWORD MANAGER & ONE-CLICK ENCRYPTED RECOVERY EXPORT */}
+                <div className="p-4 rounded-xl bg-white/[0.02] border border-white/[0.07] space-y-2.5 font-mono text-xs">
+                  <div className="text-[10px] uppercase tracking-wider text-cyan-300">
+                    Password Manager &amp; Recovery Token Export
+                  </div>
+                  <p className="text-[11px] text-slate-400 font-sans">
+                    Generate a fresh Argon2id + ChaCha20-Poly1305 encrypted <code className="text-cyan-300">nullpoint-recovery://</code> token anytime to save in Bitwarden, 1Password, KeePassXC, or Apple Passwords.
+                  </p>
+                  <div className="flex gap-2">
+                    <input
+                      type="password"
+                      value={recoveryPass}
+                      onChange={(e) => setRecoveryPass(e.target.value)}
+                      placeholder="Export passphrase (min 10 chars)"
+                      className="flex-1 px-2.5 py-1.5 rounded bg-black/60 border border-white/[0.1] text-[11px] text-slate-200"
+                    />
+                    <button
+                      type="button"
+                      disabled={exportBusy}
+                      onClick={handleGenerateRecoveryToken}
+                      className="px-3 py-1.5 rounded bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-[10px] text-cyan-300 uppercase cursor-pointer disabled:opacity-50"
+                    >
+                      Generate
+                    </button>
+                  </div>
+                  {exportedToken && (
+                    <div className="space-y-2">
+                      <div className="p-2 rounded bg-black/60 border border-white/[0.08] text-[10px] text-emerald-300 break-all max-h-20 overflow-y-auto select-all">
+                        {exportedToken}
+                      </div>
+                      <input
+                        type="password"
+                        value={vaultLoginPass}
+                        onChange={(e) => setVaultLoginPass(e.target.value)}
+                        placeholder="Optional: Vault login password for Password Manager export"
+                        className="w-full px-2.5 py-1.5 rounded bg-black/60 border border-white/[0.1] text-[11px] text-slate-200"
+                      />
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard.writeText(exportedToken);
+                            setExportMsg("Recovery token copied to clipboard.");
+                          }}
+                          className="px-2.5 py-1 rounded bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-[10px] text-slate-200 uppercase cursor-pointer"
+                        >
+                          Copy Token
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            if (!isTauriEnv) return;
+                            try {
+                              const savedPath = await invoke<string>("save_npkey_backup", {
+                                username: account?.username || "operator",
+                                recoveryKitUri: exportedToken,
+                              });
+                              setExportMsg(`Saved .npkey → ${savedPath}`);
+                            } catch (e) {
+                              setExportMsg(String(e));
+                            }
+                          }}
+                          className="px-2.5 py-1 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-[10px] text-emerald-300 uppercase cursor-pointer"
+                        >
+                          Save .npkey
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            if (!isTauriEnv) return;
+                            try {
+                              const res = await invoke<string>("save_to_password_manager", {
+                                username: account?.username || "operator",
+                                accountTag: account?.account_tag || account?.username || "operator",
+                                password: vaultLoginPass,
+                                recoveryKitUri: exportedToken,
+                              });
+                              setVaultLoginPass("");
+                              setExportMsg(res);
+                            } catch (e) {
+                              setExportMsg(String(e));
+                            }
+                          }}
+                          className="px-2.5 py-1 rounded bg-violet-500/15 hover:bg-violet-500/25 border border-violet-500/35 text-[10px] text-violet-200 uppercase cursor-pointer"
+                        >
+                          1-Click Password Manager
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  {exportMsg && <div className="text-[10px] text-cyan-300 break-all">{exportMsg}</div>}
                 </div>
 
                 <div className="flex justify-end">
@@ -965,6 +1449,111 @@ export default function SettingsModal(props: SettingsModalProps) {
                     </div>
                   </div>
                 )}
+
+                {/* LINKED DEVICES (ED25519 SUBKEY CERTIFICATES & REVOCATION) */}
+                <div className="p-4 rounded-xl bg-white/[0.02] border border-white/[0.07] space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-[10px] uppercase tracking-wider text-cyan-300">
+                        Linked Devices (Ed25519 Subkey Certificates)
+                      </div>
+                      <div className="text-[11px] text-slate-400 font-sans mt-0.5">
+                        Your root <code className="text-emerald-300">.onion</code> identity stays unchanged when revoking a lost device subkey.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={deviceBusy}
+                      onClick={handleRegisterCurrentDevice}
+                      className="px-2.5 py-1 rounded bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-[10px] text-cyan-300 uppercase cursor-pointer flex-shrink-0"
+                    >
+                      Certify This Device
+                    </button>
+                  </div>
+                  {deviceMsg && <div className="text-[10px] text-cyan-300">{deviceMsg}</div>}
+                  {deviceSubkeys.length === 0 ? (
+                    <div className="p-3 rounded bg-black/40 border border-white/[0.06] text-[11px] text-slate-500">
+                      No device subkey certificates recorded yet. Click “Certify This Device” to authorize this workstation.
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {deviceSubkeys.map((dev) => {
+                        const isCurrent = dev.device_id === localDeviceId;
+                        const isRevoked = Boolean(dev.revoked_at);
+                        return (
+                          <div
+                            key={dev.device_id}
+                            className={`p-3 rounded-lg border flex items-center justify-between gap-3 ${
+                              isRevoked
+                                ? "bg-rose-950/15 border-rose-500/25 opacity-75"
+                                : "bg-black/50 border-white/[0.08]"
+                            }`}
+                          >
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="text-xs font-bold text-white truncate">
+                                  {dev.device_name}
+                                </span>
+                                {isCurrent && (
+                                  <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/35 text-[9px] text-cyan-300 uppercase">
+                                    THIS DEVICE
+                                  </span>
+                                )}
+                                <span
+                                  className={`px-1.5 py-0.5 rounded border text-[9px] uppercase ${
+                                    isRevoked
+                                      ? "bg-rose-500/15 border-rose-500/40 text-rose-300"
+                                      : "bg-emerald-500/15 border-emerald-400/40 text-emerald-300"
+                                  }`}
+                                >
+                                  {isRevoked ? "REVOKED" : "ACTIVE"}
+                                </span>
+                              </div>
+                              <div className="text-[10px] text-slate-400 truncate">
+                                {dev.device_id} · pk:{dev.device_pubkey.slice(0, 12)}…
+                              </div>
+                              <div className="text-[9px] text-slate-500">
+                                Certified {new Date(dev.created_at * 1000).toLocaleDateString()}
+                                {isRevoked && dev.revoked_at
+                                  ? ` · Revoked ${new Date(dev.revoked_at * 1000).toLocaleString()}`
+                                  : ""}
+                              </div>
+                            </div>
+                            {!isRevoked && (
+                              confirmRevokeId === dev.device_id ? (
+                                <div className="flex items-center gap-1.5 flex-shrink-0">
+                                  <button
+                                    type="button"
+                                    disabled={deviceBusy}
+                                    onClick={() => handleRevokeDevice(dev.device_id)}
+                                    className="px-2 py-1 rounded bg-rose-500 hover:bg-rose-400 text-slate-950 font-bold text-[10px] uppercase cursor-pointer"
+                                  >
+                                    Confirm
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmRevokeId(null)}
+                                    className="px-2 py-1 rounded bg-white/[0.06] text-slate-300 text-[10px] uppercase cursor-pointer"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmRevokeId(dev.device_id)}
+                                  className="px-2.5 py-1 rounded bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-[10px] text-rose-300 uppercase cursor-pointer flex-shrink-0"
+                                >
+                                  Revoke Device
+                                </button>
+                              )
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               </div>
             )}
 
@@ -981,6 +1570,102 @@ export default function SettingsModal(props: SettingsModalProps) {
                       Zero-server, metadata-resistant P2P communication platform.
                     </div>
                   </div>
+                </div>
+                <div className="p-4 rounded-xl bg-white/[0.02] border border-white/[0.07] space-y-3 font-mono">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-cyan-300">
+                      Updates (Tor v3 · GitHub Releases)
+                    </span>
+                    <button
+                      type="button"
+                      disabled={updateBusy || !isTauriEnv}
+                      onClick={async () => {
+                        setUpdateBusy(true);
+                        setUpdateStatusMsg("");
+                        setUpdateReleaseUrl("");
+                        try {
+                          const res = await invoke<{
+                            current_version: string;
+                            latest_version: string;
+                            update_available: boolean;
+                            html_url: string;
+                          }>("check_for_update", { force: true });
+                          if (res.update_available) {
+                            setUpdateStatusMsg(`Update available: v${res.latest_version} (current v${res.current_version}).`);
+                            setUpdateReleaseUrl(res.html_url);
+                          } else {
+                            setUpdateStatusMsg(`Up to date (v${res.current_version}).`);
+                          }
+                        } catch (e) {
+                          setUpdateStatusMsg(String(e));
+                        } finally {
+                          setUpdateBusy(false);
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/40 text-[10px] font-bold text-cyan-200 uppercase cursor-pointer disabled:opacity-50"
+                    >
+                      {updateBusy ? "Checking…" : "Check for Updates"}
+                    </button>
+                  </div>
+                  <div className="flex items-center justify-between gap-3 pt-1">
+                    <div>
+                      <div className="text-[11px] text-slate-200">Update Policy</div>
+                      <div className="text-[10px] text-slate-400 font-sans">
+                        {updatePolicy === "notify"
+                          ? "Check quietly over Tor once connected and show a dismissible banner."
+                          : "Manual only — never perform background update checks."}
+                      </div>
+                    </div>
+                    <div className="inline-flex rounded border border-white/[0.1] overflow-hidden text-[10px] uppercase flex-shrink-0">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setUpdatePolicy("notify");
+                          if (isTauriEnv) {
+                            await invoke("set_update_policy", { policy: "notify" }).catch(() => {});
+                          }
+                        }}
+                        className={`px-2.5 py-1 cursor-pointer ${
+                          updatePolicy === "notify"
+                            ? "bg-emerald-500/20 text-emerald-200 font-bold"
+                            : "bg-black/40 text-slate-400 hover:text-white"
+                        }`}
+                      >
+                        Notify
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setUpdatePolicy("manual");
+                          if (isTauriEnv) {
+                            await invoke("set_update_policy", { policy: "manual" }).catch(() => {});
+                          }
+                        }}
+                        className={`px-2.5 py-1 cursor-pointer border-l border-white/[0.1] ${
+                          updatePolicy === "manual"
+                            ? "bg-amber-500/20 text-amber-200 font-bold"
+                            : "bg-black/40 text-slate-400 hover:text-white"
+                        }`}
+                      >
+                        Manual
+                      </button>
+                    </div>
+                  </div>
+                  {updateStatusMsg && (
+                    <div className="p-2 rounded bg-black/50 border border-white/[0.08] text-[10px] text-slate-200 break-words flex items-center justify-between gap-2">
+                      <span>{updateStatusMsg}</span>
+                      {updateReleaseUrl && (
+                        <a
+                          href={updateReleaseUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-cyan-300 underline flex-shrink-0"
+                        >
+                          Open Release
+                        </a>
+                      )}
+                    </div>
+                  )}
                 </div>
                 <div className="p-4 rounded-xl bg-white/[0.02] border border-white/[0.07] text-xs text-slate-300 space-y-2 leading-relaxed">
                   <p>

@@ -1,0 +1,49 @@
+id: com.nullpoint.desktop
+runtime: org.gnome.Platform
+runtime-version: '47'
+sdk: org.gnome.Sdk
+command: nullpoint
+
+finish-args:
+  # Network access for embedded Tor v3 (Arti) & opt-in Live Deck iroh QUIC
+  - --share=network
+  # IPC & display server (Wayland preferred, X11 fallback)
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  # PipeWire / PulseAudio voice capture & playback
+  - --socket=pulseaudio
+  # GPU acceleration & video/camera/screen-share rendering
+  - --device=dri
+  # Desktop notifications
+  - --talk-name=org.freedesktop.Notifications
+  # Secret Service keyring (remember vault password opt-in)
+  - --talk-name=org.freedesktop.secrets
+  # File transfers & downloads access
+  - --filesystem=xdg-download
+
+modules:
+  - name: nullpoint
+    buildsystem: simple
+    build-commands:
+      - ar x NullPoint.deb
+      - tar -xf data.tar.* -C /app --strip-components=2 ./usr/bin/nullpoint || (mkdir -p /app/bin && tar -xf data.tar.* && install -Dm755 usr/bin/nullpoint /app/bin/nullpoint)
+      - install -Dm644 com.nullpoint.desktop.metainfo.xml /app/share/metainfo/com.nullpoint.desktop.metainfo.xml
+      - |
+        if [ -f usr/share/applications/NullPoint.desktop ]; then
+          install -Dm644 usr/share/applications/NullPoint.desktop /app/share/applications/com.nullpoint.desktop.desktop
+        elif [ -f usr/share/applications/nullpoint.desktop ]; then
+          install -Dm644 usr/share/applications/nullpoint.desktop /app/share/applications/com.nullpoint.desktop.desktop
+        fi
+      - |
+        if [ -f usr/share/icons/hicolor/128x128/apps/nullpoint.png ]; then
+          install -Dm644 usr/share/icons/hicolor/128x128/apps/nullpoint.png /app/share/icons/hicolor/128x128/apps/com.nullpoint.desktop.png
+        elif [ -f usr/share/icons/hicolor/32x32/apps/nullpoint.png ]; then
+          install -Dm644 usr/share/icons/hicolor/32x32/apps/nullpoint.png /app/share/icons/hicolor/32x32/apps/com.nullpoint.desktop.png
+        fi
+    sources:
+      - type: file
+        path: ../src-tauri/target/release/bundle/deb/NullPoint_0.2.4_amd64.deb
+        dest-filename: NullPoint.deb
+      - type: file
+        path: com.nullpoint.desktop.metainfo.xml

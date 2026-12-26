@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.nullpoint.desktop</id>
+  <name>NullPoint</name>
+  <summary>Zero-server encrypted P2P communication client over Tor v3 and QUIC</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-or-later</project_license>
+  <developer id="com.nullpoint">
+    <name>Michael Voorhies</name>
+  </developer>
+  <url type="homepage">https://github.com/NiightGamez/nullpoint</url>
+  <url type="bugtracker">https://github.com/NiightGamez/nullpoint/issues</url>
+  <launchable type="desktop-id">com.nullpoint.desktop.desktop</launchable>
+  <description>
+    <p>
+      NullPoint is a zero-server, end-to-end encrypted peer-to-peer communication
+      cyberdeck powered by embedded Tor v3 (Arti), Argon2id + ChaCha20-Poly1305
+      local vaults, and opt-in iroh QUIC Live Decks with E2EE voice, video, and
+      screen sharing.
+    </p>
+    <ul>
+      <li>IP-hidden Tor v3 DMs and text-only Ghost Decks</li>
+      <li>Low-latency Live Decks with multiplexed QUIC voice, video, and screen share</li>
+      <li>SHA-256 verified P2P file sharing with optional JPEG/PNG EXIF stripping</li>
+      <li>Ed25519 device subkey certificates, revocation notices, and blind store-and-forward mailboxes</li>
+      <li>Ephemeral RAM-only QR device linking and per-message burn-after-read timers</li>
+    </ul>
+  </description>
+  <categories>
+    <category>Network</category>
+    <category>InstantMessaging</category>
+  </categories>
+  <keywords>
+    <keyword>tor</keyword>
+    <keyword>p2p</keyword>
+    <keyword>encrypted</keyword>
+    <keyword>privacy</keyword>
+    <keyword>chat</keyword>
+    <keyword>voice</keyword>
+  </keywords>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.2.4" date="2026-12-26">
+      <description>
+        <p>File sharing linking refinement, EXIF stripping, Live Deck video/screen share, device subkeys &amp; revocation, blind mailbox relay, ephemeral QR linking, and Flatpak packaging.</p>
+      </description>
+    </release>
+  </releases>
+</component>

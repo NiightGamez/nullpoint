@@ -1,36 +1,45 @@
 mod audio;
 mod deck;
+mod updater;
 mod vault;
 use audio::{
     list_audio_devices_inner, AudioDevicesInfo, AudioEngineState, VoiceCaptureParams,
     VoiceSpeakingContext,
 };
 use deck::{
-    add_channel_to_remote_host, broadcast_permissions_snapshot, emit_deck_deleted,
-    emit_deck_members, emit_deck_message_deleted, emit_deck_moderation, emit_deck_reaction,
-    emit_deck_updated, ensure_deck_subscriber, format_deck_invite_uri, hex_lower,
-    infer_mime_type, join_and_sync_deck, join_voice_channel_inner, leave_voice_channel_inner,
-    make_signed_deck_deleted, make_signed_metadata_update, make_signed_moderation_event,
-    post_message_to_remote_host, random_hex_token, remove_voice_channel_participants,
-    sanitize_download_filename, send_add_voice_channel_to_host, send_assign_member_role_to_host,
-    send_create_role_to_host, send_delete_message_to_host, send_delete_role_to_host,
-    send_delete_voice_channel_to_host, send_file_over_deck_inner, send_mailbox_drop_to_host,
+    add_channel_to_remote_host, broadcast_device_revocation_to_deck, broadcast_permissions_snapshot,
+    emit_deck_deleted, emit_deck_members, emit_deck_message_deleted, emit_deck_moderation,
+    emit_deck_reaction, emit_deck_updated, ensure_deck_subscriber, format_deck_invite_uri,
+    hex_lower, infer_mime_type, join_and_sync_deck, join_voice_channel_inner,
+    leave_voice_channel_inner, make_signed_deck_deleted, make_signed_metadata_update,
+    make_signed_moderation_event, merge_pending_attachments, post_message_to_remote_host,
+    random_hex_token, remove_voice_channel_participants, sanitize_download_filename,
+    send_add_voice_channel_to_host, send_assign_member_role_to_host, send_create_role_to_host,
+    send_delete_message_to_host, send_delete_role_to_host, send_delete_voice_channel_to_host,
+    send_file_over_deck_inner, send_live_video_frame_inner, send_mailbox_drop_to_host,
     send_mod_action_to_host, send_set_member_override_to_host, send_set_role_to_host,
     send_toggle_reaction_to_host, send_typing_to_host, send_update_deck_settings_to_host,
     send_update_role_to_host, send_voice_audio_frame_inner, send_voice_pcm_bytes,
     set_voice_deafen_inner, set_voice_mute_inner, start_ghost_deck_service,
-    start_iroh_if_unlocked, sync_mailbox_from_remote_host, unique_download_path, CreateDeckResult,
-    DeckBroadcastEvent, DeckState, FileTransferProgressEvent, TorClientHolder, TypingUpdateEvent,
-    VoiceSessionInfo, FILE_CHUNK_BYTES, MAX_FILE_TRANSFER_BYTES,
+    start_iroh_if_unlocked, strip_image_metadata, sync_mailbox_from_remote_host,
+    unique_download_path, update_voice_media_flags_inner, CreateDeckResult, DeckBroadcastEvent,
+    DeckState, FileTransferProgressEvent, PartFileGuard, PendingAttachmentPatch, TorClientHolder,
+    TypingUpdateEvent, VoiceSessionInfo, FILE_CHUNK_BYTES, MAX_FILE_TRANSFER_BYTES,
 };
 use vault::{
     canonical_ed25519_pubkey, decode_ed25519_pubkey_bytes, decrypt_mailbox_payload,
     decrypt_pairing_payload, encrypt_mailbox_payload, encrypt_pairing_payload, now_unix_ms,
-    now_unix_secs, AccountProfile, CreatedAccountResult, DeckPermissions, DeckPermissionsSnapshot,
-    MessageAttachment, PairingRole, PairingSession, PairingStatus, PrivacySettings, VaultContact, VaultDeck,
-    VaultDeckMember, VaultDeckMessage, VaultDeckReaction, VaultMailboxEnvelope, VaultMessage,
-    VaultState, VaultTransferBundle,
+    now_unix_secs, verify_device_revocation,
+    AccountProfile, CreatedAccountResult, DeckPermissions,
+    DeckPermissionsSnapshot, DeviceSubkeyCert, HardwareUnlockStatus, MailboxRelayConfig,
+    MessageAttachment, PairingRole, PairingSession, PairingStatus, PrivacySettings, VaultContact,
+    VaultDeck, VaultDeckMember, VaultDeckMessage, VaultDeckReaction, VaultMailboxEnvelope,
+    VaultMessage, VaultState, VaultTransferBundle,
 };
+#[cfg(feature = "yubikey")]
+use vault::{unwrap_vault_key_with_hw_secret, wrap_vault_key_with_hw_secret};
+#[cfg(feature = "yubikey")]
+use rand::RngCore;
 use safelog::DisplayRedacted;
 use arti_client::config::TorClientConfigBuilder;
 use arti_client::{TorClient, TorClientConfig};
@@ -38,7 +47,7 @@ use base64::{
     engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64URL},
     Engine,
 };
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -88,6 +97,10 @@ pub enum Packet {
         embed_json: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<MessageAttachment>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sig_b64: Option<String>,
     },
     #[serde(rename = "server")]
     ServerMessage {
@@ -139,6 +152,24 @@ pub enum Packet {
         sender_alias: String,
         recipient_pubkey: String,
         is_typing: bool,
+    },
+    #[serde(rename = "device_revoked")]
+    DeviceRevoked {
+        cert: DeviceSubkeyCert,
+    },
+    #[serde(rename = "relay_mailbox_drop")]
+    RelayMailboxDrop {
+        envelope: VaultMailboxEnvelope,
+    },
+    #[serde(rename = "relay_mailbox_pull")]
+    RelayMailboxPull {
+        recipient_pubkey: String,
+        timestamp: i64,
+        sig_b64: String,
+    },
+    #[serde(rename = "relay_mailbox_sync")]
+    RelayMailboxSync {
+        envelopes: Vec<VaultMailboxEnvelope>,
     },
 }
 
@@ -212,6 +243,7 @@ pub struct SocketsState {
     pub outbox_notify: Arc<Notify>,
     pub in_flight_outbox: Arc<AsyncMutex<HashSet<String>>>,
     pub dm_service_started: Arc<AsyncMutex<bool>>,
+    pub pending_dm_attachments: Arc<RwLock<std::collections::HashMap<String, Vec<PendingAttachmentPatch>>>>,
 }
 
 #[tauri::command]
@@ -531,7 +563,13 @@ async fn trigger_native_notification(
                 .body(format!("{} accepted your friend request", sender_alias))
                 .show();
         }
-        Packet::MailboxDrop { .. } | Packet::MailboxSync { .. } | Packet::Typing { .. } => {}
+        Packet::MailboxDrop { .. }
+        | Packet::MailboxSync { .. }
+        | Packet::Typing { .. }
+        | Packet::DeviceRevoked { .. }
+        | Packet::RelayMailboxDrop { .. }
+        | Packet::RelayMailboxPull { .. }
+        | Packet::RelayMailboxSync { .. } => {}
     }
 }
 
@@ -611,8 +649,120 @@ pub fn verify_handshake_packet(
         recipient_pubkey,
         timestamp,
     );
-    vk.verify(&payload, &sig)
+    vk.verify_strict(&payload, &sig)
         .map_err(|e| format!("Handshake signature verification failed: {e}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dm_sign_payload(
+    id: &str,
+    sender_pubkey: &str,
+    recipient_pubkey: &str,
+    timestamp: &str,
+    text: &str,
+    reply_to_id: Option<&str>,
+    embed_json: Option<&str>,
+    attachments: &[MessageAttachment],
+    expires_at: Option<i64>,
+) -> Vec<u8> {
+    let mut h = Sha256::new();
+    h.update(b"nullpoint-dm-v1\0");
+    for field in [
+        id,
+        &canonical_ed25519_pubkey(sender_pubkey),
+        &canonical_ed25519_pubkey(recipient_pubkey),
+        timestamp.trim(),
+        text,
+        reply_to_id.unwrap_or(""),
+        embed_json.unwrap_or(""),
+    ] {
+        h.update((field.len() as u32).to_be_bytes());
+        h.update(field.as_bytes());
+    }
+    let exp_s = expires_at.map(|v| v.to_string()).unwrap_or_default();
+    h.update((exp_s.len() as u32).to_be_bytes());
+    h.update(exp_s.as_bytes());
+    let atts_json = serde_json::to_string(
+        &attachments
+            .iter()
+            .map(|a| (&a.transfer_id, &a.file_name, a.size_bytes, &a.sha256_hex))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap_or_else(|_| "[]".to_string());
+    h.update((atts_json.len() as u32).to_be_bytes());
+    h.update(atts_json.as_bytes());
+    h.finalize().to_vec()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sign_dm_packet(
+    vault: &VaultState,
+    id: &str,
+    sender_pubkey: &str,
+    recipient_pubkey: &str,
+    timestamp: &str,
+    text: &str,
+    reply_to_id: Option<&str>,
+    embed_json: Option<&str>,
+    attachments: &[MessageAttachment],
+    expires_at: Option<i64>,
+) -> Option<String> {
+    let mut seed = vault.unlocked_seed_copy()?;
+    let sk = SigningKey::from_bytes(&seed);
+    seed.zeroize();
+    let payload = dm_sign_payload(
+        id,
+        sender_pubkey,
+        recipient_pubkey,
+        timestamp,
+        text,
+        reply_to_id,
+        embed_json,
+        attachments,
+        expires_at,
+    );
+    let sig: Signature = sk.sign(&payload);
+    Some(B64.encode(sig.to_bytes()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_dm_packet(
+    id: &str,
+    sender_pubkey: &str,
+    recipient_pubkey: &str,
+    timestamp: &str,
+    text: &str,
+    reply_to_id: Option<&str>,
+    embed_json: Option<&str>,
+    attachments: &[MessageAttachment],
+    expires_at: Option<i64>,
+    sig_b64: Option<&str>,
+) -> Result<(), String> {
+    let sig_str = sig_b64
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing DM signature".to_string())?;
+    let pk_bytes = decode_ed25519_pubkey_bytes(sender_pubkey)?;
+    let vk = VerifyingKey::from_bytes(&pk_bytes)
+        .map_err(|e| format!("Invalid sender verifying key: {e}"))?;
+    let sig_bytes = B64
+        .decode(sig_str)
+        .map_err(|e| format!("Invalid DM signature base64: {e}"))?;
+    let sig = Signature::from_slice(&sig_bytes)
+        .map_err(|e| format!("Invalid DM Ed25519 signature bytes: {e}"))?;
+    let payload = dm_sign_payload(
+        id,
+        sender_pubkey,
+        recipient_pubkey,
+        timestamp,
+        text,
+        reply_to_id,
+        embed_json,
+        attachments,
+        expires_at,
+    );
+    vk.verify_strict(&payload, &sig)
+        .map_err(|_| "DM signature verification failed".to_string())
 }
 
 pub fn derive_deterministic_hsid_keypair(master_seed: &[u8; 32]) -> (HsIdKeypair, String) {
@@ -668,13 +818,44 @@ async fn handle_inbound_packet(
         Packet::DirectMessage {
             id,
             sender_pubkey,
+            recipient_pubkey,
             text,
             timestamp,
             reply_to_id,
             embed_json,
             attachments,
+            expires_at,
+            sig_b64,
             ..
         } => {
+            if vault.is_any_device_pubkey_revoked(sender_pubkey) {
+                eprintln!("[DM REJECT] Sender device subkey has been revoked");
+                return;
+            }
+            if let Err(e) = verify_dm_packet(
+                id,
+                sender_pubkey,
+                recipient_pubkey,
+                timestamp,
+                text,
+                reply_to_id.as_deref(),
+                embed_json.as_deref(),
+                attachments,
+                *expires_at,
+                sig_b64.as_deref(),
+            ) {
+                eprintln!("[DM REJECT] {e}");
+                return;
+            }
+            if let Some(profile) = vault.active_profile_snapshot() {
+                if !recipient_pubkey.trim().is_empty()
+                    && canonical_ed25519_pubkey(recipient_pubkey)
+                        != canonical_ed25519_pubkey(&profile.public_key)
+                {
+                    eprintln!("[DM REJECT] Recipient pubkey mismatch");
+                    return;
+                }
+            }
             let ts = timestamp
                 .trim()
                 .parse::<i64>()
@@ -685,7 +866,14 @@ async fn handle_inbound_packet(
                 att.mime_type = infer_mime_type(&att.file_name, Some(&att.mime_type));
                 att.local_path = None;
             }
-            if let Err(e) = vault.save_message_rich(
+            if let Some(sockets) = app.try_state::<SocketsState>() {
+                if let Ok(mut guard) = sockets.pending_dm_attachments.try_write() {
+                    if let Some(patches) = guard.remove(id) {
+                        merge_pending_attachments(&mut sanitized_atts, patches);
+                    }
+                }
+            }
+            if let Err(e) = vault.save_message_rich_with_expiry(
                 id,
                 sender_pubkey,
                 sender_pubkey,
@@ -695,12 +883,36 @@ async fn handle_inbound_packet(
                 reply_to_id.as_deref(),
                 embed_json.as_deref(),
                 &sanitized_atts,
+                *expires_at,
             ) {
                 eprintln!("[VAULT INBOUND SAVE ERROR] {}", e);
             }
             let _ = vault.touch_contact_last_seen(sender_pubkey, now_unix_secs());
             notify.notify_one();
         }
+        Packet::DeviceRevoked { cert } => {
+            if verify_device_revocation(cert) && vault.record_remote_device_revocation(cert).is_ok() {
+                let _ = app.emit("device_revoked", cert);
+            }
+        }
+        Packet::RelayMailboxDrop { envelope } => {
+            if let Err(e) = vault.store_blind_envelope(envelope, now_unix_secs()) {
+                eprintln!("[BLIND MAILBOX DROP REJECT] {e}");
+            }
+        }
+        Packet::RelayMailboxSync { envelopes } => {
+            if !envelopes.is_empty() {
+                Box::pin(process_mailbox_envelopes(
+                    envelopes.clone(),
+                    app,
+                    vault,
+                    filters,
+                    notify,
+                ))
+                .await;
+            }
+        }
+        Packet::RelayMailboxPull { .. } => {}
         Packet::FriendRequest {
             id,
             sender_pubkey,
@@ -724,6 +936,22 @@ async fn handle_inbound_packet(
                 return;
             }
             let clean_pub = canonical_ed25519_pubkey(sender_pubkey);
+            if vault.is_any_device_pubkey_revoked(&clean_pub) {
+                eprintln!("[HANDSHAKE REJECT] Sender device subkey revoked");
+                return;
+            }
+            if now_unix_secs().abs_diff(*timestamp) > 7 * 24 * 3600 {
+                eprintln!("[HANDSHAKE REJECT] Stale FriendRequest timestamp");
+                return;
+            }
+            if let Some(profile) = vault.active_profile_snapshot() {
+                if canonical_ed25519_pubkey(recipient_pubkey)
+                    != canonical_ed25519_pubkey(&profile.public_key)
+                {
+                    eprintln!("[HANDSHAKE REJECT] FriendRequest recipient mismatch");
+                    return;
+                }
+            }
             if let Err(e) =
                 vault.save_contact_with_status(&clean_pub, sender_addr, sender_alias, "incoming_request")
             {
@@ -755,6 +983,26 @@ async fn handle_inbound_packet(
                 return;
             }
             let clean_pub = canonical_ed25519_pubkey(sender_pubkey);
+            if vault.is_any_device_pubkey_revoked(&clean_pub) {
+                eprintln!("[HANDSHAKE REJECT] Sender device subkey revoked");
+                return;
+            }
+            if now_unix_secs().abs_diff(*timestamp) > 7 * 24 * 3600 {
+                eprintln!("[HANDSHAKE REJECT] Stale FriendAccept timestamp");
+                return;
+            }
+            if let Some(profile) = vault.active_profile_snapshot() {
+                if canonical_ed25519_pubkey(recipient_pubkey)
+                    != canonical_ed25519_pubkey(&profile.public_key)
+                {
+                    eprintln!("[HANDSHAKE REJECT] FriendAccept recipient mismatch");
+                    return;
+                }
+            }
+            if !vault.is_contact_pending_outgoing(&clean_pub) {
+                eprintln!("[HANDSHAKE REJECT] Unexpected FriendAccept without pending_outgoing request");
+                return;
+            }
             if let Err(e) =
                 vault.save_contact_with_status(&clean_pub, sender_addr, sender_alias, "accepted")
             {
@@ -860,7 +1108,11 @@ fn set_keyring_remember(
     username: String,
     password: String,
     remember: bool,
+    vault: State<'_, Arc<VaultState>>,
 ) -> Result<(), String> {
+    if remember && vault.is_ephemeral_mode() {
+        return Err("Refusing to write credentials to OS keyring during an ephemeral RAM-only session.".to_string());
+    }
     let entry = keyring::Entry::new("nullpoint-vault", &username)
         .map_err(|e| format!("Keyring init failed: {e}"))?;
     if remember {
@@ -996,28 +1248,51 @@ async fn ensure_dm_onion_service_started(
                 use tor_cell::relaycell::msg::Connected;
 
                 println!("[TOR/ARTI INBOUND] Listening for incoming rendezvous requests...");
+                let stream_sem = Arc::new(tokio::sync::Semaphore::new(64));
+                let file_sem = Arc::new(tokio::sync::Semaphore::new(4));
                 while let Some(rend_req) = rend_requests.next().await {
                     let h = h_stream.clone();
                     let v = v_stream.clone();
                     let f = f_stream.clone();
                     let n = notify_stream.clone();
+                    let sem = stream_sem.clone();
+                    let fsem = file_sem.clone();
 
                     tauri::async_runtime::spawn(async move {
                         match rend_req.accept().await {
                             Ok(mut stream_requests) => {
                                 while let Some(stream_req) = stream_requests.next().await {
+                                    let Ok(permit) = sem.clone().try_acquire_owned() else {
+                                        let _ = stream_req.reject(tor_cell::relaycell::msg::End::new_misc()).await;
+                                        continue;
+                                    };
                                     let h_inner = h.clone();
                                     let v_inner = v.clone();
                                     let f_inner = f.clone();
                                     let n_inner = n.clone();
+                                    let fsem_inner = fsem.clone();
 
                                     tauri::async_runtime::spawn(async move {
-                                        match stream_req.accept(Connected::new_empty()).await {
-                                            Ok(mut data_stream) => {
+                                        let _permit = permit;
+                                        match tokio::time::timeout(
+                                            Duration::from_secs(15),
+                                            stream_req.accept(Connected::new_empty()),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(mut data_stream)) => {
                                                 let mut first = [0u8; 1];
-                                                match data_stream.read(&mut first).await {
-                                                    Ok(0) => return,
-                                                    Ok(_) if first[0] == FILE_STREAM_MAGIC => {
+                                                match tokio::time::timeout(
+                                                    Duration::from_secs(15),
+                                                    data_stream.read(&mut first),
+                                                )
+                                                .await
+                                                {
+                                                    Ok(Ok(0)) => return,
+                                                    Ok(Ok(_)) if first[0] == FILE_STREAM_MAGIC => {
+                                                        let Ok(_fpermit) = fsem_inner.try_acquire_owned() else {
+                                                            return;
+                                                        };
                                                         handle_inbound_tor_file_stream(
                                                             data_stream,
                                                             h_inner,
@@ -1025,25 +1300,88 @@ async fn ensure_dm_onion_service_started(
                                                         .await;
                                                         return;
                                                     }
-                                                    Ok(_) => {}
-                                                    Err(e) => {
+                                                    Ok(Ok(_)) => {}
+                                                    Ok(Err(e)) => {
                                                         eprintln!("[TOR INBOUND READ ERROR] {}", e);
                                                         return;
                                                     }
+                                                    Err(_) => return,
                                                 }
+                                                const MAX_DM_PACKET_BYTES: usize = 2 * 1024 * 1024;
                                                 let mut buf = vec![first[0]];
                                                 let mut chunk = [0u8; 4096];
+                                                let mut exceeded_cap = false;
                                                 loop {
-                                                    match data_stream.read(&mut chunk).await {
-                                                        Ok(0) => break,
-                                                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                                                        Err(e) => {
+                                                    match tokio::time::timeout(
+                                                        Duration::from_secs(15),
+                                                        data_stream.read(&mut chunk),
+                                                    )
+                                                    .await
+                                                    {
+                                                        Ok(Ok(0)) => break,
+                                                        Ok(Ok(n)) => {
+                                                            if buf.len().saturating_add(n) > MAX_DM_PACKET_BYTES {
+                                                                exceeded_cap = true;
+                                                                eprintln!("[TOR INBOUND] Dropping oversized DM packet (>{MAX_DM_PACKET_BYTES} bytes)");
+                                                                break;
+                                                            }
+                                                            buf.extend_from_slice(&chunk[..n]);
+                                                        }
+                                                        Ok(Err(e)) => {
                                                             eprintln!("[TOR INBOUND READ ERROR] {}", e);
+                                                            break;
+                                                        }
+                                                        Err(_) => {
+                                                            eprintln!("[TOR INBOUND] Read timeout waiting for packet body");
                                                             break;
                                                         }
                                                     }
                                                 }
+                                                if exceeded_cap {
+                                                    return;
+                                                }
                                                 if let Ok(pkt) = serde_json::from_slice::<Packet>(&buf) {
+                                                    if let Packet::RelayMailboxPull {
+                                                        recipient_pubkey,
+                                                        timestamp,
+                                                        sig_b64,
+                                                    } = &pkt
+                                                    {
+                                                        let now_s = now_unix_secs();
+                                                        if now_s.abs_diff(*timestamp) <= 300 {
+                                                            if let (Ok(pk_bytes), Ok(sig_bytes)) = (
+                                                                decode_ed25519_pubkey_bytes(recipient_pubkey),
+                                                                B64.decode(sig_b64.trim()),
+                                                            ) {
+                                                                if let (Ok(vk), Ok(sig_arr)) = (
+                                                                    ed25519_dalek::VerifyingKey::from_bytes(&pk_bytes),
+                                                                    <[u8; 64]>::try_from(sig_bytes.as_slice()),
+                                                                ) {
+                                                                    let payload = format!(
+                                                                        "nullpoint-relay-pull-v1|{}|{}",
+                                                                        canonical_ed25519_pubkey(recipient_pubkey),
+                                                                        timestamp
+                                                                    );
+                                                                    let sig = ed25519_dalek::Signature::from_bytes(&sig_arr);
+                                                                    if vk.verify_strict(payload.as_bytes(), &sig).is_ok() {
+                                                                        let envs = v_inner
+                                                                            .pull_blind_envelopes(
+                                                                                &canonical_ed25519_pubkey(recipient_pubkey),
+                                                                                now_s,
+                                                                            )
+                                                                            .unwrap_or_default();
+                                                                        let reply = Packet::RelayMailboxSync { envelopes: envs };
+                                                                        if let Ok(bytes) = serde_json::to_vec(&reply) {
+                                                                            use tokio::io::AsyncWriteExt as _;
+                                                                            let _ = data_stream.write_all(&bytes).await;
+                                                                            let _ = data_stream.flush().await;
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        return;
+                                                    }
                                                     println!("[TOR INBOUND MSG] Successfully received packet over onion circuit");
                                                     handle_inbound_packet(
                                                         pkt, &h_inner, &v_inner, &f_inner, &n_inner,
@@ -1051,7 +1389,8 @@ async fn ensure_dm_onion_service_started(
                                                     .await;
                                                 }
                                             }
-                                            Err(e) => eprintln!("[TOR STREAM ACCEPT ERROR] {}", e),
+                                            Ok(Err(e)) => eprintln!("[TOR STREAM ACCEPT ERROR] {}", e),
+                                            Err(_) => eprintln!("[TOR STREAM ACCEPT TIMEOUT]"),
                                         }
                                     });
                                 }
@@ -1173,6 +1512,17 @@ fn spawn_deck_transports_on_unlock(
             &sockets.outbox_notify,
         )
         .await;
+        if !v.is_ephemeral_mode() {
+            let _ = v.ensure_local_device_subkey(None);
+        }
+        let _ = sync_trusted_mailboxes_inner(
+            &h,
+            &v,
+            &tor,
+            &sockets.filters,
+            &sockets.outbox_notify,
+        )
+        .await;
     });
 }
 
@@ -1190,34 +1540,35 @@ fn try_keyring_auto_unlock(
         return Ok(None);
     };
     match entry.get_password() {
-        Ok(saved_pw) => match vault.unlock_account(saved_pw) {
-            Ok(unlocked) => {
-                sockets.outbox_notify.notify_one();
-                spawn_deck_transports_on_unlock(
-                    &app,
-                    vault.inner(),
-                    deck_state.inner(),
-                    &sockets.tor_client,
-                );
-                Ok(Some(unlocked))
+        Ok(mut saved_pw) => {
+            let res = vault.unlock_account(saved_pw.clone());
+            saved_pw.zeroize();
+            match res {
+                Ok(unlocked) => {
+                    sockets.outbox_notify.notify_one();
+                    spawn_deck_transports_on_unlock(
+                        &app,
+                        vault.inner(),
+                        deck_state.inner(),
+                        &sockets.tor_client,
+                    );
+                    Ok(Some(unlocked))
+                }
+                Err(_) => Ok(None),
             }
-            Err(_) => Ok(None),
-        },
+        }
         Err(_) => Ok(None),
     }
 }
 
 #[tauri::command]
 fn lock_and_forget_keyring(vault: State<'_, Arc<VaultState>>) -> Result<(), String> {
-    if let Some(profile) = vault.active_profile.lock().unwrap().take() {
+    if let Some(profile) = vault.active_profile_snapshot() {
         if let Ok(entry) = keyring::Entry::new("nullpoint-vault", &profile.username) {
             let _ = entry.delete_credential();
         }
     }
-    if let Some(mut seed) = vault.unlocked_seed.lock().unwrap().take() {
-        use zeroize::Zeroize;
-        seed.zeroize();
-    }
+    vault.lock_and_zeroize();
     Ok(())
 }
 
@@ -1229,31 +1580,46 @@ fn save_to_password_manager(
     recovery_kit_uri: String,
     app: AppHandle,
 ) -> Result<String, String> {
-    // 1. Try 1Password CLI (`op`) first for zero-disk direct creation
+    // 1. Try 1Password CLI (`op`) first via stdin JSON (never pass secrets in argv / proc cmdline)
     if let Ok(op_check) = std::process::Command::new("op").arg("--version").output() {
         if op_check.status.success() {
+            use std::io::Write as _;
             let title = format!("NullPoint ({})", account_tag);
-            let out = std::process::Command::new("op")
-                .args([
-                    "item",
-                    "create",
-                    "--category=login",
-                    &format!("--title={}", title),
-                    "--url=nullpoint://vault",
-                    &format!("username={}", username),
-                    &format!("password={}", password),
-                    &format!("notesPlain={}", recovery_kit_uri),
-                ])
-                .output();
-            if let Ok(res) = out {
-                if res.status.success() {
-                    return Ok("1PASSWORD_DIRECT".to_string());
+            let template = serde_json::json!({
+                "title": title,
+                "category": "LOGIN",
+                "urls": [{ "primary": true, "href": "nullpoint://vault" }],
+                "fields": [
+                    { "id": "username", "type": "STRING", "purpose": "USERNAME", "label": "username", "value": username },
+                    { "id": "password", "type": "CONCEALED", "purpose": "PASSWORD", "label": "password", "value": password },
+                    { "id": "notesPlain", "type": "STRING", "purpose": "NOTES", "label": "notesPlain", "value": recovery_kit_uri }
+                ]
+            });
+            if let Ok(mut template_bytes) = serde_json::to_vec(&template) {
+                let spawn_res = std::process::Command::new("op")
+                    .args(["item", "create", "-"])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+                if let Ok(mut child) = spawn_res {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(&template_bytes);
+                    }
+                    template_bytes.zeroize();
+                    if let Ok(status) = child.wait() {
+                        if status.success() {
+                            return Ok("1PASSWORD_DIRECT".to_string());
+                        }
+                    }
+                } else {
+                    template_bytes.zeroize();
                 }
             }
         }
     }
 
-    // 2. Fallback: write universal Bitwarden / 1Password / KeePassXC import CSV to Downloads
+    // 2. Fallback: write universal Bitwarden / 1Password / KeePassXC import CSV to Downloads (0o600 on Unix)
     let dl_dir = app
         .path()
         .download_dir()
@@ -1269,17 +1635,35 @@ fn save_to_password_manager(
         if safe_name.is_empty() { "account" } else { &safe_name }
     ));
     let esc = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
-    let csv_body = format!(
-        "name,url,username,password,notes
-{},{},{},{},{}
-",
+    let mut csv_body = format!(
+        "name,url,username,password,notes\n{},{},{},{},{}\n",
         esc(&format!("NullPoint ({})", account_tag)),
         esc("nullpoint://vault"),
         esc(&username),
         esc(&password),
         esc(&recovery_kit_uri)
     );
-    std::fs::write(&csv_path, csv_body).map_err(|e| format!("Failed to write CSV: {e}"))?;
+    {
+        use std::io::Write as _;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&csv_path)
+            .map_err(|e| format!("Failed to create CSV: {e}"))?;
+        f.write_all(csv_body.as_bytes())
+            .map_err(|e| format!("Failed to write CSV: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&csv_path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    csv_body.zeroize();
     Ok(csv_path.to_string_lossy().to_string())
 }
 
@@ -2142,6 +2526,7 @@ async fn confirm_device_link_transfer(
 #[tauri::command]
 async fn finalize_linked_vault(
     local_password: String,
+    ephemeral_only: Option<bool>,
     app: AppHandle,
     vault: State<'_, Arc<VaultState>>,
     sockets: State<'_, SocketsState>,
@@ -2173,9 +2558,18 @@ async fn finalize_linked_vault(
         .map_err(|e| format!("Corrupt transferred vault bundle: {e}"))?;
     bundle_bytes.zeroize();
 
-    let profile = vault.import_transfer_bundle(&bundle, &local_password)?;
+    let is_ephemeral = ephemeral_only.unwrap_or(false);
+    let profile = if is_ephemeral {
+        vault.activate_ephemeral_import(&bundle, &local_password)?
+    } else {
+        vault.import_transfer_bundle(&bundle, &local_password)?
+    };
     drop(bundle); // zeroizes ed_seed
     drop(active); // zeroizes session
+
+    if !is_ephemeral {
+        let _ = vault.ensure_local_device_subkey(None);
+    }
 
     sockets.outbox_notify.notify_one();
     spawn_deck_transports_on_unlock(&app, vault.inner(), deck_state.inner(), &sockets.tor_client);
@@ -2496,8 +2890,10 @@ async fn send_message(
     reply_to_id: Option<String>,
     embed_json: Option<String>,
     attachments: Option<Vec<MessageAttachment>>,
+    expires_at: Option<i64>,
     vault: State<'_, Arc<VaultState>>,
     sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
 ) -> Result<VaultMessage, String> {
     vault.require_unlocked()?;
 
@@ -2539,7 +2935,7 @@ async fn send_message(
         validate_file_size(att.size_bytes)?;
     }
 
-    let saved = vault.save_message_rich(
+    let saved = vault.save_message_rich_with_expiry(
         &msg_id,
         &peer_pubkey,
         &resolved_sender_pubkey,
@@ -2549,6 +2945,7 @@ async fn send_message(
         clean_reply.as_deref(),
         clean_embed.as_deref(),
         &clean_attachments,
+        expires_at,
     )?;
 
     let resolved_target = target_addr
@@ -2557,32 +2954,49 @@ async fn send_message(
         .or_else(|| vault.get_contact_onion(&peer_pubkey).ok().flatten())
         .unwrap_or_default();
 
-    if !resolved_target.is_empty() {
-        let mut wire_atts = clean_attachments;
-        for att in &mut wire_atts {
-            att.local_path = None;
-        }
-        let packet = Packet::DirectMessage {
-            id: saved.id.clone(),
-            sender_pubkey: resolved_sender_pubkey,
-            sender_alias: resolved_sender_alias,
-            recipient_pubkey: peer_pubkey.clone(),
-            text: content,
-            timestamp: ts.to_string(),
-            reply_to_id: clean_reply,
-            embed_json: clean_embed,
-            attachments: wire_atts,
-        };
+    let mut wire_atts = clean_attachments;
+    for att in &mut wire_atts {
+        att.local_path = None;
+    }
+    let ts_str = ts.to_string();
+    let dm_sig = sign_dm_packet(
+        vault.inner(),
+        &saved.id,
+        &resolved_sender_pubkey,
+        &peer_pubkey,
+        &ts_str,
+        &content,
+        clean_reply.as_deref(),
+        clean_embed.as_deref(),
+        &wire_atts,
+        expires_at,
+    );
+    let packet = Packet::DirectMessage {
+        id: saved.id.clone(),
+        sender_pubkey: resolved_sender_pubkey,
+        sender_alias: resolved_sender_alias,
+        recipient_pubkey: peer_pubkey.clone(),
+        text: content,
+        timestamp: ts_str,
+        reply_to_id: clean_reply,
+        embed_json: clean_embed,
+        attachments: wire_atts,
+        expires_at,
+        sig_b64: dm_sig,
+    };
 
+    if !resolved_target.is_empty() {
         let app_clone = app.clone();
         let tor_client = sockets.tor_client.clone();
         let main_socket = sockets.main_socket.clone();
         let peer_socket = sockets.peer_socket.clone();
         let in_flight = sockets.in_flight_outbox.clone();
+        let vault_clone = vault.inner().clone();
+        let ds_clone = deck_state.inner().clone();
         let label = window.label().to_string();
 
         tauri::async_runtime::spawn(async move {
-            attempt_outbox_delivery(
+            let delivered = attempt_outbox_delivery(
                 &app_clone,
                 &tor_client,
                 &main_socket,
@@ -2594,6 +3008,33 @@ async fn send_message(
                 &packet,
             )
             .await;
+            if !delivered {
+                // Blind store-and-forward fallback to configured trusted relays & joined Decks
+                let relays = vault_clone
+                    .get_mailbox_relay_config()
+                    .map(|c| c.trusted_relays)
+                    .unwrap_or_default();
+                if !relays.is_empty() {
+                    let _ = drop_packet_to_trusted_relays(
+                        &peer_pubkey,
+                        &packet,
+                        &relays,
+                        &tor_client,
+                        &main_socket,
+                        &peer_socket,
+                        &label,
+                    )
+                    .await;
+                }
+                let _ = drop_encrypted_packet_to_decks(
+                    &peer_pubkey,
+                    &packet,
+                    &vault_clone,
+                    &ds_clone,
+                    &tor_client,
+                )
+                .await;
+            }
         });
     }
 
@@ -2791,6 +3232,7 @@ async fn send_deck_message(
     reply_to_id: Option<String>,
     embed_json: Option<String>,
     attachments: Option<Vec<MessageAttachment>>,
+    expires_at: Option<i64>,
     app: AppHandle,
     vault: State<'_, Arc<VaultState>>,
     sockets: State<'_, SocketsState>,
@@ -2843,6 +3285,7 @@ async fn send_deck_message(
         reply_to_id: clean_reply,
         embed_json: clean_embed,
         attachments: clean_attachments,
+        expires_at,
     };
 
     if deck.is_host {
@@ -3589,8 +4032,10 @@ async fn leave_voice_channel(
     vault: State<'_, Arc<VaultState>>,
     deck_state: State<'_, Arc<DeckState>>,
     audio_state: State<'_, Arc<AudioEngineState>>,
+    native_share: State<'_, NativeScreenShareState>,
 ) -> Result<(), String> {
     audio_state.stop_voice_capture();
+    native_share.stop().await;
     leave_voice_channel_inner(vault.inner(), deck_state.inner(), Some(app)).await
 }
 
@@ -3893,16 +4338,18 @@ async fn handle_inbound_tor_file_stream<S: futures::io::AsyncRead + futures::io:
 
     let read_frame = async |s: &mut S| -> Result<FileStreamFrame, String> {
         let mut len_be = [0u8; 4];
-        s.read_exact(&mut len_be)
+        tokio::time::timeout(Duration::from_secs(30), s.read_exact(&mut len_be))
             .await
+            .map_err(|_| "Tor file header read timeout".to_string())?
             .map_err(|e| format!("Tor file header read error: {e}"))?;
         let len = u32::from_be_bytes(len_be) as usize;
         if len == 0 || len > MAX_FILE_FRAME_BYTES {
             return Err(format!("Invalid file frame length: {len}"));
         }
         let mut buf = vec![0u8; len];
-        s.read_exact(&mut buf)
+        tokio::time::timeout(Duration::from_secs(30), s.read_exact(&mut buf))
             .await
+            .map_err(|_| "Tor file body read timeout".to_string())?
             .map_err(|e| format!("Tor file body read error: {e}"))?;
         serde_json::from_slice(&buf).map_err(|e| format!("Tor file JSON error: {e}"))
     };
@@ -3935,6 +4382,41 @@ async fn handle_inbound_tor_file_stream<S: futures::io::AsyncRead + futures::io:
         Some(message_id.clone())
     };
 
+    if sender_pubkey.trim().is_empty() {
+        return;
+    }
+    if let Some(vault) = app.try_state::<Arc<VaultState>>() {
+        if vault.is_any_device_pubkey_revoked(&sender_pubkey) {
+            return;
+        }
+        if vault.is_unlocked() {
+            let canon_sender = canonical_ed25519_pubkey(&sender_pubkey);
+            let allowed_contact = vault
+                .load_contacts()
+                .map(|list| {
+                    list.iter().any(|c| {
+                        c.status == "accepted"
+                            && canonical_ed25519_pubkey(&c.pubkey) == canon_sender
+                    })
+                })
+                .unwrap_or(false);
+            if !allowed_contact {
+                let _ = write_frame(
+                    &mut stream,
+                    &FileStreamFrame::Ack {
+                        transfer_id,
+                        message_id,
+                        ok: false,
+                        saved_path: None,
+                        error: Some("Sender is not an accepted contact.".to_string()),
+                    },
+                )
+                .await;
+                return;
+            }
+        }
+    }
+
     if let Err(err) = validate_file_size(size_bytes) {
         let _ = write_frame(
             &mut stream,
@@ -3961,7 +4443,35 @@ async fn handle_inbound_tor_file_stream<S: futures::io::AsyncRead + futures::io:
         "{}.part",
         final_path.extension().and_then(|e| e.to_str()).unwrap_or("np")
     ));
-    let Ok(mut file) = tokio::fs::File::create(&part_path).await else {
+    let mut part_guard = PartFileGuard::new(part_path.clone());
+    if !message_id.trim().is_empty() {
+        if let Some(sockets) = app.try_state::<SocketsState>() {
+            if let Ok(mut guard) = sockets.pending_dm_attachments.try_write() {
+                if guard.len() >= 256 && !guard.contains_key(&message_id) {
+                    if let Some(k) = guard.keys().next().cloned() {
+                        guard.remove(&k);
+                    }
+                }
+                let list = guard.entry(message_id.clone()).or_default();
+                if list.len() < 32 {
+                    list.push(PendingAttachmentPatch {
+                        transfer_id: transfer_id.clone(),
+                        file_name: Some(clean_name.clone()),
+                        size_bytes: Some(size_bytes),
+                        mime_type: Some(infer_mime_type(&clean_name, None)),
+                        sha256_hex: Some(sha256_hex.trim().to_ascii_lowercase()),
+                        local_path: None,
+                    });
+                }
+            }
+        }
+    }
+    let Ok(mut file) = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part_path)
+        .await
+    else {
         return;
     };
 
@@ -3976,8 +4486,10 @@ async fn handle_inbound_tor_file_stream<S: futures::io::AsyncRead + futures::io:
                     failed_err = Some("Corrupt base64 file chunk.".to_string());
                     break;
                 };
-                if received + bytes.len() as u64 > MAX_FILE_TRANSFER_BYTES {
-                    failed_err = Some("Incoming file exceeded 500 MB cap.".to_string());
+                if received.saturating_add(bytes.len() as u64) > MAX_FILE_TRANSFER_BYTES
+                    || received.saturating_add(bytes.len() as u64) > size_bytes
+                {
+                    failed_err = Some("Incoming file exceeded declared size or 500 MB cap.".to_string());
                     break;
                 }
                 if let Err(e) = file.write_all(&bytes).await {
@@ -4028,7 +4540,7 @@ async fn handle_inbound_tor_file_stream<S: futures::io::AsyncRead + futures::io:
     }
 
     if let Some(err) = failed_err {
-        let _ = tokio::fs::remove_file(&part_path).await;
+        part_guard.cleanup_now();
         let _ = app.emit(
             "file_transfer_progress",
             FileTransferProgressEvent {
@@ -4057,17 +4569,70 @@ async fn handle_inbound_tor_file_stream<S: futures::io::AsyncRead + futures::io:
             },
         )
         .await;
+    } else if let Err(e) = tokio::fs::rename(&part_path, &final_path).await {
+        let err = format!("Failed to finalize received file: {e}");
+        let ev = FileTransferProgressEvent {
+            transfer_id: transfer_id.clone(),
+            message_id: msg_id_opt,
+            direction: "rx".to_string(),
+            file_name: clean_name,
+            transferred_bytes: received,
+            total_bytes: size_bytes,
+            status: "error".to_string(),
+            saved_path: None,
+            sha256_verified: false,
+            sha256_hex: None,
+            error: Some(err.clone()),
+            target_id: sender_pubkey,
+        };
+        let _ = app.emit("file_transfer_progress", &ev);
+        let _ = write_frame(
+            &mut stream,
+            &FileStreamFrame::Ack {
+                transfer_id,
+                message_id,
+                ok: false,
+                saved_path: None,
+                error: Some(err),
+            },
+        )
+        .await;
     } else {
-        let _ = tokio::fs::rename(&part_path, &final_path).await;
+        part_guard.commit();
         let saved_str = final_path.to_string_lossy().to_string();
         if !message_id.trim().is_empty() {
+            let mut updated = false;
             if let Some(vault) = app.try_state::<Arc<VaultState>>() {
-                let _ = vault.update_dm_attachment_state(
-                    &message_id,
-                    &transfer_id,
-                    Some(&actual_hex),
-                    Some(&saved_str),
-                );
+                updated = vault
+                    .update_dm_attachment_state(
+                        &message_id,
+                        &transfer_id,
+                        Some(&actual_hex),
+                        Some(&saved_str),
+                    )
+                    .unwrap_or(false);
+            }
+            if !updated {
+                if let Some(sockets) = app.try_state::<SocketsState>() {
+                    if let Ok(mut guard) = sockets.pending_dm_attachments.try_write() {
+                        if guard.len() >= 256 && !guard.contains_key(&message_id) {
+                            if let Some(k) = guard.keys().next().cloned() {
+                                guard.remove(&k);
+                            }
+                        }
+                        let list = guard.entry(message_id.clone()).or_default();
+                        if list.len() < 32 {
+                            list.push(PendingAttachmentPatch {
+                                transfer_id: transfer_id.clone(),
+                                file_name: Some(clean_name.clone()),
+                                size_bytes: Some(size_bytes),
+                                mime_type: Some(infer_mime_type(&clean_name, None)),
+                                sha256_hex: Some(actual_hex.clone()),
+                                local_path: Some(saved_str.clone()),
+                            });
+                        }
+                    }
+                }
             }
         }
         let ev = FileTransferProgressEvent {
@@ -4079,7 +4644,8 @@ async fn handle_inbound_tor_file_stream<S: futures::io::AsyncRead + futures::io:
             total_bytes: size_bytes,
             status: "completed".to_string(),
             saved_path: Some(saved_str.clone()),
-            sha256_verified: true,
+            sha256_verified: !sha256_hex.trim().is_empty()
+                && actual_hex == sha256_hex.trim().to_ascii_lowercase(),
             sha256_hex: Some(actual_hex),
             error: None,
             target_id: sender_pubkey,
@@ -4675,22 +5241,42 @@ async fn send_file_bytes_transfer(
     message_id: Option<String>,
     transfer_id: Option<String>,
     mime_type: Option<String>,
+    strip_exif: Option<bool>,
     app: AppHandle,
     vault: State<'_, Arc<VaultState>>,
     sockets: State<'_, SocketsState>,
     deck_state: State<'_, Arc<DeckState>>,
 ) -> Result<String, String> {
     vault.require_unlocked()?;
-    let decoded = B64
-        .decode(bytes_b64.trim())
+    let trimmed_b64 = bytes_b64.trim();
+    // Reject absurd base64 payloads before decoding into RAM (4/3 expansion + slack).
+    let max_b64_len = (MAX_FILE_TRANSFER_BYTES / 3).saturating_mul(4).saturating_add(16);
+    if trimmed_b64.len() as u64 > max_b64_len {
+        return Err("File exceeds the 500 MB transfer limit.".to_string());
+    }
+    let decoded_raw = B64
+        .decode(trimmed_b64)
         .map_err(|e| format!("Invalid attachment base64: {e}"))?;
+    let clean_name = sanitize_download_filename(&file_name);
+    let is_ghost_deck = target_mode == "deck"
+        && vault
+            .get_deck(&target_id)
+            .ok()
+            .flatten()
+            .map(|d| d.transport_mode == "ghost")
+            .unwrap_or(false);
+    let do_strip = is_ghost_deck || strip_exif.unwrap_or(false);
+    let decoded = if do_strip {
+        strip_image_metadata(&decoded_raw, mime_type.as_deref().unwrap_or(&clean_name))
+    } else {
+        decoded_raw
+    };
     if let Err(msg) = validate_file_size(decoded.len() as u64) {
         eprintln!(
             "[FILE TX ERROR] target={target_mode}:{target_id} file={file_name} err={msg}"
         );
         return Err(msg);
     }
-    let clean_name = sanitize_download_filename(&file_name);
     let sent_dir = app
         .path()
         .app_data_dir()
@@ -4788,9 +5374,230 @@ async fn send_file_bytes_transfer(
 }
 
 #[tauri::command]
-fn open_attachment_file(path: String) -> Result<(), String> {
-    let p = std::path::PathBuf::from(path.trim());
-    if !p.exists() || !p.is_file() {
+async fn begin_chunked_file_upload(
+    file_name: String,
+    total_bytes: u64,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+) -> Result<String, String> {
+    vault.require_unlocked()?;
+    validate_file_size(total_bytes)?;
+    let clean_name = sanitize_download_filename(&file_name);
+    let sent_dir = app
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join("sent_attachments");
+    std::fs::create_dir_all(&sent_dir).map_err(|e| format!("Failed creating staging dir: {e}"))?;
+    let staged_path = unique_download_path(&sent_dir, &clean_name);
+    tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged_path)
+        .await
+        .map_err(|e| format!("Failed creating staged upload: {e}"))?;
+    Ok(staged_path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+async fn append_chunked_file_upload(
+    staged_path: String,
+    chunk_b64: String,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+) -> Result<u64, String> {
+    vault.require_unlocked()?;
+    let path = validate_allowed_attachment_path(&app, &staged_path)?;
+    let trimmed = chunk_b64.trim();
+    if trimmed.len() > 8 * 1024 * 1024 {
+        return Err("Upload chunk exceeds 6 MB raw limit.".to_string());
+    }
+    let decoded = B64
+        .decode(trimmed)
+        .map_err(|e| format!("Invalid chunk base64: {e}"))?;
+    let cur_len = tokio::fs::metadata(&path)
+        .await
+        .map_err(|e| format!("Failed inspecting staged upload: {e}"))?
+        .len();
+    let new_len = cur_len.saturating_add(decoded.len() as u64);
+    validate_file_size(new_len)?;
+    let mut f = tokio::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .await
+        .map_err(|e| format!("Failed opening staged upload: {e}"))?;
+    use tokio::io::AsyncWriteExt as _;
+    f.write_all(&decoded)
+        .await
+        .map_err(|e| format!("Failed writing upload chunk: {e}"))?;
+    Ok(new_len)
+}
+
+#[tauri::command]
+async fn abort_chunked_file_upload(
+    staged_path: String,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+) -> Result<(), String> {
+    vault.require_unlocked()?;
+    if let Ok(path) = validate_allowed_attachment_path(&app, &staged_path) {
+        let _ = tokio::fs::remove_file(&path).await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn commit_chunked_file_upload(
+    staged_path: String,
+    target_mode: String,
+    target_id: String,
+    channel: Option<String>,
+    file_name: String,
+    message_id: Option<String>,
+    transfer_id: Option<String>,
+    mime_type: Option<String>,
+    strip_exif: Option<bool>,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<String, String> {
+    vault.require_unlocked()?;
+    let path = validate_allowed_attachment_path(&app, &staged_path)?;
+    let clean_name = sanitize_download_filename(&file_name);
+    let is_ghost_deck = target_mode == "deck"
+        && vault
+            .get_deck(&target_id)
+            .ok()
+            .flatten()
+            .map(|d| d.transport_mode == "ghost")
+            .unwrap_or(false);
+    let do_strip = is_ghost_deck || strip_exif.unwrap_or(false);
+    let size_now = tokio::fs::metadata(&path)
+        .await
+        .map_err(|e| format!("Failed reading staged upload: {e}"))?
+        .len();
+    validate_file_size(size_now)?;
+    if do_strip && size_now <= 64 * 1024 * 1024 {
+        let hint = mime_type.as_deref().unwrap_or(&clean_name);
+        let lower_hint = hint.to_ascii_lowercase();
+        if lower_hint.contains("jpeg")
+            || lower_hint.contains("jpg")
+            || lower_hint.contains("png")
+            || clean_name.to_ascii_lowercase().ends_with(".jpg")
+            || clean_name.to_ascii_lowercase().ends_with(".jpeg")
+            || clean_name.to_ascii_lowercase().ends_with(".png")
+        {
+            let raw = tokio::fs::read(&path)
+                .await
+                .map_err(|e| format!("Failed reading image for EXIF strip: {e}"))?;
+            let stripped = strip_image_metadata(&raw, hint);
+            tokio::fs::write(&path, &stripped)
+                .await
+                .map_err(|e| format!("Failed saving stripped image: {e}"))?;
+        }
+    }
+    let staged_str = path.to_string_lossy().to_string();
+    let mut is_local_copy = false;
+    let res = if target_mode == "deck" {
+        match vault.get_deck(&target_id)? {
+            Some(deck) => {
+                is_local_copy = deck_state.is_local_deck_host(&deck).await;
+                send_file_over_deck_inner(
+                    &deck,
+                    channel.as_deref().unwrap_or("general"),
+                    &path,
+                    &clean_name,
+                    message_id.as_deref(),
+                    transfer_id.as_deref(),
+                    mime_type.as_deref(),
+                    if is_local_copy { None } else { Some(&staged_str) },
+                    vault.inner(),
+                    deck_state.inner(),
+                    Some(&sockets.tor_client),
+                    &app,
+                )
+                .await
+            }
+            None => Err(format!("Deck not found: {target_id}")),
+        }
+    } else {
+        let onion_opt = vault.get_contact_onion(&target_id)?;
+        if is_self_dm_target(&target_id, onion_opt.as_deref(), vault.inner(), sockets.inner()).await {
+            is_local_copy = true;
+            save_local_self_dm_file(
+                &target_id,
+                &path,
+                &clean_name,
+                message_id.as_deref(),
+                transfer_id.as_deref(),
+                &app,
+                vault.inner(),
+            )
+            .await
+        } else if let Some(onion) = onion_opt.filter(|a| !a.trim().is_empty()) {
+            send_file_over_tor_dm(
+                &target_id,
+                &onion,
+                &path,
+                &clean_name,
+                message_id.as_deref(),
+                transfer_id.as_deref(),
+                mime_type.as_deref(),
+                Some(&staged_str),
+                &app,
+                vault.inner(),
+                &sockets.tor_client,
+            )
+            .await
+        } else {
+            Err("Peer has no reachable .onion address.".to_string())
+        }
+    };
+    if is_local_copy {
+        let _ = tokio::fs::remove_file(&path).await;
+    } else if res.is_ok() {
+        if let (Some(mid), Some(tid)) = (message_id.as_deref(), transfer_id.as_deref()) {
+            if !mid.trim().is_empty() && !tid.trim().is_empty() {
+                if target_mode == "deck" {
+                    let _ = vault.update_deck_attachment_state(mid, &target_id, tid, None, Some(&staged_str));
+                } else {
+                    let _ = vault.update_dm_attachment_state(mid, tid, None, Some(&staged_str));
+                }
+            }
+        }
+    }
+    res
+}
+
+fn validate_allowed_attachment_path(app: &AppHandle, raw_path: &str) -> Result<std::path::PathBuf, String> {
+    let p = std::path::PathBuf::from(raw_path.trim());
+    let canon = std::fs::canonicalize(&p)
+        .map_err(|_| "Attachment path no longer exists on disk.".to_string())?;
+    let mut allowed_roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(dl) = app.path().download_dir() {
+        if let Ok(c) = std::fs::canonicalize(&dl) {
+            allowed_roots.push(c);
+        }
+    }
+    if let Ok(ad) = app.path().app_data_dir() {
+        let sent = ad.join("sent_attachments");
+        if let Ok(c) = std::fs::canonicalize(&sent) {
+            allowed_roots.push(c);
+        }
+    }
+    if allowed_roots.iter().any(|root| canon.starts_with(root)) {
+        Ok(canon)
+    } else {
+        Err("Access denied: path is outside NullPoint attachment directories.".to_string())
+    }
+}
+
+#[tauri::command]
+fn open_attachment_file(app: AppHandle, path: String) -> Result<(), String> {
+    let p = validate_allowed_attachment_path(&app, &path)?;
+    if !p.is_file() {
         return Err("Attachment file no longer exists on disk.".to_string());
     }
     #[cfg(target_os = "linux")]
@@ -4805,11 +5612,8 @@ fn open_attachment_file(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn reveal_attachment_in_folder(path: String) -> Result<(), String> {
-    let p = std::path::PathBuf::from(path.trim());
-    if !p.exists() {
-        return Err("Attachment path no longer exists on disk.".to_string());
-    }
+fn reveal_attachment_in_folder(app: AppHandle, path: String) -> Result<(), String> {
+    let p = validate_allowed_attachment_path(&app, &path)?;
     #[cfg(target_os = "linux")]
     let status = {
         let dir = p.parent().unwrap_or(&p);
@@ -5331,6 +6135,1080 @@ fn show_and_focus_main_window(app: &AppHandle) {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+#[derive(Serialize)]
+struct MailboxRelayStatus {
+    config: MailboxRelayConfig,
+    stored_count: usize,
+    stored_bytes: u64,
+}
+
+#[derive(Serialize)]
+struct CircuitTelemetry {
+    tor_online: bool,
+    tor_onion: Option<String>,
+    tor_hops: u8,
+    iroh_online: bool,
+    iroh_endpoint_id: Option<String>,
+    iroh_relay_url: Option<String>,
+    active_transport: String, // "tor-v3" | "ghost-tor-v3" | "iroh-quic" | "offline"
+    peer_rtt_ms: Option<u64>,
+    path_kind: String, // "tor-3hop" | "direct" | "relay" | "none"
+    connected_peers: usize,
+    strict_no_dns: bool,
+    ephemeral_session: bool,
+}
+
+async fn drop_packet_to_trusted_relays(
+    recipient_pubkey: &str,
+    packet: &Packet,
+    relays: &[String],
+    tor_client: &TorClientHolder,
+    main_socket: &Arc<UdpSocket>,
+    peer_socket: &Arc<UdpSocket>,
+    window_label: &str,
+) -> usize {
+    let Ok(payload) = serde_json::to_vec(packet) else {
+        return 0;
+    };
+    let Ok((ephemeral_pubkey, nonce_b64, ciphertext_b64)) =
+        encrypt_mailbox_payload(recipient_pubkey, &payload)
+    else {
+        return 0;
+    };
+    let env = VaultMailboxEnvelope {
+        id: format!("mbx_{}_{}", now_unix_ms(), random_hex_token(6)),
+        deck_id: "__relay__".to_string(),
+        recipient_pubkey: canonical_ed25519_pubkey(recipient_pubkey),
+        ephemeral_pubkey,
+        nonce_b64,
+        ciphertext_b64,
+        created_at: now_unix_secs(),
+    };
+    let drop_pkt = Packet::RelayMailboxDrop { envelope: env };
+    let mut dropped = 0usize;
+    for relay in relays {
+        let target = relay.trim().trim_start_matches("nullpoint-mailbox://").trim_start_matches("nullpoint://");
+        if target.is_empty() || !target.contains(".onion") {
+            continue;
+        }
+        if deliver_packet(tor_client, main_socket, peer_socket, window_label, target, &drop_pkt)
+            .await
+            .is_ok()
+        {
+            dropped += 1;
+        }
+    }
+    dropped
+}
+
+async fn sync_trusted_mailboxes_inner(
+    app: &AppHandle,
+    vault: &Arc<VaultState>,
+    tor_client: &TorClientHolder,
+    filters: &Arc<RwLock<NotificationFilterSettings>>,
+    notify: &Arc<Notify>,
+) -> Result<usize, String> {
+    let cfg = vault.get_mailbox_relay_config()?;
+    let Some(profile) = vault.active_profile_snapshot() else {
+        return Ok(0);
+    };
+    let Some(mut seed) = vault.unlocked_seed_copy() else {
+        return Ok(0);
+    };
+    let my_pk = canonical_ed25519_pubkey(&profile.public_key);
+    let mut pulled_total = 0usize;
+
+    // Local self-relay pickup if hosting
+    if let Ok(local_envs) = vault.pull_blind_envelopes(&my_pk, now_unix_secs()) {
+        pulled_total += local_envs.len();
+        if !local_envs.is_empty() {
+            process_mailbox_envelopes(local_envs, app, vault, filters, notify).await;
+        }
+    }
+
+    if cfg.trusted_relays.is_empty() {
+        seed.zeroize();
+        return Ok(pulled_total);
+    }
+
+    let tor_opt = tor_client.read().await.clone();
+    let Some(tor) = tor_opt else {
+        seed.zeroize();
+        return Ok(pulled_total);
+    };
+
+    let ts = now_unix_secs();
+    let sign_payload = format!("nullpoint-relay-pull-v1|{}|{}", my_pk, ts);
+    let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let sig_b64 = B64.encode(sk.sign(sign_payload.as_bytes()).to_bytes());
+    seed.zeroize();
+
+    let pull_pkt = Packet::RelayMailboxPull {
+        recipient_pubkey: my_pk,
+        timestamp: ts,
+        sig_b64,
+    };
+    let Ok(req_bytes) = serde_json::to_vec(&pull_pkt) else {
+        return Ok(pulled_total);
+    };
+
+    for relay in cfg.trusted_relays {
+        let host = normalize_onion_host(&relay);
+        if !host.contains(".onion") {
+            continue;
+        }
+        let target = if host.contains(':') {
+            host
+        } else {
+            format!("{host}:9876")
+        };
+        if let Ok(Ok(mut stream)) =
+            tokio::time::timeout(Duration::from_secs(20), tor.connect(target.as_str())).await
+        {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            if stream.write_all(&req_bytes).await.is_ok() && stream.flush().await.is_ok() {
+                const MAX_MAILBOX_SYNC_BYTES: u64 = 4 * 1024 * 1024;
+                let mut resp = Vec::new();
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(12),
+                    stream.take(MAX_MAILBOX_SYNC_BYTES).read_to_end(&mut resp),
+                )
+                .await;
+                if let Ok(Packet::RelayMailboxSync { envelopes }) = serde_json::from_slice::<Packet>(&resp) {
+                    pulled_total += envelopes.len();
+                    if !envelopes.is_empty() {
+                        process_mailbox_envelopes(envelopes, app, vault, filters, notify).await;
+                    }
+                }
+            }
+        }
+    }
+    Ok(pulled_total)
+}
+
+#[tauri::command]
+async fn send_live_video_frame(
+    deck_id: String,
+    channel: String,
+    codec: String,
+    kind: String,
+    width: u16,
+    height: u16,
+    seq: u32,
+    data_b64: String,
+    vault: State<'_, Arc<VaultState>>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<(), String> {
+    vault.require_unlocked()?;
+    send_live_video_frame_inner(
+        &deck_id,
+        &channel,
+        &codec,
+        &kind,
+        width,
+        height,
+        seq,
+        &data_b64,
+        vault.inner(),
+        deck_state.inner(),
+    )
+    .await
+}
+
+#[derive(Clone, Default)]
+struct NativeScreenShareState {
+    stop_flag: Arc<AtomicBool>,
+    task: Arc<AsyncMutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
+}
+
+impl NativeScreenShareState {
+    fn stop_now(&self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.task.try_lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
+    }
+
+    async fn stop(&self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        let mut guard = self.task.lock().await;
+        if let Some(handle) = guard.take() {
+            handle.abort();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_cmd_exists(bin: &str) -> bool {
+    std::process::Command::new("which")
+        .arg(bin)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+const NATIVE_MAX_JPEG_BYTES: usize = 480 * 1024;
+
+#[cfg(target_os = "linux")]
+fn is_jpeg_bytes(bytes: &[u8]) -> bool {
+    bytes.len() > 4 && bytes[0] == 0xFF && bytes[1] == 0xD8
+}
+
+#[cfg(target_os = "linux")]
+fn transcode_file_to_jpeg_under_limit(
+    input_path: &std::path::Path,
+    width: u16,
+    height: u16,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    let input_str = input_path.to_string_lossy().to_string();
+    let tiers: [(u16, u16, &str); 3] = [
+        (width, height, "10"),
+        (width.min(960), height.min(540), "14"),
+        (width.min(640), height.min(360), "16"),
+    ];
+    for (w, h, q) in tiers {
+        let out = std::process::Command::new("ffmpeg")
+            .args([
+                "-loglevel",
+                "error",
+                "-i",
+                &input_str,
+                "-frames:v",
+                "1",
+                "-vf",
+                &format!("scale='min({w},iw)':'min({h},ih)':force_original_aspect_ratio=decrease"),
+                "-q:v",
+                q,
+                "-f",
+                "image2",
+                "-vcodec",
+                "mjpeg",
+                "pipe:1",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if out.status.success() && is_jpeg_bytes(&out.stdout) && out.stdout.len() <= max_bytes {
+            return Some(out.stdout);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn downscale_jpeg_with_ffmpeg(input_bytes: &[u8], width: u16, height: u16) -> Option<Vec<u8>> {
+    let tmp = std::env::temp_dir().join(format!(
+        "nullpoint_ff_{}_{}.img",
+        std::process::id(),
+        random_hex_token(6)
+    ));
+    std::fs::write(&tmp, input_bytes).ok()?;
+    let res = transcode_file_to_jpeg_under_limit(&tmp, width, height, NATIVE_MAX_JPEG_BYTES);
+    let _ = std::fs::remove_file(&tmp);
+    res
+}
+
+#[cfg(target_os = "linux")]
+fn capture_one_frame_grim(width: u16, height: u16, has_ffmpeg: bool) -> Result<Vec<u8>, String> {
+    let out = std::process::Command::new("grim")
+        .args(["-t", "jpeg", "-q", "55", "-"])
+        .output()
+        .map_err(|e| format!("Failed launching grim: {e}"))?;
+    if !out.status.success() || out.stdout.is_empty() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let msg = if stderr.is_empty() {
+            format!("grim exited with {} and returned {} bytes.", out.status, out.stdout.len())
+        } else {
+            format!("grim exited with {} (bytes={}): {}", out.status, out.stdout.len(), stderr)
+        };
+        eprintln!("[NATIVE SCREEN] {msg}");
+        return Err(msg);
+    }
+    if (!is_jpeg_bytes(&out.stdout) || out.stdout.len() > NATIVE_MAX_JPEG_BYTES) && has_ffmpeg {
+        if let Some(small) = downscale_jpeg_with_ffmpeg(&out.stdout, width, height) {
+            return Ok(small);
+        }
+    }
+    if !is_jpeg_bytes(&out.stdout) {
+        return Err("grim output was not valid JPEG.".to_string());
+    }
+    Ok(out.stdout)
+}
+
+#[cfg(target_os = "linux")]
+fn capture_one_frame_spectacle(width: u16, height: u16, has_ffmpeg: bool) -> Result<Vec<u8>, String> {
+    let ext = if has_ffmpeg { "png" } else { "jpg" };
+    let tmp = std::env::temp_dir().join(format!(
+        "nullpoint_screen_{}_{}.{}",
+        std::process::id(),
+        random_hex_token(6),
+        ext
+    ));
+    struct TmpCleanup(std::path::PathBuf);
+    impl Drop for TmpCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = TmpCleanup(tmp.clone());
+    let tmp_str = tmp.to_string_lossy().to_string();
+    let out = std::process::Command::new("spectacle")
+        .args(["-b", "-n", "-f", "-o", &tmp_str])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .map_err(|e| format!("Failed launching spectacle: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let msg = if stderr.is_empty() {
+            format!("spectacle exited with {}.", out.status)
+        } else {
+            format!("spectacle exited with {}: {}", out.status, stderr)
+        };
+        eprintln!("[NATIVE SCREEN] {msg}");
+        return Err(msg);
+    }
+    let meta_len = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+    if !tmp.exists() || meta_len == 0 {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let msg = if stderr.is_empty() {
+            "spectacle produced no file or a 0-byte capture.".to_string()
+        } else {
+            format!("spectacle produced a 0-byte capture: {stderr}")
+        };
+        eprintln!("[NATIVE SCREEN] {msg}");
+        return Err(msg);
+    }
+    if has_ffmpeg {
+        transcode_file_to_jpeg_under_limit(&tmp, width, height, NATIVE_MAX_JPEG_BYTES)
+            .ok_or_else(|| "ffmpeg failed to encode spectacle frame into <= 480 KB JPEG.".to_string())
+    } else {
+        let raw = std::fs::read(&tmp).map_err(|e| format!("Failed reading spectacle capture: {e}"))?;
+        if !is_jpeg_bytes(&raw) {
+            Err("spectacle output was not JPEG (install ffmpeg to convert PNG frames).".to_string())
+        } else if raw.len() > NATIVE_MAX_JPEG_BYTES {
+            Err(format!(
+                "spectacle JPEG is {} KB (exceeds 480 KB limit; install ffmpeg to downscale).",
+                raw.len() / 1024
+            ))
+        } else {
+            Ok(raw)
+        }
+    }
+}
+
+#[tauri::command]
+async fn start_native_screen_share(
+    deck_id: String,
+    channel: String,
+    width: Option<u16>,
+    height: Option<u16>,
+    fps: Option<u8>,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    deck_state: State<'_, Arc<DeckState>>,
+    native_share: State<'_, NativeScreenShareState>,
+) -> Result<String, String> {
+    vault.require_unlocked()?;
+    let deck = vault
+        .get_deck(&deck_id)?
+        .ok_or_else(|| "Deck not found.".to_string())?;
+    if deck.transport_mode.eq_ignore_ascii_case("ghost") {
+        return Err("Ghost Decks are strictly text-only; screen share is disabled.".to_string());
+    }
+    let my_pk = vault
+        .active_profile_snapshot()
+        .map(|p| canonical_ed25519_pubkey(&p.public_key))
+        .unwrap_or_default();
+    if !vault
+        .resolve_member_permissions(&deck_id, &my_pk)
+        .map(|p| p.stream_video)
+        .unwrap_or(false)
+    {
+        return Err("DECK_FORBIDDEN: Missing Stream Video permission.".to_string());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        native_share.stop().await;
+        let target_w = width.unwrap_or(1280).clamp(320, 1920);
+        let target_h = height.unwrap_or(720).clamp(180, 1080);
+        let target_fps = fps.unwrap_or(5).clamp(1, 15);
+        let is_wayland = std::env::var("XDG_SESSION_TYPE")
+            .map(|s| s.eq_ignore_ascii_case("wayland"))
+            .unwrap_or(false)
+            || std::env::var("WAYLAND_DISPLAY")
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+        let display = std::env::var("DISPLAY").unwrap_or_default();
+        let has_ffmpeg = linux_cmd_exists("ffmpeg");
+        let has_grim = linux_cmd_exists("grim");
+        let has_spectacle = linux_cmd_exists("spectacle");
+
+        let backend = if is_wayland && has_grim {
+            "grim-wayland"
+        } else if is_wayland && has_spectacle {
+            "spectacle-wayland"
+        } else if has_ffmpeg && !display.trim().is_empty() {
+            "ffmpeg-x11grab"
+        } else if has_spectacle {
+            "spectacle"
+        } else if has_grim {
+            "grim"
+        } else {
+            return Err("No native Linux screen-capture tool found (install grim, spectacle, or ffmpeg).".to_string());
+        };
+
+        println!(
+            "[NATIVE SCREEN] Selected backend={backend} (wayland={is_wayland}, display={}, ffmpeg={has_ffmpeg}, target={target_w}x{target_h}@{target_fps}fps)",
+            if display.trim().is_empty() { "unset" } else { display.trim() }
+        );
+
+        // Smoke-test one frame for snapshot backends before reporting success and emit frame #1 immediately.
+        let initial_frame = if backend == "grim-wayland" || backend == "grim" {
+            Some(capture_one_frame_grim(target_w, target_h, has_ffmpeg)?)
+        } else if backend == "spectacle-wayland" || backend == "spectacle" {
+            Some(capture_one_frame_spectacle(target_w, target_h, has_ffmpeg)?)
+        } else {
+            None
+        };
+        if let Some(ref jpg) = initial_frame {
+            if !jpg.is_empty() && jpg.len() <= 512 * 1024 {
+                let b64 = B64.encode(jpg);
+                let _ = app.emit(
+                    "local_screen_frame",
+                    serde_json::json!({
+                        "deck_id": &deck_id,
+                        "channel": &channel,
+                        "kind": "screen",
+                        "width": target_w,
+                        "height": target_h,
+                        "seq": 0u32,
+                        "data_b64": &b64,
+                    }),
+                );
+            }
+        }
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = stop_flag.clone();
+        native_share.stop_flag.store(false, Ordering::SeqCst);
+        let v = vault.inner().clone();
+        let ds = deck_state.inner().clone();
+        let did = deck_id.clone();
+        let ch = channel.clone();
+        let app_ev = app.clone();
+        let backend_owned = backend.to_string();
+        let display_owned = display.clone();
+        let outer_stop = native_share.stop_flag.clone();
+
+        let handle = tauri::async_runtime::spawn(async move {
+            let mut seq: u32 = 1;
+            let mut frames_emitted: u64 = 0;
+            if backend_owned == "ffmpeg-x11grab" {
+                let mut child = match tokio::process::Command::new("ffmpeg")
+                    .args([
+                        "-loglevel",
+                        "error",
+                        "-f",
+                        "x11grab",
+                        "-framerate",
+                        &target_fps.to_string(),
+                        "-i",
+                        &display_owned,
+                        "-vf",
+                        &format!("scale='min({target_w},iw)':'min({target_h},ih)':force_original_aspect_ratio=decrease"),
+                        "-f",
+                        "image2pipe",
+                        "-vcodec",
+                        "mjpeg",
+                        "-q:v",
+                        "11",
+                        "pipe:1",
+                    ])
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .kill_on_drop(true)
+                    .spawn()
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let msg = format!("ffmpeg x11grab failed to start: {e}");
+                        eprintln!("[NATIVE SCREEN] {msg}");
+                        let _ = app_ev.emit("local_screen_error", msg);
+                        return;
+                    }
+                };
+                let Some(mut stdout) = child.stdout.take() else {
+                    let _ = app_ev.emit("local_screen_error", "ffmpeg stdout unavailable.".to_string());
+                    return;
+                };
+                let mut stderr_opt = child.stderr.take();
+                use tokio::io::AsyncReadExt as _;
+                let mut acc: Vec<u8> = Vec::with_capacity(128 * 1024);
+                let mut chunk = [0u8; 8192];
+                while !stop_clone.load(Ordering::SeqCst) && !outer_stop.load(Ordering::SeqCst) {
+                    match tokio::time::timeout(Duration::from_secs(3), stdout.read(&mut chunk)).await {
+                        Ok(Ok(0)) | Err(_) => break,
+                        Ok(Err(e)) => {
+                            eprintln!("[NATIVE SCREEN] ffmpeg stdout read error: {e}");
+                            break;
+                        }
+                        Ok(Ok(n)) => {
+                            acc.extend_from_slice(&chunk[..n]);
+                            if acc.len() > 2 * 1024 * 1024 {
+                                acc.clear();
+                                continue;
+                            }
+                            while let Some(soi) = acc.windows(2).position(|w| w == [0xFF, 0xD8]) {
+                                if let Some(rel_eoi) = acc[soi + 2..].windows(2).position(|w| w == [0xFF, 0xD9]) {
+                                    let end = soi + 2 + rel_eoi + 2;
+                                    let frame = acc[soi..end].to_vec();
+                                    acc.drain(..end);
+                                    if is_jpeg_bytes(&frame) && frame.len() <= 512 * 1024 {
+                                        let b64 = B64.encode(&frame);
+                                        let _ = app_ev.emit(
+                                            "local_screen_frame",
+                                            serde_json::json!({
+                                                "deck_id": &did,
+                                                "channel": &ch,
+                                                "kind": "screen",
+                                                "width": target_w,
+                                                "height": target_h,
+                                                "seq": seq,
+                                                "data_b64": &b64,
+                                            }),
+                                        );
+                                        let _ = send_live_video_frame_inner(
+                                            &did,
+                                            &ch,
+                                            "jpeg",
+                                            "screen",
+                                            target_w,
+                                            target_h,
+                                            seq,
+                                            &b64,
+                                            &v,
+                                            &ds,
+                                        )
+                                        .await;
+                                        frames_emitted += 1;
+                                        seq = seq.wrapping_add(1);
+                                    }
+                                } else {
+                                    if soi > 0 {
+                                        acc.drain(..soi);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = child.kill().await;
+                let status_str = child
+                    .wait()
+                    .await
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|_| "unknown".to_string());
+                let mut stderr_buf = Vec::new();
+                if let Some(ref mut stderr_r) = stderr_opt {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        stderr_r.read_to_end(&mut stderr_buf),
+                    )
+                    .await;
+                }
+                let stderr_text = String::from_utf8_lossy(&stderr_buf).trim().to_string();
+                if frames_emitted == 0 && !stop_clone.load(Ordering::SeqCst) && !outer_stop.load(Ordering::SeqCst) {
+                    let msg = if stderr_text.is_empty() {
+                        format!("ffmpeg x11grab exited ({status_str}) without producing any JPEG frames.")
+                    } else {
+                        format!("ffmpeg x11grab exited ({status_str}): {stderr_text}")
+                    };
+                    eprintln!("[NATIVE SCREEN] {msg}");
+                    let _ = app_ev.emit("local_screen_error", msg);
+                }
+            } else {
+                let frame_delay = Duration::from_millis((1000 / target_fps.min(4) as u64).max(250));
+                let mut consecutive_errs: u32 = 0;
+                while !stop_clone.load(Ordering::SeqCst) && !outer_stop.load(Ordering::SeqCst) {
+                    let b_name = backend_owned.clone();
+                    let cap = tokio::task::spawn_blocking(move || {
+                        if b_name.starts_with("grim") {
+                            capture_one_frame_grim(target_w, target_h, has_ffmpeg)
+                        } else {
+                            capture_one_frame_spectacle(target_w, target_h, has_ffmpeg)
+                        }
+                    })
+                    .await;
+                    match cap {
+                        Ok(Ok(jpeg)) if is_jpeg_bytes(&jpeg) && jpeg.len() <= 512 * 1024 => {
+                            consecutive_errs = 0;
+                            let b64 = B64.encode(&jpeg);
+                            let _ = app_ev.emit(
+                                "local_screen_frame",
+                                serde_json::json!({
+                                    "deck_id": &did,
+                                    "channel": &ch,
+                                    "kind": "screen",
+                                    "width": target_w,
+                                    "height": target_h,
+                                    "seq": seq,
+                                    "data_b64": &b64,
+                                }),
+                            );
+                            let _ = send_live_video_frame_inner(
+                                &did,
+                                &ch,
+                                "jpeg",
+                                "screen",
+                                target_w,
+                                target_h,
+                                seq,
+                                &b64,
+                                &v,
+                                &ds,
+                            )
+                            .await;
+                            seq = seq.wrapping_add(1);
+                        }
+                        Ok(Err(err_msg)) => {
+                            consecutive_errs += 1;
+                            if consecutive_errs >= 3 {
+                                eprintln!("[NATIVE SCREEN] {err_msg}");
+                                let _ = app_ev.emit("local_screen_error", err_msg);
+                                break;
+                            }
+                        }
+                        _ => {
+                            consecutive_errs += 1;
+                            if consecutive_errs >= 3 {
+                                let msg = "Native screen capture produced 0 bytes or stopped unexpectedly.".to_string();
+                                eprintln!("[NATIVE SCREEN] {msg}");
+                                let _ = app_ev.emit("local_screen_error", msg);
+                                break;
+                            }
+                        }
+                    }
+                    tokio::time::sleep(frame_delay).await;
+                }
+            }
+        });
+        *native_share.task.lock().await = Some(handle);
+        Ok(backend.to_string())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (app, width, height, fps, deck_state, native_share);
+        Err("Native screen-share fallback is only available on Linux.".to_string())
+    }
+}
+
+#[tauri::command]
+async fn stop_native_screen_share(
+    app: AppHandle,
+    native_share: State<'_, NativeScreenShareState>,
+) -> Result<(), String> {
+    native_share.stop().await;
+    let _ = app.emit("local_screen_stopped", ());
+    Ok(())
+}
+
+#[tauri::command]
+async fn update_voice_media_state(
+    camera_on: bool,
+    screen_sharing: bool,
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<(), String> {
+    vault.require_unlocked()?;
+    update_voice_media_flags_inner(
+        camera_on,
+        screen_sharing,
+        vault.inner(),
+        deck_state.inner(),
+        Some(app),
+    )
+    .await
+}
+
+#[tauri::command]
+fn list_device_subkeys(vault: State<'_, Arc<VaultState>>) -> Result<(Vec<DeviceSubkeyCert>, Option<String>), String> {
+    vault.require_unlocked()?;
+    let list = vault.list_device_subkeys()?;
+    let local_id = vault.current_local_device_id();
+    Ok((list, local_id))
+}
+
+#[tauri::command]
+fn register_current_device_subkey(
+    device_name: Option<String>,
+    vault: State<'_, Arc<VaultState>>,
+) -> Result<DeviceSubkeyCert, String> {
+    vault.require_unlocked()?;
+    vault.ensure_local_device_subkey(device_name)
+}
+
+#[tauri::command]
+async fn revoke_device_subkey(
+    device_id: String,
+    app: AppHandle,
+    window: Window,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<DeviceSubkeyCert, String> {
+    vault.require_unlocked()?;
+    let revoked = vault.revoke_device_subkey(&device_id)?;
+    let _ = app.emit("device_revoked", &revoked);
+
+    // Broadcast signed revocation to all accepted DM contacts (with blind mailbox fallback)
+    let contacts = vault.load_contacts().unwrap_or_default();
+    let pkt = Packet::DeviceRevoked {
+        cert: revoked.clone(),
+    };
+    for c in contacts {
+        if c.status != "accepted" {
+            continue;
+        }
+        let target = c.onion_address.trim().to_string();
+        if !target.is_empty() {
+            let sent = deliver_packet(
+                &sockets.tor_client,
+                &sockets.main_socket,
+                &sockets.peer_socket,
+                window.label(),
+                &target,
+                &pkt,
+            )
+            .await
+            .is_ok();
+            if !sent {
+                let _ = drop_encrypted_packet_to_decks(
+                    &c.pubkey,
+                    &pkt,
+                    vault.inner(),
+                    deck_state.inner(),
+                    &sockets.tor_client,
+                )
+                .await;
+            }
+        }
+    }
+
+    // Broadcast to all joined Decks
+    let decks = vault.load_decks().unwrap_or_default();
+    for d in decks {
+        let _ = broadcast_device_revocation_to_deck(
+            &d,
+            &revoked,
+            deck_state.inner(),
+            Some(&sockets.tor_client),
+        )
+        .await;
+    }
+
+    Ok(revoked)
+}
+
+#[tauri::command]
+fn get_mailbox_relay_status(vault: State<'_, Arc<VaultState>>) -> Result<MailboxRelayStatus, String> {
+    let config = vault.get_mailbox_relay_config()?;
+    let (stored_count, stored_bytes) = vault.blind_mailbox_stats()?;
+    Ok(MailboxRelayStatus {
+        config,
+        stored_count,
+        stored_bytes,
+    })
+}
+
+#[tauri::command]
+fn set_mailbox_relay_config(
+    config: MailboxRelayConfig,
+    vault: State<'_, Arc<VaultState>>,
+) -> Result<MailboxRelayStatus, String> {
+    vault.require_unlocked()?;
+    let saved = vault.set_mailbox_relay_config(config)?;
+    let (stored_count, stored_bytes) = vault.blind_mailbox_stats()?;
+    Ok(MailboxRelayStatus {
+        config: saved,
+        stored_count,
+        stored_bytes,
+    })
+}
+
+#[tauri::command]
+async fn sync_trusted_mailboxes(
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+) -> Result<usize, String> {
+    vault.require_unlocked()?;
+    sync_trusted_mailboxes_inner(
+        &app,
+        vault.inner(),
+        &sockets.tor_client,
+        &sockets.filters,
+        &sockets.outbox_notify,
+    )
+    .await
+}
+
+#[tauri::command]
+fn lock_vault_session(
+    vault: State<'_, Arc<VaultState>>,
+    native_share: State<'_, NativeScreenShareState>,
+) -> Result<(), String> {
+    native_share.stop_now();
+    if let Some(profile) = vault.active_profile.lock().unwrap().clone() {
+        if let Ok(entry) = keyring::Entry::new("nullpoint-vault", &profile.username) {
+            let _ = entry.delete_credential();
+        }
+    }
+    vault.lock_and_zeroize();
+    Ok(())
+}
+
+#[tauri::command]
+fn get_hardware_unlock_status(vault: State<'_, Arc<VaultState>>) -> Result<HardwareUnlockStatus, String> {
+    let slot = vault.get_hardware_unlock_slot()?;
+    #[cfg(feature = "yubikey")]
+    let (feature_enabled, cli_available) = (true, vault::yubikey_fido2::cli_available());
+    #[cfg(not(feature = "yubikey"))]
+    let (feature_enabled, cli_available) = (false, false);
+    Ok(HardwareUnlockStatus {
+        feature_enabled,
+        cli_available,
+        enrolled: slot.is_some(),
+        label: slot.map(|s| s.label),
+    })
+}
+
+#[tauri::command]
+fn enroll_hardware_unlock(
+    label: String,
+    vault: State<'_, Arc<VaultState>>,
+) -> Result<HardwareUnlockStatus, String> {
+    vault.require_unlocked()?;
+    #[cfg(feature = "yubikey")]
+    {
+        let mut seed = vault
+            .unlocked_seed_copy()
+            .ok_or_else(|| "Vault is locked.".to_string())?;
+        let profile = vault
+            .active_profile_snapshot()
+            .ok_or_else(|| "No active profile.".to_string())?;
+        let mut salt = [0u8; 32];
+        OsRng.fill_bytes(&mut salt);
+        let (cred_id, mut hw_secret) =
+            vault::yubikey_fido2::enroll_hmac_secret("nullpoint.local", &profile.username, &salt)?;
+        let slot = wrap_vault_key_with_hw_secret(
+            "nullpoint.local",
+            &cred_id,
+            &salt,
+            &label,
+            &seed,
+            &hw_secret,
+        )?;
+        seed.zeroize();
+        hw_secret.zeroize();
+        vault.save_hardware_unlock_slot(&slot)?;
+        return Ok(HardwareUnlockStatus {
+            feature_enabled: true,
+            cli_available: vault::yubikey_fido2::cli_available(),
+            enrolled: true,
+            label: Some(slot.label),
+        });
+    }
+    #[cfg(not(feature = "yubikey"))]
+    {
+        let _ = label;
+        Err("Hardware unlock requires building NullPoint with `--features yubikey` and installing `libfido2-tools`.".to_string())
+    }
+}
+
+#[tauri::command]
+fn unlock_vault_with_hardware_key(
+    app: AppHandle,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<AccountProfile, String> {
+    #[cfg(feature = "yubikey")]
+    {
+        let slot = vault
+            .get_hardware_unlock_slot()?
+            .ok_or_else(|| "No YubiKey / FIDO2 unlock slot is enrolled.".to_string())?;
+        let cred_id = B64
+            .decode(&slot.credential_id_b64)
+            .map_err(|_| "Corrupted hardware credential id.".to_string())?;
+        let salt_vec = B64
+            .decode(&slot.hmac_salt_b64)
+            .map_err(|_| "Corrupted hardware salt.".to_string())?;
+        let salt: [u8; 32] = salt_vec
+            .try_into()
+            .map_err(|_| "Invalid hardware salt length.".to_string())?;
+        let mut hw_secret =
+            vault::yubikey_fido2::assert_hmac_secret(&slot.rp_id, &cred_id, &salt)?;
+        let seed = unwrap_vault_key_with_hw_secret(&slot, &hw_secret)?;
+        hw_secret.zeroize();
+        let profile = vault.unlock_with_seed_direct(seed)?;
+        sockets.outbox_notify.notify_one();
+        spawn_deck_transports_on_unlock(&app, vault.inner(), deck_state.inner(), &sockets.tor_client);
+        return Ok(profile);
+    }
+    #[cfg(not(feature = "yubikey"))]
+    {
+        let _ = (app, vault, sockets, deck_state);
+        Err("Hardware unlock requires building NullPoint with `--features yubikey`.".to_string())
+    }
+}
+
+#[tauri::command]
+fn remove_hardware_unlock(vault: State<'_, Arc<VaultState>>) -> Result<(), String> {
+    vault.require_unlocked()?;
+    vault.remove_hardware_unlock_slot()
+}
+
+#[tauri::command]
+fn export_recovery_token(
+    export_password: String,
+    vault: State<'_, Arc<VaultState>>,
+) -> Result<String, String> {
+    vault.export_encrypted_recovery_kit(&export_password)
+}
+
+#[tauri::command]
+fn get_update_policy(vault: State<'_, Arc<VaultState>>) -> Result<String, String> {
+    vault.get_update_policy()
+}
+
+#[tauri::command]
+fn set_update_policy(
+    policy: String,
+    vault: State<'_, Arc<VaultState>>,
+) -> Result<String, String> {
+    vault.set_update_policy(&policy)
+}
+
+#[tauri::command]
+async fn check_for_update(
+    force: Option<bool>,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+) -> Result<updater::UpdateCheckResult, String> {
+    let policy = vault.get_update_policy().unwrap_or_else(|_| "notify".to_string());
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    if !force.unwrap_or(false) && policy == "manual" {
+        return Ok(updater::UpdateCheckResult {
+            current_version: current.clone(),
+            latest_version: current,
+            update_available: false,
+            release_notes: String::new(),
+            html_url: updater::GITHUB_RELEASES_FALLBACK_URL.to_string(),
+            published_at: String::new(),
+            policy,
+            skipped: true,
+        });
+    }
+    let tor_client = sockets.tor_client.read().await.clone();
+    updater::fetch_latest_release_via_tor(tor_client, &current, &policy).await
+}
+
+#[tauri::command]
+async fn install_update(
+    html_url: Option<String>,
+) -> Result<updater::InstallUpdateResult, String> {
+    let mode = updater::detect_install_mode();
+    let url = html_url.unwrap_or_else(|| updater::GITHUB_RELEASES_FALLBACK_URL.to_string());
+    Ok(updater::build_install_guidance(mode, &url))
+}
+
+#[tauri::command]
+async fn get_circuit_telemetry(
+    active_deck_id: Option<String>,
+    vault: State<'_, Arc<VaultState>>,
+    sockets: State<'_, SocketsState>,
+    deck_state: State<'_, Arc<DeckState>>,
+) -> Result<CircuitTelemetry, String> {
+    let tor_onion = sockets.onion_address.read().await.clone();
+    let tor_online = tor_onion.is_some();
+    let iroh_endpoint_id = deck_state.current_endpoint_id().await;
+    let iroh_online = iroh_endpoint_id.is_some();
+    let strict_no_dns = vault
+        .get_privacy_settings()
+        .map(|p| p.strict_no_dns_iroh)
+        .unwrap_or(true);
+    let ephemeral_session = vault.is_ephemeral_mode();
+
+    let (active_transport, path_kind, peer_rtt_ms, connected_peers, relay_url) =
+        if let Some(ref did) = active_deck_id.filter(|s| !s.trim().is_empty()) {
+            match vault.get_deck(did).ok().flatten() {
+                Some(deck) if deck.transport_mode == "ghost" => (
+                    "ghost-tor-v3".to_string(),
+                    "tor-3hop".to_string(),
+                    None,
+                    0,
+                    None,
+                ),
+                Some(_) => {
+                    let t = deck_state.get_live_connection_telemetry(Some(did)).await;
+                    (
+                        "iroh-quic".to_string(),
+                        if t.path_kind == "none" {
+                            if iroh_online { "relay".to_string() } else { "none".to_string() }
+                        } else {
+                            t.path_kind
+                        },
+                        t.peer_rtt_ms,
+                        t.connected_peers,
+                        t.relay_url,
+                    )
+                }
+                None => (
+                    if tor_online { "tor-v3" } else { "offline" }.to_string(),
+                    if tor_online { "tor-3hop" } else { "none" }.to_string(),
+                    None,
+                    0,
+                    None,
+                ),
+            }
+        } else {
+            let t = deck_state.get_live_connection_telemetry(None).await;
+            (
+                if tor_online { "tor-v3" } else { "offline" }.to_string(),
+                if tor_online { "tor-3hop" } else { "none" }.to_string(),
+                t.peer_rtt_ms,
+                t.connected_peers,
+                t.relay_url,
+            )
+        };
+
+    Ok(CircuitTelemetry {
+        tor_online,
+        tor_onion,
+        tor_hops: if tor_online { 3 } else { 0 },
+        iroh_online,
+        iroh_endpoint_id,
+        iroh_relay_url: relay_url,
+        active_transport,
+        peer_rtt_ms,
+        path_kind,
+        connected_peers,
+        strict_no_dns,
+        ephemeral_session,
+    })
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
@@ -5362,12 +7240,41 @@ pub fn run() {
             let deck_state = Arc::new(DeckState::new());
             let pairing_state = PairingState::default();
             let audio_state = Arc::new(AudioEngineState::new());
+            let native_share_state = NativeScreenShareState::default();
 
             app.manage(vault_state.clone());
             app.manage(deck_state.clone());
             app.manage(pairing_state);
             app.manage(audio_state);
+            app.manage(native_share_state);
             app.manage(close_flag);
+
+            // Allow WebKitGTK media/display permission requests on Linux so getUserMedia/getDisplayMedia
+            // aren't silently auto-denied.
+            #[cfg(target_os = "linux")]
+            if let Some(main_win) = app.get_webview_window("main") {
+                let _ = main_win.with_webview(|wv| {
+                    use webkit2gtk::glib::object::ObjectExt as _;
+                    use webkit2gtk::{
+                        DeviceInfoPermissionRequest, PermissionRequestExt as _, SettingsExt as _,
+                        UserMediaPermissionRequest, WebViewExt as _,
+                    };
+                    let wk_wv = wv.inner();
+                    if let Some(settings) = wk_wv.settings() {
+                        settings.set_enable_media_stream(true);
+                    }
+                    wk_wv.connect_permission_request(|_wv, req| {
+                        if req.is::<UserMediaPermissionRequest>()
+                            || req.is::<DeviceInfoPermissionRequest>()
+                        {
+                            req.allow();
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                });
+            }
 
             // Build system tray icon & menu ("Open NullPoint", "Quit NullPoint")
             let open_item = tauri::menu::MenuItem::with_id(
@@ -5481,7 +7388,28 @@ pub fn run() {
                     outbox_notify: outbox_notify.clone(),
                     in_flight_outbox: in_flight_outbox.clone(),
                     dm_service_started,
+                    pending_dm_attachments: Arc::new(RwLock::new(std::collections::HashMap::new())),
                 });
+
+                // Spawn background burn-after-read / expired message sweep (every 5s)
+                {
+                    let h_exp = handle.clone();
+                    let v_exp = vault_state.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let mut interval = tokio::time::interval(Duration::from_secs(5));
+                        loop {
+                            interval.tick().await;
+                            if !v_exp.is_unlocked() {
+                                continue;
+                            }
+                            if let Ok(purged) = v_exp.purge_expired_messages(now_unix_ms()) {
+                                if !purged.dm_ids.is_empty() || !purged.deck_messages.is_empty() {
+                                    let _ = h_exp.emit("messages_expired", &purged);
+                                }
+                            }
+                        }
+                    });
+                }
 
                 // Spawn background offline outbox flusher
                 {
@@ -5534,16 +7462,31 @@ pub fn run() {
                                 for att in &mut wire_atts {
                                     att.local_path = None;
                                 }
+                                let ts_str = item.message.timestamp.to_string();
+                                let dm_sig = sign_dm_packet(
+                                    vault.inner(),
+                                    &item.message.id,
+                                    &item.message.sender_pubkey,
+                                    &item.message.peer_pubkey,
+                                    &ts_str,
+                                    &item.message.content,
+                                    item.message.reply_to_id.as_deref(),
+                                    item.message.embed_json.as_deref(),
+                                    &wire_atts,
+                                    item.message.expires_at,
+                                );
                                 let packet = Packet::DirectMessage {
                                     id: item.message.id.clone(),
                                     sender_pubkey: item.message.sender_pubkey.clone(),
                                     sender_alias: sender_alias.clone(),
                                     recipient_pubkey: item.message.peer_pubkey.clone(),
                                     text: item.message.content.clone(),
-                                    timestamp: item.message.timestamp.to_string(),
+                                    timestamp: ts_str,
                                     reply_to_id: item.message.reply_to_id.clone(),
                                     embed_json: item.message.embed_json.clone(),
                                     attachments: wire_atts,
+                                    expires_at: item.message.expires_at,
+                                    sig_b64: dm_sig,
                                 };
 
                                 let msg_id_timeout = item.message.id.clone();
@@ -5673,6 +7616,27 @@ pub fn run() {
             set_voice_mute,
             set_voice_deafen,
             send_voice_audio_frame,
+            send_live_video_frame,
+            start_native_screen_share,
+            stop_native_screen_share,
+            update_voice_media_state,
+            list_device_subkeys,
+            register_current_device_subkey,
+            revoke_device_subkey,
+            get_mailbox_relay_status,
+            set_mailbox_relay_config,
+            sync_trusted_mailboxes,
+            lock_vault_session,
+            get_hardware_unlock_status,
+            enroll_hardware_unlock,
+            unlock_vault_with_hardware_key,
+            remove_hardware_unlock,
+            export_recovery_token,
+            get_update_policy,
+            set_update_policy,
+            check_for_update,
+            install_update,
+            get_circuit_telemetry,
             list_audio_devices,
             start_mic_test,
             stop_mic_test,
@@ -5681,6 +7645,10 @@ pub fn run() {
             send_typing_indicator,
             send_file_transfer,
             send_file_bytes_transfer,
+            begin_chunked_file_upload,
+            append_chunked_file_upload,
+            abort_chunked_file_upload,
+            commit_chunked_file_upload,
             open_attachment_file,
             reveal_attachment_in_folder,
             load_decks,
@@ -5784,8 +7752,14 @@ pub fn run_headless() {
             let created = vault
                 .create_account(username, password)
                 .expect("Failed to create headless vault account");
-            println!("[HEADLESS] Recovery phrase (store offline safely):");
-            println!("  {}", created.recovery_phrase);
+            let show_recovery = has_headless_flag("--show-recovery")
+                || matches!(std::env::var("NULLPOINT_SHOW_RECOVERY").as_deref(), Ok("1" | "true"));
+            if show_recovery {
+                println!("[HEADLESS] Recovery phrase (store offline safely):");
+                println!("  {}", created.recovery_phrase);
+            } else {
+                println!("[HEADLESS] Account created. Pass --show-recovery (or NULLPOINT_SHOW_RECOVERY=1) to display the 12-word recovery phrase.");
+            }
             created.profile
         }
     };
@@ -5799,6 +7773,27 @@ pub fn run_headless() {
         .or_else(|| std::env::var("NULLPOINT_CREATE_DECK").ok());
     let create_ghost_mode = has_headless_flag("--ghost")
         || matches!(std::env::var("NULLPOINT_GHOST").as_deref(), Ok("1" | "true"));
+    let mailbox_relay_flag = has_headless_flag("--mailbox-relay")
+        || matches!(std::env::var("NULLPOINT_MAILBOX_RELAY").as_deref(), Ok("1" | "true"));
+    if mailbox_relay_flag {
+        let mut cfg = vault.get_mailbox_relay_config().unwrap_or_default();
+        cfg.hosting_enabled = true;
+        if let Some(mb_str) = resolve_headless_arg("--mailbox-max-mb")
+            .or_else(|| std::env::var("NULLPOINT_MAILBOX_MAX_MB").ok())
+        {
+            if let Ok(mb) = mb_str.trim().parse::<u64>() {
+                cfg.max_disk_bytes = mb.saturating_mul(1024 * 1024);
+            }
+        }
+        let saved = vault
+            .set_mailbox_relay_config(cfg)
+            .expect("Failed to enable headless blind mailbox relay");
+        println!(
+            "[HEADLESS] Blind Mailbox Relay ENABLED (cap={} MB, TTL={}d)",
+            saved.max_disk_bytes / (1024 * 1024),
+            saved.ttl_seconds / 86400
+        );
+    }
 
     let rt = tokio::runtime::Runtime::new().expect("Failed to create headless Tokio runtime");
     rt.block_on(async move {
@@ -5807,7 +7802,8 @@ pub fn run_headless() {
 
         let existing_decks = vault.load_decks().unwrap_or_default();
         let needs_ghost = existing_decks.iter().any(|d| d.transport_mode == "ghost")
-            || (create_deck_name.is_some() && create_ghost_mode);
+            || (create_deck_name.is_some() && create_ghost_mode)
+            || mailbox_relay_flag;
         let needs_live = existing_decks.iter().any(|d| d.transport_mode != "ghost")
             || (create_deck_name.is_some() && !create_ghost_mode);
 

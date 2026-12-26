@@ -5,7 +5,7 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit},
     ChaCha20Poly1305, Nonce,
 };
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use rand::{rngs::OsRng, RngCore};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -98,6 +98,8 @@ pub struct VaultMessage {
     pub embed_json: Option<String>,
     #[serde(default)]
     pub attachments: Vec<MessageAttachment>,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -154,6 +156,8 @@ pub struct VaultDeckMessage {
     pub embed_json: Option<String>,
     #[serde(default)]
     pub attachments: Vec<MessageAttachment>,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -207,6 +211,7 @@ pub struct DeckPermissions {
     pub manage_roles: bool,
     pub connect_voice: bool,
     pub speak_voice: bool,
+    pub stream_video: bool,
 }
 
 impl DeckPermissions {
@@ -222,6 +227,7 @@ impl DeckPermissions {
             manage_roles: true,
             connect_voice: true,
             speak_voice: true,
+            stream_video: true,
         }
     }
 
@@ -237,6 +243,7 @@ impl DeckPermissions {
             manage_roles: false,
             connect_voice: true,
             speak_voice: true,
+            stream_video: true,
         }
     }
 
@@ -252,6 +259,7 @@ impl DeckPermissions {
             manage_roles: false,
             connect_voice: true,
             speak_voice: true,
+            stream_video: true,
         }
     }
 
@@ -266,6 +274,7 @@ impl DeckPermissions {
         self.manage_roles |= other.manage_roles;
         self.connect_voice |= other.connect_voice;
         self.speak_voice |= other.speak_voice;
+        self.stream_video |= other.stream_video;
     }
 
     pub fn apply_overrides(&mut self, allow: &Self, deny: &Self) {
@@ -300,6 +309,9 @@ impl DeckPermissions {
         }
         if deny.speak_voice {
             self.speak_voice = false;
+        }
+        if deny.stream_video {
+            self.stream_video = false;
         }
     }
 }
@@ -348,12 +360,379 @@ struct EncryptedRecoveryKit {
     ciphertext: String,
 }
 
+pub const DEFAULT_MAILBOX_MAX_DISK_BYTES: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_MAILBOX_TTL_SECS: i64 = 7 * 24 * 60 * 60;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeviceSubkeyCert {
+    pub device_id: String,
+    pub owner_pubkey: String,
+    pub device_name: String,
+    pub device_pubkey: String,
+    pub created_at: i64,
+    #[serde(default)]
+    pub revoked_at: Option<i64>,
+    pub master_sig: String,
+    #[serde(default)]
+    pub revocation_sig: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MailboxRelayConfig {
+    pub hosting_enabled: bool,
+    pub max_disk_bytes: u64,
+    pub ttl_seconds: i64,
+    #[serde(default)]
+    pub trusted_relays: Vec<String>,
+}
+
+impl Default for MailboxRelayConfig {
+    fn default() -> Self {
+        Self {
+            hosting_enabled: false,
+            max_disk_bytes: DEFAULT_MAILBOX_MAX_DISK_BYTES,
+            ttl_seconds: DEFAULT_MAILBOX_TTL_SECS,
+            trusted_relays: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HardwareUnlockSlot {
+    pub rp_id: String,
+    pub credential_id_b64: String,
+    pub hmac_salt_b64: String,
+    pub nonce_b64: String,
+    pub wrapped_key_b64: String,
+    pub label: String,
+    pub enrolled_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HardwareUnlockStatus {
+    pub feature_enabled: bool,
+    pub cli_available: bool,
+    pub enrolled: bool,
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ExpiredPurgeResult {
+    pub dm_ids: Vec<String>,
+    pub deck_messages: Vec<(String, String, String)>, // (deck_id, channel, id)
+}
+
+pub fn device_cert_sign_payload(
+    owner_pubkey: &str,
+    device_id: &str,
+    device_name: &str,
+    device_pubkey: &str,
+    created_at: i64,
+) -> Vec<u8> {
+    format!(
+        "nullpoint-device-cert-v1|{}|{}|{}|{}|{}",
+        owner_pubkey.trim(),
+        device_id.trim(),
+        device_name.trim(),
+        device_pubkey.trim(),
+        created_at
+    )
+    .into_bytes()
+}
+
+pub fn device_revocation_sign_payload(
+    owner_pubkey: &str,
+    device_id: &str,
+    device_pubkey: &str,
+    revoked_at: i64,
+) -> Vec<u8> {
+    format!(
+        "nullpoint-device-revoke-v1|{}|{}|{}|{}",
+        owner_pubkey.trim(),
+        device_id.trim(),
+        device_pubkey.trim(),
+        revoked_at
+    )
+    .into_bytes()
+}
+
+pub fn verify_device_subkey_cert(cert: &DeviceSubkeyCert) -> bool {
+    let raw_pk = cert.owner_pubkey.trim().strip_prefix("ed25519_").unwrap_or(cert.owner_pubkey.trim());
+    let Ok(pk_bytes) = B64.decode(raw_pk) else {
+        return false;
+    };
+    let Ok(pk_arr): Result<[u8; 32], _> = pk_bytes.try_into() else {
+        return false;
+    };
+    let Ok(vk) = ed25519_dalek::VerifyingKey::from_bytes(&pk_arr) else {
+        return false;
+    };
+    let Ok(sig_bytes) = B64.decode(cert.master_sig.trim()) else {
+        return false;
+    };
+    let Ok(sig_arr): Result<[u8; 64], _> = sig_bytes.try_into() else {
+        return false;
+    };
+    let sig = ed25519_dalek::Signature::from_bytes(&sig_arr);
+    let payload = device_cert_sign_payload(
+        raw_pk,
+        &cert.device_id,
+        &cert.device_name,
+        &cert.device_pubkey,
+        cert.created_at,
+    );
+    vk.verify_strict(&payload, &sig).is_ok()
+}
+
+pub fn verify_device_revocation(cert: &DeviceSubkeyCert) -> bool {
+    let (Some(revoked_at), Some(rev_sig_b64)) = (cert.revoked_at, cert.revocation_sig.as_deref()) else {
+        return false;
+    };
+    if !verify_device_subkey_cert(cert) {
+        return false;
+    }
+    let raw_pk = cert.owner_pubkey.trim().strip_prefix("ed25519_").unwrap_or(cert.owner_pubkey.trim());
+    let Ok(pk_bytes) = B64.decode(raw_pk) else {
+        return false;
+    };
+    let Ok(pk_arr): Result<[u8; 32], _> = pk_bytes.try_into() else {
+        return false;
+    };
+    let Ok(vk) = ed25519_dalek::VerifyingKey::from_bytes(&pk_arr) else {
+        return false;
+    };
+    let Ok(sig_bytes) = B64.decode(rev_sig_b64.trim()) else {
+        return false;
+    };
+    let Ok(sig_arr): Result<[u8; 64], _> = sig_bytes.try_into() else {
+        return false;
+    };
+    let sig = ed25519_dalek::Signature::from_bytes(&sig_arr);
+    let payload = device_revocation_sign_payload(raw_pk, &cert.device_id, &cert.device_pubkey, revoked_at);
+    vk.verify_strict(&payload, &sig).is_ok()
+}
+
+#[cfg(any(feature = "yubikey", test))]
+pub fn derive_hw_wrap_key(hw_secret: &[u8; 32], hmac_salt: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_derive_key("nullpoint-hw-unlock-v1");
+    hasher.update(hw_secret);
+    hasher.update(hmac_salt);
+    let mut key = [0u8; 32];
+    hasher.finalize_xof().fill(&mut key);
+    key
+}
+
+#[cfg(any(feature = "yubikey", test))]
+pub fn wrap_vault_key_with_hw_secret(
+    rp_id: &str,
+    credential_id: &[u8],
+    hmac_salt: &[u8],
+    label: &str,
+    vault_seed: &[u8; 32],
+    hw_secret: &[u8; 32],
+) -> Result<HardwareUnlockSlot, String> {
+    let mut wrap_key = derive_hw_wrap_key(hw_secret, hmac_salt);
+    let cipher = ChaCha20Poly1305::new_from_slice(&wrap_key).map_err(|e| e.to_string())?;
+    wrap_key.zeroize();
+    let mut nonce_bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let nonce: Nonce = nonce_bytes.into();
+    let ct = cipher
+        .encrypt(&nonce, vault_seed.as_slice())
+        .map_err(|e| format!("Hardware key wrap error: {e}"))?;
+    Ok(HardwareUnlockSlot {
+        rp_id: rp_id.to_string(),
+        credential_id_b64: B64.encode(credential_id),
+        hmac_salt_b64: B64.encode(hmac_salt),
+        nonce_b64: B64.encode(nonce_bytes),
+        wrapped_key_b64: B64.encode(ct),
+        label: label.trim().to_string(),
+        enrolled_at: now_unix_secs(),
+    })
+}
+
+#[cfg(any(feature = "yubikey", test))]
+pub fn unwrap_vault_key_with_hw_secret(
+    slot: &HardwareUnlockSlot,
+    hw_secret: &[u8; 32],
+) -> Result<[u8; 32], String> {
+    let salt = B64
+        .decode(&slot.hmac_salt_b64)
+        .map_err(|_| "Invalid hardware unlock salt.".to_string())?;
+    let nonce_bytes = B64
+        .decode(&slot.nonce_b64)
+        .map_err(|_| "Invalid hardware unlock nonce.".to_string())?;
+    if nonce_bytes.len() != 12 {
+        return Err("Invalid hardware unlock nonce length.".to_string());
+    }
+    let ct = B64
+        .decode(&slot.wrapped_key_b64)
+        .map_err(|_| "Invalid hardware unlock ciphertext.".to_string())?;
+    let mut wrap_key = derive_hw_wrap_key(hw_secret, &salt);
+    let cipher = ChaCha20Poly1305::new_from_slice(&wrap_key).map_err(|e| e.to_string())?;
+    wrap_key.zeroize();
+    let mut pt = cipher
+        .decrypt(
+            &Nonce::try_from(nonce_bytes.as_slice()).map_err(|_| "Invalid nonce length.".to_string())?,
+            ct.as_slice(),
+        )
+        .map_err(|_| "Hardware unlock failed: secret mismatch or corrupted slot.".to_string())?;
+    if pt.len() != 32 {
+        pt.zeroize();
+        return Err("Hardware unlock returned invalid seed length.".to_string());
+    }
+    let mut seed = [0u8; 32];
+    seed.copy_from_slice(&pt);
+    pt.zeroize();
+    Ok(seed)
+}
+
+#[cfg(feature = "yubikey")]
+pub mod yubikey_fido2 {
+    use super::*;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    pub fn cli_available() -> bool {
+        let has_cred = Command::new("fido2-cred")
+            .arg("-V")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok();
+        let has_assert = Command::new("fido2-assert")
+            .arg("-V")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok();
+        has_cred && has_assert
+    }
+
+    fn first_fido_device() -> Result<String, String> {
+        let out = Command::new("fido2-token")
+            .arg("-L")
+            .output()
+            .map_err(|e| format!("Failed to invoke fido2-token (install libfido2-tools): {e}"))?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.lines()
+            .next()
+            .and_then(|line| line.split(':').next())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "No FIDO2 / YubiKey device detected. Plug in your key and try again.".to_string())
+    }
+
+    pub fn enroll_hmac_secret(rp_id: &str, user_name: &str, salt: &[u8; 32]) -> Result<(Vec<u8>, [u8; 32]), String> {
+        let dev = first_fido_device()?;
+        let mut cdh = [0u8; 32];
+        OsRng.fill_bytes(&mut cdh);
+        let mut user_id = [0u8; 32];
+        OsRng.fill_bytes(&mut user_id);
+        let mut input = String::new();
+        input.push_str(&B64.encode(cdh));
+        input.push('\n');
+        input.push_str(rp_id);
+        input.push('\n');
+        input.push_str(user_name);
+        input.push('\n');
+        input.push_str(&B64.encode(user_id));
+        input.push('\n');
+        let mut child = Command::new("fido2-cred")
+            .args(["-M", "-h", "-i", &dev])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Failed to run fido2-cred: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(input.as_bytes()).map_err(|e| e.to_string())?;
+        }
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!("YubiKey enrollment failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = stdout.lines().collect();
+        if lines.len() < 4 {
+            return Err("Unexpected fido2-cred output format.".to_string());
+        }
+        let cred_id = B64
+            .decode(lines[3].trim())
+            .map_err(|_| "Failed to decode FIDO2 credential id.".to_string())?;
+        let secret = assert_hmac_secret(rp_id, &cred_id, salt)?;
+        Ok((cred_id, secret))
+    }
+
+    pub fn assert_hmac_secret(rp_id: &str, cred_id: &[u8], salt: &[u8; 32]) -> Result<[u8; 32], String> {
+        let dev = first_fido_device()?;
+        let mut cdh = [0u8; 32];
+        OsRng.fill_bytes(&mut cdh);
+        let mut input = String::new();
+        input.push_str(&B64.encode(cdh));
+        input.push('\n');
+        input.push_str(rp_id);
+        input.push('\n');
+        input.push_str(&B64.encode(cred_id));
+        input.push('\n');
+        input.push_str(&B64.encode(salt));
+        input.push('\n');
+        let mut child = Command::new("fido2-assert")
+            .args(["-G", "-h", &dev])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Failed to run fido2-assert: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(input.as_bytes()).map_err(|e| e.to_string())?;
+        }
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!("YubiKey assertion failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let last = stdout
+            .lines()
+            .last()
+            .ok_or_else(|| "Missing hmac-secret line from fido2-assert.".to_string())?;
+        let bytes = B64
+            .decode(last.trim())
+            .map_err(|_| "Failed to decode hmac-secret output.".to_string())?;
+        if bytes.len() < 32 {
+            return Err("Invalid hmac-secret length.".to_string());
+        }
+        let mut secret = [0u8; 32];
+        secret.copy_from_slice(&bytes[..32]);
+        Ok(secret)
+    }
+}
+
 pub struct VaultState {
     #[allow(dead_code)]
     pub db_path: PathBuf,
     conn: Mutex<Connection>,
     pub unlocked_seed: Mutex<Option<[u8; 32]>>,
     pub active_profile: Mutex<Option<AccountProfile>>,
+    pub ephemeral_mode: Mutex<bool>,
+}
+
+impl Drop for VaultState {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.unlocked_seed.lock() {
+            if let Some(mut seed) = guard.take() {
+                seed.zeroize();
+            }
+        }
+    }
+}
+
+pub fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
 }
 
 pub fn now_unix_secs() -> i64 {
@@ -743,17 +1122,12 @@ fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, S
     Ok(false)
 }
 
-impl VaultState {
-    pub fn new(db_path: PathBuf) -> Result<Self, String> {
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create vault dir: {e}"))?;
-        }
-        let conn = Connection::open(&db_path).map_err(|e| format!("SQLite open error: {e}"))?;
-        conn.busy_timeout(Duration::from_secs(5))
-            .map_err(|e| format!("SQLite busy_timeout error: {e}"))?;
+fn init_vault_schema(conn: &Connection) -> Result<(), String> {
+    conn.busy_timeout(Duration::from_secs(5))
+        .map_err(|e| format!("SQLite busy_timeout error: {e}"))?;
 
-        conn.execute_batch(
-            "
+    conn.execute_batch(
+        "
             PRAGMA journal_mode = WAL;
             PRAGMA foreign_keys = ON;
 
@@ -768,13 +1142,13 @@ impl VaultState {
                 created_at INTEGER NOT NULL
             );
             ",
-        )
-        .map_err(|e| format!("Account schema init error: {e}"))?;
+    )
+    .map_err(|e| format!("Account schema init error: {e}"))?;
 
-        // Upgrade legacy Burst 1 stub tables if present with old column layouts
-        if table_exists(&conn, "contacts")? && !table_has_column(&conn, "contacts", "pubkey")? {
-            conn.execute_batch(
-                "
+    // Upgrade legacy Burst 1 stub tables if present with old column layouts
+    if table_exists(conn, "contacts")? && !table_has_column(conn, "contacts", "pubkey")? {
+        conn.execute_batch(
+            "
                 ALTER TABLE contacts RENAME TO contacts_legacy_v1;
                 CREATE TABLE contacts (
                     pubkey TEXT PRIMARY KEY,
@@ -788,13 +1162,13 @@ impl VaultState {
                 FROM contacts_legacy_v1;
                 DROP TABLE contacts_legacy_v1;
                 ",
-            )
-            .map_err(|e| format!("Contacts migration error: {e}"))?;
-        }
+        )
+        .map_err(|e| format!("Contacts migration error: {e}"))?;
+    }
 
-        if table_exists(&conn, "messages")? && !table_has_column(&conn, "messages", "peer_pubkey")? {
-            conn.execute_batch(
-                "
+    if table_exists(conn, "messages")? && !table_has_column(conn, "messages", "peer_pubkey")? {
+        conn.execute_batch(
+            "
                 ALTER TABLE messages RENAME TO messages_legacy_v1;
                 CREATE TABLE messages (
                     id TEXT PRIMARY KEY,
@@ -810,12 +1184,12 @@ impl VaultState {
                 FROM messages_legacy_v1;
                 DROP TABLE messages_legacy_v1;
                 ",
-            )
-            .map_err(|e| format!("Messages migration error: {e}"))?;
-        }
+        )
+        .map_err(|e| format!("Messages migration error: {e}"))?;
+    }
 
-        conn.execute_batch(
-            "
+    conn.execute_batch(
+        "
             CREATE TABLE IF NOT EXISTS contacts (
                 pubkey TEXT PRIMARY KEY,
                 onion_address TEXT NOT NULL,
@@ -832,7 +1206,8 @@ impl VaultState {
                 content TEXT NOT NULL,
                 timestamp INTEGER NOT NULL,
                 status TEXT NOT NULL CHECK (status IN ('sent', 'queued', 'delivered', 'received')),
-                attachments_json TEXT NOT NULL DEFAULT '[]'
+                attachments_json TEXT NOT NULL DEFAULT '[]',
+                expires_at INTEGER
             );
 
             CREATE INDEX IF NOT EXISTS idx_messages_peer_ts
@@ -891,7 +1266,8 @@ impl VaultState {
                 timestamp INTEGER NOT NULL,
                 reply_to_id TEXT,
                 embed_json TEXT,
-                attachments_json TEXT NOT NULL DEFAULT '[]'
+                attachments_json TEXT NOT NULL DEFAULT '[]',
+                expires_at INTEGER
             );
 
             CREATE INDEX IF NOT EXISTS idx_deck_messages_lookup
@@ -938,6 +1314,33 @@ impl VaultState {
             CREATE INDEX IF NOT EXISTS idx_deck_mailbox_lookup
                 ON deck_mailbox (deck_id, recipient_pubkey, created_at ASC);
 
+            CREATE TABLE IF NOT EXISTS blind_mailbox (
+                id TEXT PRIMARY KEY,
+                recipient_pubkey TEXT NOT NULL,
+                ephemeral_pubkey TEXT NOT NULL,
+                nonce_b64 TEXT NOT NULL,
+                ciphertext_b64 TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_blind_mailbox_lookup
+                ON blind_mailbox (recipient_pubkey, created_at ASC);
+
+            CREATE TABLE IF NOT EXISTS device_subkeys (
+                device_id TEXT PRIMARY KEY,
+                owner_pubkey TEXT NOT NULL,
+                device_name TEXT NOT NULL,
+                device_pubkey TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                revoked_at INTEGER,
+                master_sig TEXT NOT NULL,
+                revocation_sig TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_device_subkeys_owner
+                ON device_subkeys (owner_pubkey, device_pubkey);
+
             CREATE TABLE IF NOT EXISTS banned_pubkeys (
                 deck_id TEXT NOT NULL,
                 pubkey TEXT NOT NULL,
@@ -947,39 +1350,82 @@ impl VaultState {
                 PRIMARY KEY (deck_id, pubkey)
             );
             ",
-        )
-        .map_err(|e| format!("Schema init error: {e}"))?;
+    )
+    .map_err(|e| format!("Schema init error: {e}"))?;
 
-        // Non-destructive column upgrades for existing Burst 2 / Burst 3 / Burst 4 tables
-        for (table, col, ddl_type) in [
-            ("contacts", "status", "TEXT NOT NULL DEFAULT 'accepted'"),
-            ("messages", "reply_to_id", "TEXT"),
-            ("messages", "embed_json", "TEXT"),
-            ("messages", "attachments_json", "TEXT NOT NULL DEFAULT '[]'"),
-            ("deck_messages", "reply_to_id", "TEXT"),
-            ("deck_messages", "embed_json", "TEXT"),
-            ("deck_messages", "attachments_json", "TEXT NOT NULL DEFAULT '[]'"),
-            ("decks", "transport_mode", "TEXT NOT NULL DEFAULT 'live'"),
-            ("decks", "host_addr_ticket", "TEXT"),
-            ("decks", "description", "TEXT NOT NULL DEFAULT ''"),
-            ("decks", "allow_file_uploads", "INTEGER NOT NULL DEFAULT 1"),
-            ("decks", "voice_channels_json", "TEXT NOT NULL DEFAULT '[\"voice-1\"]'"),
-        ] {
-            if !table_has_column(&conn, table, col)? {
-                conn.execute(
-                    &format!("ALTER TABLE {table} ADD COLUMN {col} {ddl_type}"),
-                    [],
-                )
-                .map_err(|e| format!("Column migration error ({table}.{col}): {e}"))?;
-            }
+    // Non-destructive column upgrades for existing tables
+    for (table, col, ddl_type) in [
+        ("contacts", "status", "TEXT NOT NULL DEFAULT 'accepted'"),
+        ("messages", "reply_to_id", "TEXT"),
+        ("messages", "embed_json", "TEXT"),
+        ("messages", "attachments_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("messages", "expires_at", "INTEGER"),
+        ("deck_messages", "reply_to_id", "TEXT"),
+        ("deck_messages", "embed_json", "TEXT"),
+        ("deck_messages", "attachments_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("deck_messages", "expires_at", "INTEGER"),
+        ("decks", "transport_mode", "TEXT NOT NULL DEFAULT 'live'"),
+        ("decks", "host_addr_ticket", "TEXT"),
+        ("decks", "description", "TEXT NOT NULL DEFAULT ''"),
+        ("decks", "allow_file_uploads", "INTEGER NOT NULL DEFAULT 1"),
+        ("decks", "voice_channels_json", "TEXT NOT NULL DEFAULT '[\"voice-1\"]'"),
+        ("decks", "owner_pubkey", "TEXT"),
+    ] {
+        if !table_has_column(conn, table, col)? {
+            conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN {col} {ddl_type}"),
+                [],
+            )
+            .map_err(|e| format!("Column migration error ({table}.{col}): {e}"))?;
         }
+    }
+    Ok(())
+}
+
+impl VaultState {
+    pub fn new(db_path: PathBuf) -> Result<Self, String> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create vault dir: {e}"))?;
+        }
+        let conn = Connection::open(&db_path).map_err(|e| format!("SQLite open error: {e}"))?;
+        init_vault_schema(&conn)?;
 
         Ok(Self {
             db_path,
             conn: Mutex::new(conn),
             unlocked_seed: Mutex::new(None),
             active_profile: Mutex::new(None),
+            ephemeral_mode: Mutex::new(false),
         })
+    }
+
+    pub fn is_ephemeral_mode(&self) -> bool {
+        *self.ephemeral_mode.lock().unwrap()
+    }
+
+    pub fn lock_and_zeroize(&self) {
+        if let Ok(mut guard) = self.unlocked_seed.lock() {
+            if let Some(mut seed) = guard.take() {
+                seed.zeroize();
+            }
+        }
+        if let Ok(mut guard) = self.active_profile.lock() {
+            *guard = None;
+        }
+        let was_ephemeral = {
+            let mut flag = self.ephemeral_mode.lock().unwrap();
+            let prev = *flag;
+            *flag = false;
+            prev
+        };
+        if was_ephemeral {
+            if let Ok(mut conn) = self.conn.lock() {
+                if let Ok(fresh) = Connection::open_in_memory() {
+                    let _ = init_vault_schema(&fresh);
+                    *conn = fresh;
+                }
+            }
+        }
     }
 
     pub fn is_unlocked(&self) -> bool {
@@ -1029,14 +1475,16 @@ impl VaultState {
         let cipher = ChaCha20Poly1305::new_from_slice(key).map_err(|e| format!("Cipher init: {e}"))?;
         let nonce_bytes = B64.decode(nonce_b64).map_err(|_| "Corrupt nonce".to_string())?;
         let nonce = Nonce::try_from(nonce_bytes.as_slice()).map_err(|_| "Invalid nonce length".to_string())?;
-        let plaintext = cipher
+        let mut plaintext = cipher
             .decrypt(&nonce, ciphertext)
             .map_err(|_| "Invalid password or corrupted vault".to_string())?;
         if plaintext.len() != 32 {
+            plaintext.zeroize();
             return Err("Invalid seed length".to_string());
         }
         let mut seed = [0u8; 32];
         seed.copy_from_slice(&plaintext);
+        plaintext.zeroize();
         Ok(seed)
     }
 
@@ -1396,6 +1844,33 @@ impl VaultState {
         embed_json: Option<&str>,
         attachments: &[MessageAttachment],
     ) -> Result<VaultMessage, String> {
+        self.save_message_rich_with_expiry(
+            id,
+            peer_pubkey,
+            sender_pubkey,
+            content,
+            timestamp,
+            status,
+            reply_to_id,
+            embed_json,
+            attachments,
+            None,
+        )
+    }
+
+    pub fn save_message_rich_with_expiry(
+        &self,
+        id: &str,
+        peer_pubkey: &str,
+        sender_pubkey: &str,
+        content: &str,
+        timestamp: i64,
+        status: &str,
+        reply_to_id: Option<&str>,
+        embed_json: Option<&str>,
+        attachments: &[MessageAttachment],
+        expires_at: Option<i64>,
+    ) -> Result<VaultMessage, String> {
         if !is_valid_message_status(status) {
             return Err(format!("Invalid message status: {status}"));
         }
@@ -1408,8 +1883,8 @@ impl VaultState {
 
         let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
         conn.execute(
-            "INSERT OR IGNORE INTO messages (id, peer_pubkey, sender_pubkey, content, timestamp, status, reply_to_id, embed_json, attachments_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT OR IGNORE INTO messages (id, peer_pubkey, sender_pubkey, content, timestamp, status, reply_to_id, embed_json, attachments_json, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 clean_id,
                 clean_peer,
@@ -1419,13 +1894,14 @@ impl VaultState {
                 status,
                 reply_to_id,
                 embed_json,
-                att_json
+                att_json,
+                expires_at
             ],
         )
         .map_err(|e| format!("Failed to save message: {e}"))?;
 
         conn.query_row(
-            "SELECT id, peer_pubkey, sender_pubkey, content, timestamp, status, reply_to_id, embed_json, attachments_json
+            "SELECT id, peer_pubkey, sender_pubkey, content, timestamp, status, reply_to_id, embed_json, attachments_json, expires_at
              FROM messages WHERE id = ?1",
             params![clean_id],
             |r| {
@@ -1440,6 +1916,7 @@ impl VaultState {
                     reply_to_id: r.get(6)?,
                     embed_json: r.get(7)?,
                     attachments: parse_attachments_json(&raw_att),
+                    expires_at: r.get(9)?,
                 })
             },
         )
@@ -1503,9 +1980,9 @@ impl VaultState {
         let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, peer_pubkey, sender_pubkey, content, timestamp, status, reply_to_id, embed_json, attachments_json
+                "SELECT id, peer_pubkey, sender_pubkey, content, timestamp, status, reply_to_id, embed_json, attachments_json, expires_at
                  FROM (
-                     SELECT id, peer_pubkey, sender_pubkey, content, timestamp, status, reply_to_id, embed_json, attachments_json, rowid
+                     SELECT id, peer_pubkey, sender_pubkey, content, timestamp, status, reply_to_id, embed_json, attachments_json, expires_at, rowid
                      FROM messages
                      WHERE peer_pubkey = ?1
                      ORDER BY timestamp DESC, rowid DESC
@@ -1528,6 +2005,7 @@ impl VaultState {
                     reply_to_id: r.get(6)?,
                     embed_json: r.get(7)?,
                     attachments: parse_attachments_json(&raw_att),
+                    expires_at: r.get(9)?,
                 })
             })
             .map_err(|e| format!("Failed to query messages: {e}"))?;
@@ -1557,7 +2035,7 @@ impl VaultState {
         let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
         let mut stmt = conn
             .prepare(
-                "SELECT m.id, m.peer_pubkey, m.sender_pubkey, m.content, m.timestamp, m.status, m.reply_to_id, m.embed_json, m.attachments_json, c.onion_address
+                "SELECT m.id, m.peer_pubkey, m.sender_pubkey, m.content, m.timestamp, m.status, m.reply_to_id, m.embed_json, m.attachments_json, m.expires_at, c.onion_address
                  FROM messages m
                  LEFT JOIN contacts c
                    ON c.pubkey = m.peer_pubkey
@@ -1582,8 +2060,9 @@ impl VaultState {
                         reply_to_id: r.get(6)?,
                         embed_json: r.get(7)?,
                         attachments: parse_attachments_json(&raw_att),
+                        expires_at: r.get(9)?,
                     },
-                    onion_address: r.get(9)?,
+                    onion_address: r.get(10)?,
                 })
             })
             .map_err(|e| format!("Failed to query queued outbox: {e}"))?;
@@ -1695,6 +2174,38 @@ impl VaultState {
         self.set_bool_setting("close_to_tray", close_to_tray)
     }
 
+    pub fn get_update_policy(&self) -> Result<String, String> {
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'update_policy'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Failed to read setting 'update_policy': {e}"))?;
+        Ok(match raw.as_deref() {
+            Some("manual") => "manual".to_string(),
+            _ => "notify".to_string(),
+        })
+    }
+
+    pub fn set_update_policy(&self, policy: &str) -> Result<String, String> {
+        let normalized = match policy.trim().to_ascii_lowercase().as_str() {
+            "manual" => "manual",
+            "notify" => "notify",
+            _ => return Err("Invalid update policy (expected 'notify' or 'manual').".to_string()),
+        };
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('update_policy', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![normalized],
+        )
+        .map_err(|e| format!("Failed to save setting 'update_policy': {e}"))?;
+        Ok(normalized.to_string())
+    }
+
     pub fn save_mailbox_envelope(&self, env: &VaultMailboxEnvelope) -> Result<(), String> {
         self.save_mailbox_envelope_at(env, now_unix_secs())
     }
@@ -1705,13 +2216,31 @@ impl VaultState {
         now_secs: i64,
     ) -> Result<(), String> {
         let cutoff = now_secs - 7 * 24 * 60 * 60;
+        const MAX_DECK_MAILBOX_ROWS: i64 = 2000;
+        const MAX_DECK_MAILBOX_BYTES: i64 = 32 * 1024 * 1024;
         let recip = canonical_ed25519_pubkey(&env.recipient_pubkey);
+        let env_bytes = (env.ephemeral_pubkey.len()
+            + env.nonce_b64.len()
+            + env.ciphertext_b64.len()) as i64;
+        if env_bytes > 512 * 1024 {
+            return Err("Deck mailbox envelope exceeds 512 KiB limit.".to_string());
+        }
         let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
         conn.execute(
             "DELETE FROM deck_mailbox WHERE created_at < ?1",
             params![cutoff],
         )
         .map_err(|e| format!("Mailbox TTL purge error: {e}"))?;
+        let (cur_rows, cur_bytes): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(ephemeral_pubkey) + LENGTH(nonce_b64) + LENGTH(ciphertext_b64)), 0) FROM deck_mailbox",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or((0, 0));
+        if cur_rows >= MAX_DECK_MAILBOX_ROWS || cur_bytes.saturating_add(env_bytes) > MAX_DECK_MAILBOX_BYTES {
+            return Err("Deck mailbox quota reached.".to_string());
+        }
         conn.execute(
             "INSERT INTO deck_mailbox (id, deck_id, recipient_pubkey, ephemeral_pubkey, nonce_b64, ciphertext_b64, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -1723,7 +2252,11 @@ impl VaultState {
                 env.ephemeral_pubkey.trim(),
                 env.nonce_b64.trim(),
                 env.ciphertext_b64.trim(),
-                env.created_at
+                if env.created_at > 0 && env.created_at <= now_secs.saturating_add(300) {
+                    env.created_at
+                } else {
+                    now_secs
+                }
             ],
         )
         .map_err(|e| format!("Failed saving mailbox envelope: {e}"))?;
@@ -2057,8 +2590,8 @@ impl VaultState {
         let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
         conn.execute(
             "INSERT OR IGNORE INTO deck_messages
-             (id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json, attachments_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             (id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json, attachments_json, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 clean_id,
                 clean_deck,
@@ -2070,6 +2603,7 @@ impl VaultState {
                 msg.reply_to_id.as_deref(),
                 msg.embed_json.as_deref(),
                 att_json,
+                msg.expires_at,
             ],
         )
         .map_err(|e| format!("Failed to save deck message: {e}"))?;
@@ -2115,6 +2649,7 @@ impl VaultState {
             reply_to_id: msg.reply_to_id.clone(),
             embed_json: msg.embed_json.clone(),
             attachments: msg.attachments.clone(),
+            expires_at: msg.expires_at,
         })
     }
 
@@ -2207,9 +2742,9 @@ impl VaultState {
         let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json, attachments_json
+                "SELECT id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json, attachments_json, expires_at
                  FROM (
-                     SELECT id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json, attachments_json, rowid
+                     SELECT id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json, attachments_json, expires_at, rowid
                      FROM deck_messages
                      WHERE deck_id = ?1 AND channel = ?2
                      ORDER BY timestamp DESC, rowid DESC
@@ -2233,6 +2768,7 @@ impl VaultState {
                     reply_to_id: r.get(7)?,
                     embed_json: r.get(8)?,
                     attachments: parse_attachments_json(&raw_att),
+                    expires_at: r.get(10)?,
                 })
             })
             .map_err(|e| format!("Failed to query deck messages: {e}"))?;
@@ -2257,9 +2793,9 @@ impl VaultState {
         let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json, attachments_json
+                "SELECT id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json, attachments_json, expires_at
                  FROM (
-                     SELECT id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json, attachments_json, rowid
+                     SELECT id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json, attachments_json, expires_at, rowid
                      FROM deck_messages
                      WHERE deck_id = ?1 AND timestamp > ?2
                      ORDER BY timestamp DESC, rowid DESC
@@ -2283,6 +2819,7 @@ impl VaultState {
                     reply_to_id: r.get(7)?,
                     embed_json: r.get(8)?,
                     attachments: parse_attachments_json(&raw_att),
+                    expires_at: r.get(10)?,
                 })
             })
             .map_err(|e| format!("Failed to query sync deck messages: {e}"))?;
@@ -2329,6 +2866,13 @@ impl VaultState {
             params![clean_deck, clean_pub, clean_alias, default_role, now],
         )
         .map_err(|e| format!("Failed to upsert deck member: {e}"))?;
+
+        if default_role == "owner" {
+            let _ = conn.execute(
+                "UPDATE decks SET owner_pubkey = ?1 WHERE deck_id = ?2 AND (owner_pubkey IS NULL OR owner_pubkey = '')",
+                params![canonical_ed25519_pubkey(clean_pub), clean_deck],
+            );
+        }
 
         conn.query_row(
             "SELECT deck_id, pubkey, alias, role, muted_until, banned, joined_at
@@ -2693,6 +3237,18 @@ impl VaultState {
             if mem.banned {
                 return Ok(DeckPermissions::default());
             }
+        }
+        let is_banned: bool = conn
+            .query_row(
+                "SELECT 1 FROM banned_pubkeys WHERE deck_id = ?1 AND (pubkey = ?2 OR pubkey = ?3) LIMIT 1",
+                params![clean_deck, &canon_pk, pubkey.trim()],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(|e| format!("Failed checking banned_pubkeys: {e}"))?
+            .unwrap_or(false);
+        if is_banned {
+            return Ok(DeckPermissions::default());
         }
 
         let roles = Self::query_deck_roles_with_conn(conn, clean_deck)?;
@@ -3274,6 +3830,14 @@ impl VaultState {
                     params![clean_deck, clean_target, &canonical_target],
                 )
                 .map_err(|e| format!("Failed removing banned member from roster: {e}"))?;
+                let _ = conn.execute(
+                    "DELETE FROM deck_member_roles WHERE deck_id = ?1 AND (pubkey = ?2 OR pubkey = ?3)",
+                    params![clean_deck, clean_target, &canonical_target],
+                );
+                let _ = conn.execute(
+                    "DELETE FROM deck_member_overrides WHERE deck_id = ?1 AND (pubkey = ?2 OR pubkey = ?3)",
+                    params![clean_deck, clean_target, &canonical_target],
+                );
             }
             "unban" => {
                 conn.execute(
@@ -3595,7 +4159,7 @@ impl VaultState {
 
         let mut msg_stmt = conn
             .prepare(
-                "SELECT id, peer_pubkey, sender_pubkey, content, timestamp, status, reply_to_id, embed_json, attachments_json
+                "SELECT id, peer_pubkey, sender_pubkey, content, timestamp, status, reply_to_id, embed_json, attachments_json, expires_at
                  FROM messages ORDER BY timestamp ASC, rowid ASC",
             )
             .map_err(|e| format!("Export messages prepare error: {e}"))?;
@@ -3612,6 +4176,7 @@ impl VaultState {
                     reply_to_id: r.get(6)?,
                     embed_json: r.get(7)?,
                     attachments: parse_attachments_json(&raw_att),
+                    expires_at: r.get(9)?,
                 })
             })
             .map_err(|e| format!("Export messages query error: {e}"))?
@@ -3620,7 +4185,7 @@ impl VaultState {
 
         let mut dm_stmt = conn
             .prepare(
-                "SELECT id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json, attachments_json
+                "SELECT id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json, attachments_json, expires_at
                  FROM deck_messages ORDER BY timestamp ASC, rowid ASC",
             )
             .map_err(|e| format!("Export deck_messages prepare error: {e}"))?;
@@ -3638,6 +4203,7 @@ impl VaultState {
                     reply_to_id: r.get(7)?,
                     embed_json: r.get(8)?,
                     attachments: parse_attachments_json(&raw_att),
+                    expires_at: r.get(10)?,
                 })
             })
             .map_err(|e| format!("Export deck_messages query error: {e}"))?
@@ -3767,8 +4333,8 @@ impl VaultState {
                 }
                 let att_json = serialize_attachments_json(&m.attachments);
                 tx.execute(
-                    "INSERT OR REPLACE INTO messages (id, peer_pubkey, sender_pubkey, content, timestamp, status, reply_to_id, embed_json, attachments_json)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    "INSERT OR REPLACE INTO messages (id, peer_pubkey, sender_pubkey, content, timestamp, status, reply_to_id, embed_json, attachments_json, expires_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                     params![
                         m.id,
                         m.peer_pubkey,
@@ -3778,7 +4344,8 @@ impl VaultState {
                         m.status,
                         m.reply_to_id,
                         m.embed_json,
-                        att_json
+                        att_json,
+                        m.expires_at
                     ],
                 )
                 .map_err(|e| format!("Import message error: {e}"))?;
@@ -3810,8 +4377,8 @@ impl VaultState {
             for dm in &bundle.deck_messages {
                 let att_json = serialize_attachments_json(&dm.attachments);
                 tx.execute(
-                    "INSERT OR REPLACE INTO deck_messages (id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json, attachments_json)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    "INSERT OR REPLACE INTO deck_messages (id, deck_id, channel, sender_pubkey, sender_alias, content, timestamp, reply_to_id, embed_json, attachments_json, expires_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                     params![
                         dm.id,
                         dm.deck_id,
@@ -3822,7 +4389,8 @@ impl VaultState {
                         dm.timestamp,
                         dm.reply_to_id,
                         dm.embed_json,
-                        att_json
+                        att_json,
+                        dm.expires_at
                     ],
                 )
                 .map_err(|e| format!("Import deck_message error: {e}"))?;
@@ -3883,6 +4451,676 @@ impl VaultState {
         *self.unlocked_seed.lock().unwrap() = Some(bundle.ed_seed);
         *self.active_profile.lock().unwrap() = Some(profile.clone());
         Ok(profile)
+    }
+
+    /// Switches this VaultState to a RAM-only SQLite instance and imports `bundle` without
+    /// writing the master seed or any linked records to disk.
+    pub fn activate_ephemeral_import(
+        &self,
+        bundle: &VaultTransferBundle,
+        local_password: &str,
+    ) -> Result<AccountProfile, String> {
+        if local_password.len() < 10 {
+            return Err("Local master password must be at least 10 characters.".to_string());
+        }
+        let clean_user = bundle.username.trim();
+        if clean_user.len() < 2 || clean_user.len() > 32 {
+            return Err("Transferred username is invalid.".to_string());
+        }
+        let mem_conn = Connection::open_in_memory()
+            .map_err(|e| format!("Failed to open in-memory ephemeral vault: {e}"))?;
+        init_vault_schema(&mem_conn)?;
+        {
+            let mut conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+            *conn = mem_conn;
+        }
+        *self.ephemeral_mode.lock().unwrap() = true;
+        self.import_transfer_bundle(bundle, local_password)
+    }
+
+    /// Unlocks the vault directly from a hardware-unwrapped 32-byte seed after validating it
+    /// matches the persisted account public key.
+    #[cfg(any(feature = "yubikey", test))]
+    pub fn unlock_with_seed_direct(&self, mut ed_seed: [u8; 32]) -> Result<AccountProfile, String> {
+        let signing_key = SigningKey::from_bytes(&ed_seed);
+        let derived_pub = B64.encode(signing_key.verifying_key().to_bytes());
+        let profile = {
+            let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+            conn.query_row(
+                "SELECT username, public_key, account_tag, created_at FROM account WHERE id = 1",
+                [],
+                |r| {
+                    Ok(AccountProfile {
+                        username: r.get(0)?,
+                        public_key: r.get(1)?,
+                        account_tag: r.get(2)?,
+                        created_at: r.get(3)?,
+                    })
+                },
+            )
+            .map_err(|_| "No local account found.".to_string())?
+        };
+        if profile.public_key != derived_pub {
+            ed_seed.zeroize();
+            return Err("Hardware-unwrapped seed does not match this local vault account.".to_string());
+        }
+        *self.unlocked_seed.lock().unwrap() = Some(ed_seed);
+        *self.active_profile.lock().unwrap() = Some(profile.clone());
+        Ok(profile)
+    }
+
+    /// Re-exports a fresh Argon2id + ChaCha20-Poly1305 encrypted `nullpoint-recovery://` token
+    /// from the currently unlocked vault seed.
+    pub fn export_encrypted_recovery_kit(&self, export_password: &str) -> Result<String, String> {
+        self.require_unlocked()?;
+        if export_password.len() < 10 {
+            return Err("Recovery token passphrase must be at least 10 characters.".to_string());
+        }
+        let mut seed = self
+            .unlocked_seed_copy()
+            .ok_or_else(|| "Vault is locked.".to_string())?;
+        let profile = self
+            .active_profile_snapshot()
+            .ok_or_else(|| "No active vault profile.".to_string())?;
+        let mut salt_bytes = [0u8; 16];
+        OsRng.fill_bytes(&mut salt_bytes);
+        let salt_str = B64.encode(salt_bytes);
+        let mut key = Self::derive_key(export_password, &salt_str)?;
+        let (nonce_b64, encrypted_seed) = Self::encrypt_seed(&seed, &key)?;
+        key.zeroize();
+        seed.zeroize();
+        let kit = EncryptedRecoveryKit {
+            version: 1,
+            username: profile.username,
+            salt: salt_str,
+            nonce: nonce_b64,
+            ciphertext: B64.encode(&encrypted_seed),
+        };
+        let kit_json = serde_json::to_string(&kit).map_err(|e| e.to_string())?;
+        Ok(format!("nullpoint-recovery://{}", B64.encode(kit_json.as_bytes())))
+    }
+
+    // -----------------------------------------------------------------------
+    // Device Subkey Certificates & Revocation
+    // -----------------------------------------------------------------------
+
+    pub fn ensure_local_device_subkey(
+        &self,
+        device_name: Option<String>,
+    ) -> Result<DeviceSubkeyCert, String> {
+        self.require_unlocked()?;
+        let mut master_seed = self
+            .unlocked_seed_copy()
+            .ok_or_else(|| "Vault is locked.".to_string())?;
+        let profile = self
+            .active_profile_snapshot()
+            .ok_or_else(|| "No active vault profile.".to_string())?;
+        let owner_pubkey = profile.public_key.trim().to_string();
+
+        let existing_id: Option<String> = {
+            let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+            conn.query_row(
+                "SELECT value FROM settings WHERE key = 'local_device_id'",
+                [],
+                |r| r.get(0),
+            )
+            .ok()
+        };
+        if let Some(dev_id) = existing_id {
+            let existing = self.list_device_subkeys()?.into_iter().find(|d| d.device_id == dev_id);
+            if let Some(cert) = existing {
+                master_seed.zeroize();
+                return Ok(cert);
+            }
+        }
+
+        let mut dev_seed = [0u8; 32];
+        OsRng.fill_bytes(&mut dev_seed);
+        let dev_sk = SigningKey::from_bytes(&dev_seed);
+        let dev_pub_b64 = B64.encode(dev_sk.verifying_key().to_bytes());
+        let mut id_bytes = [0u8; 8];
+        OsRng.fill_bytes(&mut id_bytes);
+        let device_id = format!("dev_{}", hex_encode(&id_bytes));
+        let clean_name = device_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                std::env::var("HOSTNAME")
+                    .or_else(|_| std::env::var("COMPUTERNAME"))
+                    .unwrap_or_else(|_| format!("{} Workstation", std::env::consts::OS))
+            });
+        let created_at = now_unix_secs();
+
+        let master_sk = SigningKey::from_bytes(&master_seed);
+        let cert_payload = device_cert_sign_payload(
+            &owner_pubkey,
+            &device_id,
+            &clean_name,
+            &dev_pub_b64,
+            created_at,
+        );
+        let master_sig = B64.encode(master_sk.sign(&cert_payload).to_bytes());
+
+        // Encrypt the local device private seed under a key derived from the master seed.
+        let mut wrap_key = blake3::Hasher::new_derive_key("nullpoint-local-device-key-v1")
+            .update(&master_seed)
+            .finalize()
+            .into();
+        let (nonce_b64, wrapped_dev_seed) = Self::encrypt_seed(&dev_seed, &wrap_key)?;
+        wrap_key.zeroize();
+        dev_seed.zeroize();
+        master_seed.zeroize();
+
+        let cert = DeviceSubkeyCert {
+            device_id: device_id.clone(),
+            owner_pubkey: owner_pubkey.clone(),
+            device_name: clean_name.clone(),
+            device_pubkey: dev_pub_b64.clone(),
+            created_at,
+            revoked_at: None,
+            master_sig: master_sig.clone(),
+            revocation_sig: None,
+        };
+
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO device_subkeys (device_id, owner_pubkey, device_name, device_pubkey, created_at, revoked_at, master_sig, revocation_sig)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, NULL)",
+            params![device_id, owner_pubkey, clean_name, dev_pub_b64, created_at, master_sig],
+        )
+        .map_err(|e| format!("Failed to persist device subkey cert: {e}"))?;
+        for (k, v) in [
+            ("local_device_id", cert.device_id.clone()),
+            (
+                "local_device_seed_enc",
+                format!("{}:{}", nonce_b64, B64.encode(wrapped_dev_seed)),
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![k, v],
+            )
+            .map_err(|e| format!("Failed to persist local device setting: {e}"))?;
+        }
+
+        Ok(cert)
+    }
+
+    pub fn current_local_device_id(&self) -> Option<String> {
+        let conn = self.conn.lock().ok()?;
+        conn.query_row(
+            "SELECT value FROM settings WHERE key = 'local_device_id'",
+            [],
+            |r| r.get(0),
+        )
+        .ok()
+    }
+
+    pub fn list_device_subkeys(&self) -> Result<Vec<DeviceSubkeyCert>, String> {
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT device_id, owner_pubkey, device_name, device_pubkey, created_at, revoked_at, master_sig, revocation_sig
+                 FROM device_subkeys
+                 ORDER BY created_at DESC",
+            )
+            .map_err(|e| format!("Failed to prepare list_device_subkeys: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(DeviceSubkeyCert {
+                    device_id: r.get(0)?,
+                    owner_pubkey: r.get(1)?,
+                    device_name: r.get(2)?,
+                    device_pubkey: r.get(3)?,
+                    created_at: r.get(4)?,
+                    revoked_at: r.get(5)?,
+                    master_sig: r.get(6)?,
+                    revocation_sig: r.get(7)?,
+                })
+            })
+            .map_err(|e| format!("Failed to query device_subkeys: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("device_subkeys row error: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn revoke_device_subkey(&self, device_id: &str) -> Result<DeviceSubkeyCert, String> {
+        self.require_unlocked()?;
+        let clean_id = device_id.trim();
+        let mut master_seed = self
+            .unlocked_seed_copy()
+            .ok_or_else(|| "Vault is locked.".to_string())?;
+        let mut cert = {
+            let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+            conn.query_row(
+                "SELECT device_id, owner_pubkey, device_name, device_pubkey, created_at, revoked_at, master_sig, revocation_sig
+                 FROM device_subkeys WHERE device_id = ?1",
+                params![clean_id],
+                |r| {
+                    Ok(DeviceSubkeyCert {
+                        device_id: r.get(0)?,
+                        owner_pubkey: r.get(1)?,
+                        device_name: r.get(2)?,
+                        device_pubkey: r.get(3)?,
+                        created_at: r.get(4)?,
+                        revoked_at: r.get(5)?,
+                        master_sig: r.get(6)?,
+                        revocation_sig: r.get(7)?,
+                    })
+                },
+            )
+            .map_err(|_| format!("Device subkey '{clean_id}' not found."))?
+        };
+        let profile = self
+            .active_profile_snapshot()
+            .ok_or_else(|| "No active profile.".to_string())?;
+        if cert.owner_pubkey != profile.public_key {
+            master_seed.zeroize();
+            return Err("Cannot revoke a device subkey owned by another identity.".to_string());
+        }
+        let revoked_at = cert.revoked_at.unwrap_or_else(now_unix_secs);
+        let payload = device_revocation_sign_payload(
+            &cert.owner_pubkey,
+            &cert.device_id,
+            &cert.device_pubkey,
+            revoked_at,
+        );
+        let master_sk = SigningKey::from_bytes(&master_seed);
+        master_seed.zeroize();
+        let rev_sig = B64.encode(master_sk.sign(&payload).to_bytes());
+        cert.revoked_at = Some(revoked_at);
+        cert.revocation_sig = Some(rev_sig.clone());
+
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        conn.execute(
+            "UPDATE device_subkeys SET revoked_at = ?1, revocation_sig = ?2 WHERE device_id = ?3",
+            params![revoked_at, rev_sig, clean_id],
+        )
+        .map_err(|e| format!("Failed to persist device revocation: {e}"))?;
+        Ok(cert)
+    }
+
+    pub fn record_remote_device_revocation(&self, cert: &DeviceSubkeyCert) -> Result<bool, String> {
+        if !verify_device_revocation(cert) {
+            return Err("Invalid device subkey revocation signature.".to_string());
+        }
+        let owner_raw = cert.owner_pubkey.trim().strip_prefix("ed25519_").unwrap_or(cert.owner_pubkey.trim());
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        let changed = conn
+            .execute(
+                "INSERT INTO device_subkeys (device_id, owner_pubkey, device_name, device_pubkey, created_at, revoked_at, master_sig, revocation_sig)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(device_id) DO UPDATE SET revoked_at = excluded.revoked_at, revocation_sig = excluded.revocation_sig",
+                params![
+                    cert.device_id.trim(),
+                    owner_raw,
+                    cert.device_name.trim(),
+                    cert.device_pubkey.trim(),
+                    cert.created_at,
+                    cert.revoked_at,
+                    cert.master_sig.trim(),
+                    cert.revocation_sig.as_deref()
+                ],
+            )
+            .map_err(|e| format!("Failed to store remote device revocation: {e}"))?;
+        Ok(changed > 0)
+    }
+
+    #[allow(dead_code)]
+    pub fn is_device_pubkey_revoked(&self, owner_pubkey: &str, device_pubkey: &str) -> bool {
+        let owner_raw = owner_pubkey.trim().strip_prefix("ed25519_").unwrap_or(owner_pubkey.trim());
+        let dev_raw = device_pubkey.trim();
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        conn.query_row(
+            "SELECT COUNT(1) FROM device_subkeys WHERE owner_pubkey = ?1 AND device_pubkey = ?2 AND revoked_at IS NOT NULL",
+            params![owner_raw, dev_raw],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|c| c > 0)
+        .unwrap_or(false)
+    }
+
+    pub fn is_any_device_pubkey_revoked(&self, device_pubkey: &str) -> bool {
+        let dev_raw = device_pubkey.trim().strip_prefix("ed25519_").unwrap_or(device_pubkey.trim());
+        if dev_raw.is_empty() {
+            return false;
+        }
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        conn.query_row(
+            "SELECT COUNT(1) FROM device_subkeys WHERE (device_pubkey = ?1 OR device_pubkey = ?2) AND revoked_at IS NOT NULL",
+            params![dev_raw, format!("ed25519_{dev_raw}")],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|c| c > 0)
+        .unwrap_or(false)
+    }
+
+    pub fn is_contact_pending_outgoing(&self, pubkey: &str) -> bool {
+        let canon = canonical_ed25519_pubkey(pubkey);
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        conn.query_row(
+            "SELECT status FROM contacts WHERE pubkey = ?1 OR pubkey = ?2 LIMIT 1",
+            params![pubkey.trim(), canon],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .map(|s| s == "pending_outgoing")
+        .unwrap_or(false)
+    }
+
+    pub fn get_deck_owner_pubkey(&self, deck_id: &str) -> Option<String> {
+        let clean = deck_id.trim();
+        let Ok(conn) = self.conn.lock() else {
+            return None;
+        };
+        conn.query_row(
+            "SELECT owner_pubkey FROM decks WHERE deck_id = ?1 LIMIT 1",
+            params![clean],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            conn.query_row(
+                "SELECT pubkey FROM deck_members WHERE deck_id = ?1 AND role = 'owner' LIMIT 1",
+                params![clean],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        })
+    }
+
+    pub fn pin_deck_owner_pubkey(&self, deck_id: &str, owner_pubkey: &str) {
+        let clean = deck_id.trim();
+        let canon = canonical_ed25519_pubkey(owner_pubkey);
+        if clean.is_empty() || canon.is_empty() {
+            return;
+        }
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                "UPDATE decks SET owner_pubkey = ?1 WHERE deck_id = ?2 AND (owner_pubkey IS NULL OR owner_pubkey = '')",
+                params![canon, clean],
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Blind Store-and-Forward Mailbox Relay
+    // -----------------------------------------------------------------------
+
+    pub fn get_mailbox_relay_config(&self) -> Result<MailboxRelayConfig, String> {
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'mailbox_relay_config'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        match raw {
+            Some(s) => Ok(serde_json::from_str(&s).unwrap_or_default()),
+            None => Ok(MailboxRelayConfig::default()),
+        }
+    }
+
+    pub fn set_mailbox_relay_config(&self, mut cfg: MailboxRelayConfig) -> Result<MailboxRelayConfig, String> {
+        cfg.max_disk_bytes = cfg.max_disk_bytes.clamp(1024 * 1024, 2 * 1024 * 1024 * 1024);
+        cfg.ttl_seconds = cfg.ttl_seconds.clamp(60, 30 * 24 * 60 * 60);
+        let mut dedup = Vec::new();
+        for r in cfg.trusted_relays {
+            let trimmed = r.trim().to_string();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !dedup.contains(&trimmed) {
+                dedup.push(trimmed);
+            }
+        }
+        cfg.trusted_relays = dedup;
+        let json = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('mailbox_relay_config', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![json],
+        )
+        .map_err(|e| format!("Failed to save mailbox relay config: {e}"))?;
+        Ok(cfg)
+    }
+
+    pub fn store_blind_envelope(
+        &self,
+        env: &VaultMailboxEnvelope,
+        now_secs: i64,
+    ) -> Result<(), String> {
+        let cfg = self.get_mailbox_relay_config()?;
+        if !cfg.hosting_enabled {
+            return Err("Blind mailbox relay hosting is disabled on this node.".to_string());
+        }
+        let clean_id = env.id.trim();
+        let clean_recip = env.recipient_pubkey.trim();
+        if clean_id.is_empty() || clean_recip.is_empty() {
+            return Err("Mailbox envelope id and recipient_pubkey are required.".to_string());
+        }
+        let size_bytes = (env.ephemeral_pubkey.len()
+            + env.nonce_b64.len()
+            + env.ciphertext_b64.len()
+            + clean_id.len()
+            + clean_recip.len()) as u64;
+        if size_bytes > cfg.max_disk_bytes {
+            return Err("Envelope exceeds mailbox disk cap.".to_string());
+        }
+        let cutoff = now_secs.saturating_sub(cfg.ttl_seconds);
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        conn.execute(
+            "DELETE FROM blind_mailbox WHERE created_at < ?1",
+            params![cutoff],
+        )
+        .map_err(|e| format!("Blind mailbox TTL purge error: {e}"))?;
+
+        let used_bytes: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(size_bytes), 0) FROM blind_mailbox",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if (used_bytes.max(0) as u64).saturating_add(size_bytes) > cfg.max_disk_bytes {
+            return Err("Blind mailbox disk quota exceeded.".to_string());
+        }
+
+        conn.execute(
+            "INSERT OR IGNORE INTO blind_mailbox (id, recipient_pubkey, ephemeral_pubkey, nonce_b64, ciphertext_b64, size_bytes, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                clean_id,
+                clean_recip,
+                env.ephemeral_pubkey.trim(),
+                env.nonce_b64.trim(),
+                env.ciphertext_b64.trim(),
+                size_bytes as i64,
+                if env.created_at > 0 && env.created_at <= now_secs.saturating_add(300) {
+                    env.created_at
+                } else {
+                    now_secs
+                }
+            ],
+        )
+        .map_err(|e| format!("Failed to store blind mailbox envelope: {e}"))?;
+        Ok(())
+    }
+
+    pub fn pull_blind_envelopes(
+        &self,
+        recipient_pubkey: &str,
+        now_secs: i64,
+    ) -> Result<Vec<VaultMailboxEnvelope>, String> {
+        let cfg = self.get_mailbox_relay_config()?;
+        let cutoff = now_secs.saturating_sub(cfg.ttl_seconds);
+        let clean_recip = recipient_pubkey.trim();
+        let mut conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Blind mailbox tx error: {e}"))?;
+        tx.execute(
+            "DELETE FROM blind_mailbox WHERE created_at < ?1",
+            params![cutoff],
+        )
+        .map_err(|e| format!("Blind mailbox TTL purge error: {e}"))?;
+
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, recipient_pubkey, ephemeral_pubkey, nonce_b64, ciphertext_b64, created_at
+                 FROM blind_mailbox
+                 WHERE recipient_pubkey = ?1
+                 ORDER BY created_at ASC",
+            )
+            .map_err(|e| format!("Blind mailbox prepare error: {e}"))?;
+        let envs: Vec<VaultMailboxEnvelope> = stmt
+            .query_map(params![clean_recip], |r| {
+                Ok(VaultMailboxEnvelope {
+                    id: r.get(0)?,
+                    deck_id: "__relay__".to_string(),
+                    recipient_pubkey: r.get(1)?,
+                    ephemeral_pubkey: r.get(2)?,
+                    nonce_b64: r.get(3)?,
+                    ciphertext_b64: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            })
+            .map_err(|e| format!("Blind mailbox query error: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Blind mailbox row error: {e}"))?;
+        drop(stmt);
+
+        tx.execute(
+            "DELETE FROM blind_mailbox WHERE recipient_pubkey = ?1",
+            params![clean_recip],
+        )
+        .map_err(|e| format!("Blind mailbox delete-on-pickup error: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Blind mailbox commit error: {e}"))?;
+        Ok(envs)
+    }
+
+    pub fn blind_mailbox_stats(&self) -> Result<(usize, u64), String> {
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        let row: (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(1), COALESCE(SUM(size_bytes), 0) FROM blind_mailbox",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or((0, 0));
+        Ok((row.0.max(0) as usize, row.1.max(0) as u64))
+    }
+
+    // -----------------------------------------------------------------------
+    // Hardware Unlock Slot Persistence
+    // -----------------------------------------------------------------------
+
+    pub fn get_hardware_unlock_slot(&self) -> Result<Option<HardwareUnlockSlot>, String> {
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'hw_unlock_slot'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        match raw {
+            Some(s) => Ok(serde_json::from_str(&s).ok()),
+            None => Ok(None),
+        }
+    }
+
+    #[cfg(any(feature = "yubikey", test))]
+    pub fn save_hardware_unlock_slot(&self, slot: &HardwareUnlockSlot) -> Result<(), String> {
+        let json = serde_json::to_string(slot).map_err(|e| e.to_string())?;
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('hw_unlock_slot', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![json],
+        )
+        .map_err(|e| format!("Failed to save hardware unlock slot: {e}"))?;
+        Ok(())
+    }
+
+    pub fn remove_hardware_unlock_slot(&self) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        conn.execute("DELETE FROM settings WHERE key = 'hw_unlock_slot'", [])
+            .map_err(|e| format!("Failed to remove hardware unlock slot: {e}"))?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Ephemeral / Burn-After-Read Message Purge
+    // -----------------------------------------------------------------------
+
+    pub fn purge_expired_messages(&self, now_ms: i64) -> Result<ExpiredPurgeResult, String> {
+        let mut conn = self.conn.lock().map_err(|e| format!("Vault lock error: {e}"))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Expired purge tx error: {e}"))?;
+
+        let mut dm_stmt = tx
+            .prepare("SELECT id FROM messages WHERE expires_at IS NOT NULL AND expires_at <= ?1")
+            .map_err(|e| e.to_string())?;
+        let dm_ids: Vec<String> = dm_stmt
+            .query_map(params![now_ms], |r| r.get(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        drop(dm_stmt);
+        if !dm_ids.is_empty() {
+            tx.execute(
+                "DELETE FROM messages WHERE expires_at IS NOT NULL AND expires_at <= ?1",
+                params![now_ms],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        let mut d_stmt = tx
+            .prepare(
+                "SELECT deck_id, channel, id FROM deck_messages WHERE expires_at IS NOT NULL AND expires_at <= ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let deck_messages: Vec<(String, String, String)> = d_stmt
+            .query_map(params![now_ms], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        drop(d_stmt);
+        if !deck_messages.is_empty() {
+            tx.execute(
+                "DELETE FROM deck_messages WHERE expires_at IS NOT NULL AND expires_at <= ?1",
+                params![now_ms],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "DELETE FROM deck_reactions WHERE message_id NOT IN (SELECT id FROM deck_messages)",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(ExpiredPurgeResult {
+            dm_ids,
+            deck_messages,
+        })
     }
 }
 
@@ -4078,6 +5316,7 @@ mod tests {
                     reply_to_id: None,
                     embed_json: None,
                     attachments: vec![],
+                    expires_at: None,
                 },
                 base_now_ms,
             )
@@ -4098,6 +5337,7 @@ mod tests {
                         reply_to_id: None,
                         embed_json: None,
                         attachments: vec![],
+                        expires_at: None,
                     },
                     base_now_ms + i,
                 )
@@ -4125,6 +5365,7 @@ mod tests {
                     reply_to_id: None,
                     embed_json: None,
                     attachments: vec![],
+                    expires_at: None,
                 },
                 base_now_ms + 600,
             )
@@ -4293,6 +5534,7 @@ mod tests {
                     reply_to_id: None,
                     embed_json: Some(embed.to_string()),
                     attachments: vec![],
+                    expires_at: None,
                 },
                 base_ms,
             )
@@ -4312,6 +5554,7 @@ mod tests {
                     reply_to_id: Some("rm_1".to_string()),
                     embed_json: None,
                     attachments: vec![],
+                    expires_at: None,
                 },
                 base_ms + 1,
             )
@@ -4346,6 +5589,7 @@ mod tests {
                         reply_to_id: None,
                         embed_json: None,
                         attachments: vec![],
+                        expires_at: None,
                     },
                     base_ms + 10 + i,
                 )
@@ -4652,6 +5896,7 @@ mod tests {
             reply_to_id: None,
             embed_json: None,
             attachments: vec![],
+            expires_at: None,
         })
         .expect("save deck msg");
         src.set_privacy_settings(false).expect("set privacy");
@@ -4934,6 +6179,7 @@ mod tests {
             reply_to_id: None,
             embed_json: None,
             attachments: vec![att],
+            expires_at: None,
         };
         vault.save_deck_message_at(&dmsg, 2000).unwrap();
         assert!(!vault.has_deck_attachment_saved("dmsg_att_1", "deck_att", "ft_123"));
@@ -5001,6 +6247,233 @@ mod tests {
         let dmsgs = vault.load_deck_messages("d1", "general", 10).unwrap();
         assert_eq!(dmsgs.len(), 1);
         assert!(dmsgs[0].attachments.is_empty());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_device_subkey_cert_and_revocation_roundtrip() {
+        let path = temp_vault_path("device_subkeys");
+        let vault = VaultState::new(path.clone()).unwrap();
+        let created = vault
+            .create_account("subkeyop".into(), "correct-horse-battery".into())
+            .unwrap();
+        let cert = vault
+            .ensure_local_device_subkey(Some("ThinkPad X1".into()))
+            .unwrap();
+        assert!(verify_device_subkey_cert(&cert));
+        assert!(!verify_device_revocation(&cert));
+        assert!(!vault.is_device_pubkey_revoked(&created.profile.public_key, &cert.device_pubkey));
+
+        // Tampering fails verification
+        let mut tampered = cert.clone();
+        tampered.device_name = "Evil Box".into();
+        assert!(!verify_device_subkey_cert(&tampered));
+
+        // Revoke locally and verify signature + lookup
+        let revoked = vault.revoke_device_subkey(&cert.device_id).unwrap();
+        assert!(verify_device_revocation(&revoked));
+        assert!(vault.is_device_pubkey_revoked(&created.profile.public_key, &cert.device_pubkey));
+
+        // Remote vault accepts valid revocation notice
+        let peer_path = temp_vault_path("device_subkeys_peer");
+        let peer = VaultState::new(peer_path.clone()).unwrap();
+        assert!(peer.record_remote_device_revocation(&revoked).unwrap());
+        assert!(peer.is_device_pubkey_revoked(&created.profile.public_key, &cert.device_pubkey));
+
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(peer_path);
+    }
+
+    #[test]
+    fn test_blind_mailbox_ttl_disk_cap_and_delete_on_pickup() {
+        let path = temp_vault_path("blind_mailbox");
+        let vault = VaultState::new(path.clone()).unwrap();
+
+        // Disabled by default
+        let env = VaultMailboxEnvelope {
+            id: "bm_1".into(),
+            deck_id: "__relay__".into(),
+            recipient_pubkey: "recip_a".into(),
+            ephemeral_pubkey: "eph".into(),
+            nonce_b64: "nonce".into(),
+            ciphertext_b64: "cipher".into(),
+            created_at: 1000,
+        };
+        assert!(vault.store_blind_envelope(&env, 1000).is_err());
+
+        // Enable with 1 MiB minimum cap and 100s TTL
+        vault
+            .set_mailbox_relay_config(MailboxRelayConfig {
+                hosting_enabled: true,
+                max_disk_bytes: 1024 * 1024,
+                ttl_seconds: 100,
+                trusted_relays: vec!["abc.onion".into(), "abc.onion".into()],
+            })
+            .unwrap();
+        let cfg = vault.get_mailbox_relay_config().unwrap();
+        assert!(cfg.hosting_enabled);
+        assert_eq!(cfg.trusted_relays.len(), 1);
+
+        // Store expired + fresh envelopes
+        let expired = VaultMailboxEnvelope {
+            id: "bm_old".into(),
+            created_at: 500,
+            ..env.clone()
+        };
+        let fresh = VaultMailboxEnvelope {
+            id: "bm_fresh".into(),
+            created_at: 990,
+            ..env.clone()
+        };
+        vault.store_blind_envelope(&expired, 500).unwrap();
+        vault.store_blind_envelope(&fresh, 1000).unwrap();
+        assert_eq!(vault.blind_mailbox_stats().unwrap().0, 1);
+
+        // Pull deletes on pickup
+        let pulled = vault.pull_blind_envelopes("recip_a", 1000).unwrap();
+        assert_eq!(pulled.len(), 1);
+        assert_eq!(pulled[0].id, "bm_fresh");
+        assert_eq!(vault.blind_mailbox_stats().unwrap().0, 0);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_ephemeral_ram_only_import_and_wipe() {
+        let src_path = temp_vault_path("eph_src");
+        let dst_path = temp_vault_path("eph_dst");
+        let src = VaultState::new(src_path.clone()).unwrap();
+        let created = src
+            .create_account("ramop".into(), "super-secret-pw".into())
+            .unwrap();
+        let bundle = src.export_transfer_bundle().unwrap();
+
+        let dst = VaultState::new(dst_path.clone()).unwrap();
+        let imported = dst
+            .activate_ephemeral_import(&bundle, "ephemeral-temp-pw")
+            .unwrap();
+        assert_eq!(imported.public_key, created.profile.public_key);
+        assert!(dst.is_ephemeral_mode());
+        assert!(dst.is_unlocked());
+
+        // Disk file must remain untouched without an account row
+        let disk_check = VaultState::new(dst_path.clone()).unwrap();
+        assert!(disk_check.has_account().unwrap().is_none());
+
+        // Locking wipes & zeroizes the in-memory vault
+        dst.lock_and_zeroize();
+        assert!(!dst.is_unlocked());
+        assert!(!dst.is_ephemeral_mode());
+        assert!(dst.has_account().unwrap().is_none());
+
+        let _ = std::fs::remove_file(src_path);
+        let _ = std::fs::remove_file(dst_path);
+    }
+
+    #[test]
+    fn test_hardware_unlock_wrap_unwrap_and_recovery_reexport() {
+        let path = temp_vault_path("hw_and_recovery");
+        let vault = VaultState::new(path.clone()).unwrap();
+        let created = vault
+            .create_account("hwuser".into(), "initial-master-pw".into())
+            .unwrap();
+        let seed = vault.unlocked_seed_copy().unwrap();
+
+        let hw_secret = [0x42u8; 32];
+        let salt = [0x77u8; 32];
+        let slot = wrap_vault_key_with_hw_secret(
+            "nullpoint.local",
+            b"cred-1",
+            &salt,
+            "YubiKey 5C",
+            &seed,
+            &hw_secret,
+        )
+        .unwrap();
+        vault.save_hardware_unlock_slot(&slot).unwrap();
+        let loaded = vault.get_hardware_unlock_slot().unwrap().unwrap();
+        let unwrapped = unwrap_vault_key_with_hw_secret(&loaded, &hw_secret).unwrap();
+        assert_eq!(unwrapped, seed);
+        assert!(unwrap_vault_key_with_hw_secret(&loaded, &[0x99u8; 32]).is_err());
+
+        // Unlock directly with unwrapped seed
+        vault.lock_and_zeroize();
+        assert!(!vault.is_unlocked());
+        let unlocked = vault.unlock_with_seed_direct(unwrapped).unwrap();
+        assert_eq!(unlocked.public_key, created.profile.public_key);
+
+        // Re-export recovery token and restore into fresh vault
+        let kit = vault.export_encrypted_recovery_kit("export-passphrase-123").unwrap();
+        assert!(kit.starts_with("nullpoint-recovery://"));
+        let rpath = temp_vault_path("hw_recover");
+        let rvault = VaultState::new(rpath.clone()).unwrap();
+        let restored = rvault
+            .recover_account(kit, "export-passphrase-123".into(), "new-local-pass-456".into(), None)
+            .unwrap();
+        assert_eq!(restored.public_key, created.profile.public_key);
+
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(rpath);
+    }
+
+    #[test]
+    fn test_expired_messages_purge() {
+        let path = temp_vault_path("burn_purge");
+        let vault = VaultState::new(path.clone()).unwrap();
+        vault
+            .save_message_rich_with_expiry(
+                "dm_burn",
+                "peer",
+                "me",
+                "burn me",
+                100,
+                "sent",
+                None,
+                None,
+                &[],
+                Some(500),
+            )
+            .unwrap();
+        vault
+            .save_message_rich_with_expiry(
+                "dm_keep",
+                "peer",
+                "me",
+                "keep me",
+                100,
+                "sent",
+                None,
+                None,
+                &[],
+                Some(5000),
+            )
+            .unwrap();
+        vault
+            .save_deck_message_at(
+                &VaultDeckMessage {
+                    id: "dmsg_burn".into(),
+                    deck_id: "d1".into(),
+                    channel: "general".into(),
+                    sender_pubkey: "me".into(),
+                    sender_alias: "alice".into(),
+                    content: "ephemeral deck note".into(),
+                    timestamp: 100,
+                    reply_to_id: None,
+                    embed_json: None,
+                    attachments: vec![],
+                    expires_at: Some(500),
+                },
+                100,
+            )
+            .unwrap();
+
+        let purged = vault.purge_expired_messages(1000).unwrap();
+        assert_eq!(purged.dm_ids, vec!["dm_burn"]);
+        assert_eq!(purged.deck_messages.len(), 1);
+        assert_eq!(purged.deck_messages[0].2, "dmsg_burn");
+        assert_eq!(vault.load_messages("peer", 10).unwrap().len(), 1);
+        assert_eq!(vault.load_deck_messages("d1", "general", 10).unwrap().len(), 0);
+
         let _ = std::fs::remove_file(path);
     }
 }

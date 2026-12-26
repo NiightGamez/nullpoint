@@ -4708,7 +4708,7 @@ dependencies = [
 
 [[package]]
 name = "nullpoint"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "argon2",
  "arti-client",
@@ -4727,6 +4727,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "safelog",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4742,6 +4743,7 @@ dependencies = [
  "tor-llcrypto",
  "tor-rtcompat",
  "url",
+ "webkit2gtk",
  "webpki-roots",
  "x25519-dalek",
  "zeroize",
