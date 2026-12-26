@@ -2689,6 +2689,63 @@ export default function App() {
       await invoke("update_voice_media_state", { cameraOn, screenSharing: false }).catch(() => {});
       return;
     }
+    const runNativeScreenShare = async (browserErr?: string) => {
+      try {
+        const preset = appPrefsRef.current.privacy.videoPreset || "720p15";
+        const targetW = preset === "480p15" ? 640 : 1280;
+        const targetH = preset === "480p15" ? 360 : 720;
+        localScreenGotFrameRef.current = false;
+        setLocalScreenError("");
+        if (localScreenWatchdogRef.current !== null) {
+          window.clearTimeout(localScreenWatchdogRef.current);
+        }
+        const backend = await invoke<string>("start_native_screen_share", {
+          deckId: voiceSession.deck_id,
+          channel: voiceSession.channel,
+          width: targetW,
+          height: targetH,
+          fps: preset === "720p30" ? 10 : 5,
+        });
+        nativeScreenShareRef.current = true;
+        setScreenSharing(true);
+        localScreenWatchdogRef.current = window.setTimeout(() => {
+          if (!localScreenGotFrameRef.current) {
+            setLocalScreenError((prev) =>
+              prev ||
+              `No screen frame arrived within 5s from native backend (${backend}). Check app stdout/stderr logs for capture errors.`
+            );
+          }
+        }, 5000);
+        await invoke("update_voice_media_state", { cameraOn, screenSharing: true }).catch(() => {});
+        pushToast({
+          title: "SCREEN SHARE (NATIVE)",
+          body: browserErr
+            ? `Browser screen capture failed; switched to native capture (${backend}).`
+            : `Sharing screen via native Linux capture (${backend}).`,
+          kind: "server",
+        });
+      } catch (fallbackErr: any) {
+        const fbMsg = String(fallbackErr?.message || fallbackErr);
+        pushToast({
+          title: "SCREEN SHARE ERROR",
+          body: browserErr
+            ? `Browser error: ${browserErr} | Native fallback failed: ${fbMsg}`
+            : fbMsg,
+          kind: "server",
+        });
+      }
+    };
+
+    // On Linux Tauri (WebKitGTK), invoke native screen capture directly to avoid
+    // native SIGSEGVs inside libwebkit2gtk-4.1.so.0 during getDisplayMedia().
+    const ua = navigator.userAgent || "";
+    const plat = navigator.platform || "";
+    const isLinuxTauri = isTauri && /linux/i.test(`${ua} ${plat}`) && !/android/i.test(ua);
+    if (isLinuxTauri) {
+      await runNativeScreenShare();
+      return;
+    }
+
     try {
       const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
       screenStreamRef.current = stream;
@@ -2712,47 +2769,8 @@ export default function App() {
         lower.includes("webrtc") ||
         lower.includes("gst-plugins-bad");
       if (isTauri && isDeniedOrUnsupported) {
-        try {
-          const preset = appPrefsRef.current.privacy.videoPreset || "720p15";
-          const targetW = preset === "480p15" ? 640 : 1280;
-          const targetH = preset === "480p15" ? 360 : 720;
-          localScreenGotFrameRef.current = false;
-          setLocalScreenError("");
-          if (localScreenWatchdogRef.current !== null) {
-            window.clearTimeout(localScreenWatchdogRef.current);
-          }
-          const backend = await invoke<string>("start_native_screen_share", {
-            deckId: voiceSession.deck_id,
-            channel: voiceSession.channel,
-            width: targetW,
-            height: targetH,
-            fps: preset === "720p30" ? 10 : 5,
-          });
-          nativeScreenShareRef.current = true;
-          setScreenSharing(true);
-          localScreenWatchdogRef.current = window.setTimeout(() => {
-            if (!localScreenGotFrameRef.current) {
-              setLocalScreenError((prev) =>
-                prev ||
-                `No screen frame arrived within 5s from native backend (${backend}). Check app stdout/stderr logs for capture errors.`
-              );
-            }
-          }, 5000);
-          await invoke("update_voice_media_state", { cameraOn, screenSharing: true }).catch(() => {});
-          pushToast({
-            title: "SCREEN SHARE (NATIVE)",
-            body: `WebKitGTK denied getDisplayMedia(); switched to native capture (${backend}).`,
-            kind: "server",
-          });
-          return;
-        } catch (fallbackErr: any) {
-          pushToast({
-            title: "SCREEN SHARE ERROR",
-            body: `Browser error: ${rawMsg} | Native fallback failed: ${String(fallbackErr?.message || fallbackErr)}`,
-            kind: "server",
-          });
-          return;
-        }
+        await runNativeScreenShare(rawMsg);
+        return;
       }
       pushToast({ title: "SCREEN SHARE ERROR", body: rawMsg, kind: "server" });
     }

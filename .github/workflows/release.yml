@@ -1,13 +1,10 @@
 name: Release Build (Linux & Windows)
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing Git tag to build (e.g., v0.2.1)"
+        description: "Existing Git tag to build (e.g., v0.2.5)"
         required: true
         type: string
 
